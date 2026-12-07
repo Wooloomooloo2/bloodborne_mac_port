@@ -22,7 +22,8 @@ namespace Serialization {
 static constexpr u32 ShaderBinaryVersion = 8u; // bbport: Metal shader profile (native Metal)
 // bbport: 9 no NoContraction in FS/CS; 10 GCN legacy/clamped float ops (0 * Inf = 0, Inf
 // clamped to FLT_MAX) and NaN/Inf tests on the bit pattern, so a stored cache is rebuilt once.
-static constexpr u32 ShaderMetaVersionBase = 11u;
+// 12: f64 <-> f32 lowering converts exponents correctly (lower_fp64_to_fp32.cpp).
+static constexpr u32 ShaderMetaVersionBase = 12u;
 // bbport: cached SPIR-V depends on BB_SPIRV_PRECISE, which the keys do not record (mode 0,
 // "vertex", keeps the base version; the invariant default since 0.5.4 adds the mode).
 static u32 ShaderMetaVersion() {

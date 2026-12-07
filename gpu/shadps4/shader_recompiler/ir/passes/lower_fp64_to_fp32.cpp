@@ -5,13 +5,74 @@
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
+#include <cstdlib>
 
 namespace Shader::Optimization {
 
 constexpr s32 F64ToF32Exp = +1023 - 127;
 constexpr s32 F32ToF64Exp = +127 - 1023;
 
+// bbport: the constants above are the wrong way round for IAdd (f64 -> f32 must subtract 896): a round trip
+// through both conversions cancels out, but a real double (a cvt_f64 result, a 64-bit constant) came out
+// with a garbage exponent and a forced sign. The auto exposure's metering (ISS cs 0xa8b68717) sums the
+// frame's log luminance in doubles: the bright tiles read as near zero, so the exposure stayed at its
+// maximum (washed-out sunsets, the ISS port). BB_FP64_EXP_FIX=0 restores the old code.
+static bool Fp64ExpFix() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("BB_FP64_EXP_FIX");
+        return !(v && *v == '0');
+    }();
+    return enabled;
+}
+
+static IR::F32 PackedF64ToF32Fixed(IR::IREmitter& ir, const IR::Value& packed) {
+    const IR::U32 lo{ir.CompositeExtract(packed, 0)};
+    const IR::U32 hi{ir.CompositeExtract(packed, 1)};
+    const IR::U32 sign{ir.ShiftLeftLogical(ir.BitFieldExtract(hi, ir.Imm32(31), ir.Imm32(1)), ir.Imm32(31))};
+    const IR::U32 exp{ir.BitFieldExtract(hi, ir.Imm32(20), ir.Imm32(11))};
+    const IR::U32 mantissa_hi{ir.BitFieldExtract(hi, ir.Imm32(0), ir.Imm32(20))};
+    const IR::U32 mantissa_lo{ir.BitFieldExtract(lo, ir.Imm32(29), ir.Imm32(3))};
+    const IR::U32 mantissa{
+        ir.BitwiseOr(ir.ShiftLeftLogical(mantissa_hi, ir.Imm32(3)), mantissa_lo)};
+    const IR::U32 exp32{ir.IAdd(exp, ir.Imm32(static_cast<u32>(127 - 1023)))};
+    const IR::U32 finite{ir.BitwiseOr(sign, ir.BitwiseOr(ir.ShiftLeftLogical(exp32, ir.Imm32(23)), mantissa))};
+    // Too small for a normal f32 (f64 zero and subnormals too): signed zero. Too large: signed Inf.
+    const IR::U32 small{ir.Select(ir.ILessThanEqual(exp32, ir.Imm32(0), true), sign, finite)};
+    const IR::U32 large{ir.Select(ir.IGreaterThanEqual(exp32, ir.Imm32(0xff), true),
+                                  ir.BitwiseOr(sign, ir.Imm32(0x7f800000u)), small)};
+    // Inf and NaN keep their class (a NaN keeps a non-zero mantissa).
+    const IR::U32 infnan{ir.BitwiseOr(sign, ir.BitwiseOr(ir.Imm32(0x7f800000u), mantissa))};
+    const IR::U32 result{ir.Select(ir.IEqual(exp, ir.Imm32(0x7ff)),
+                                   ir.Select(ir.IEqual(ir.BitwiseOr(mantissa, lo), ir.Imm32(0)),
+                                             ir.BitwiseOr(sign, ir.Imm32(0x7f800000u)),
+                                             ir.BitwiseOr(infnan, ir.Imm32(0x400000u))),
+                                   large)};
+    return ir.BitCast<IR::F32>(result);
+}
+
+static IR::Value F32ToPackedF64Fixed(IR::IREmitter& ir, const IR::Value& raw) {
+    const IR::U32 value{ir.BitCast<IR::U32>(IR::F32(raw))};
+    const IR::U32 sign{ir.BitFieldExtract(value, ir.Imm32(31), ir.Imm32(1))};
+    const IR::U32 exp{ir.BitFieldExtract(value, ir.Imm32(23), ir.Imm32(8))};
+    const IR::U32 mantissa{ir.BitFieldExtract(value, ir.Imm32(0), ir.Imm32(23))};
+    const IR::U32 mantissa_hi{ir.BitFieldExtract(mantissa, ir.Imm32(3), ir.Imm32(20))};
+    const IR::U32 mantissa_lo{ir.BitFieldExtract(mantissa, ir.Imm32(0), ir.Imm32(3))};
+    // f32 zero and subnormals: zero (the f32 ops before flush them anyway).
+    const IR::U1 zero{ir.IEqual(exp, ir.Imm32(0))};
+    const IR::U32 exp64{ir.Select(zero, ir.Imm32(0),
+                                  ir.Select(ir.IEqual(exp, ir.Imm32(0xff)), ir.Imm32(0x7ff),
+                                            ir.IAdd(exp, ir.Imm32(1023 - 127))))};
+    const IR::U32 lo{ir.Select(zero, ir.Imm32(0), ir.ShiftLeftLogical(mantissa_lo, ir.Imm32(29)))};
+    const IR::U32 hi{ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(31)),
+                                  ir.BitwiseOr(ir.ShiftLeftLogical(exp64, ir.Imm32(20)),
+                                               IR::U32{ir.Select(zero, ir.Imm32(0), mantissa_hi)}))};
+    return ir.CompositeConstruct(lo, hi);
+}
+
 static IR::F32 PackedF64ToF32(IR::IREmitter& ir, const IR::Value& packed) {
+    if (Fp64ExpFix()) {
+        return PackedF64ToF32Fixed(ir, packed);
+    }
     const IR::U32 lo{ir.CompositeExtract(packed, 0)};
     const IR::U32 hi{ir.CompositeExtract(packed, 1)};
     const IR::U32 sign{ir.BitFieldExtract(hi, ir.Imm32(31), ir.Imm32(1))};
@@ -31,6 +92,9 @@ static IR::F32 PackedF64ToF32(IR::IREmitter& ir, const IR::Value& packed) {
 }
 
 IR::Value F32ToPackedF64(IR::IREmitter& ir, const IR::Value& raw) {
+    if (Fp64ExpFix()) {
+        return F32ToPackedF64Fixed(ir, raw);
+    }
     const IR::U32 value{ir.BitCast<IR::U32>(IR::F32(raw))};
     const IR::U32 sign{ir.BitFieldExtract(value, ir.Imm32(31), ir.Imm32(1))};
     const IR::U32 exp{ir.BitFieldExtract(value, ir.Imm32(23), ir.Imm32(8))};
