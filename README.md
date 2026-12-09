@@ -19,10 +19,9 @@ process.
 [watch it on YouTube](https://www.youtube.com/watch?v=_QgmfFyZbYo). Thank you, Andrew, for
 taking the time to make it!
 
-## Status (2026-11-17)
+## Status (2026-12-09)
 
-**Current version: [mac-v0.5.17](https://github.com/Wooloomooloo2/bloodborne_mac_port/releases/tag/mac-v0.5.17)** (download the app, or build it as below).
-**Online play beta: [0.7.0 beta 2](https://github.com/Wooloomooloo2/bloodborne_mac_port/releases/tag/mac-v0.7.0-beta2)**, installed as a second app next to the regular one (in 0.5.16: **Join the Beta…** on the launcher's General page).
+**Current version: [mac-v0.7.0](https://github.com/Wooloomooloo2/bloodborne_mac_port/releases/tag/mac-v0.7.0)** (download the app, or build it as below): **online play** is part of the app.
 
 **Work in progress, playable.** On an Apple M4 Max the game boots, character creation works,
 saves load, and the game runs at a **locked 60 FPS** at 1080p and 1440p native, and now at
@@ -33,16 +32,34 @@ through its own **native Metal renderer**. Expect occasional rendering glitches 
 The target is a locked 60 FPS (the game's physics run at 30 Hz), with even frame pacing, at the
 highest resolution each Mac allows; 90 and 120 FPS caps are there for ProMotion displays.
 
-**Releases:** 0.5.x is the stable line, with fixes and features from master. **0.7** is
-**online play**: the game's own bells, summons and messages through a community server, as betas
-from the `release-0.7` branch. A beta installs as **Bloodborne Beta.app** next to Bloodborne.app,
-so the regular version stays playable; it updates to newer betas only.
+**Releases:** **0.7** adds **online play** (the game's own bells, summons, invasions and
+messages through a community server) to the regular app; it is built from the `release-0.7`
+branch, which takes every change from master. The 0.7.0 betas (**Bloodborne Beta.app**) are
+retired: 0.7.0 offers to move the beta to the Trash, and to use the beta's own copy of the saves
+if it played one.
 The opening-movie freeze and crash are fixed in 0.5.8, the slowdowns on 16-18 GB Macs (#69)
 in 0.5.9, 0.5.10 adds rebindable controls, 0.5.11 fixes 5120×2160 and a crash after long
 sessions, 0.5.12 fixes that crash's follow-up, 0.5.13 adds Mac Settings to the game's own
 menu, 0.5.14 fixes the freeze after 1.5 to 2 hours of play, 0.5.15 makes controller buttons
 remappable, 0.5.16 adds save backups, the online play beta and MetalFX Spatial, and 0.5.17
 opens Personal Effects from any controller and gives the game window the focus at launch.
+
+### New in 0.7.0: online play
+
+- **Online play in the regular app.** Messages, bloodstains, ghosts, co-op with the Beckoning and
+  Resonant Bells, and invasions, through a community server: **The Hunter's Dream** (default,
+  sign in with Discord; plays with Windows bbhost players) or **shadNet** (opt-in). Set it up on
+  the launcher's **Online** tab; guide: [docs/ONLINE.md](docs/ONLINE.md). Mods and cheats are off
+  while online play is on. Thanks to evill33t, byebyevlad and noelmiller (#78, #9, #153, #165).
+- **Only players in your session reach the game.** The co-op port now hands the game datagrams
+  only from addresses it is talking to (session peers, the relay, the STUN server); anything else
+  is dropped and logged (`BB_NET_FILTER=0` turns this off for troubleshooting).
+- **Bloodborne Beta is retired.** If it is installed, **General** offers to move it to the Trash
+  and, if it played its own copy of the saves, to use that copy here.
+- **Fixed: glitched character models after respawning** (#162, thanks @adurham).
+- **Character motion vectors no longer slow down scenes that mix render sizes** (#160, thanks
+  @fparrav); **fewer GPU write-fault waits on Macs with 24 GB or less** (#161, thanks @byebyevlad).
+- **Game dumps made with GoldHEN's FTP server are accepted** (#163, thanks @momoszz).
 
 ### New in 0.5.17: Personal Effects on any controller, focus and cursor fixes
 
@@ -540,7 +557,6 @@ the log.
   67 times a frame (372 Metal encoders per frame); skipping tessellation altogether as an upper
   bound saves 1–2 ms of GPU time per frame (6.6–7.5 → 5.6 ms). Keeping those draws inside the pass is next
   (Mojahed's #39 starts on it).
-- **0.7:** online play (bells, summons and invasions through a community server), once it has been tested in the forks.
 - A faster, more direct mouse camera.
 - Confirm the missing-geometry fix on more Macs; the frame-time judder.
 - Signing and notarisation of the downloadable app (today it must be released from quarantine).
@@ -926,7 +942,9 @@ connection, backing off on errors), and the game's play log goes out at the game
   router to forward it through UPnP (on by default) while the game runs: an hour's lease renewed
   every half hour and removed on exit, so a game that crashed leaves the port forwarded for an
   hour at most (routers that take only permanent mappings get one, removed on exit). Peers reach
-  it directly or through the server's relay. What arrives is parsed by the game's own network code, as on a PS4. `upnp=0`
+  it directly or through the server's relay. Only sources the game sent to lately (session peers,
+  the relay, the STUN server) reach the game; other datagrams are dropped. What arrives is parsed
+  by the game's own network code, as on a PS4. `upnp=0`
   keeps the router untouched.
 - **Identity.** The module reports itself to shadNet as `shadPS4 v0.20.0` (the server signs out
   other names) and to The Hunter's Dream as `bbport-mac <version>` (`BB_CLIENT_VERSION`); the Discord
