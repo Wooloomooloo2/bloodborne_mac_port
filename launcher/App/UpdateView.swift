@@ -32,7 +32,7 @@ struct UpdateView: View {
                 get: { model.config.testBuilds }, set: { model.setUpdatePreference(testBuilds: $0) }))
                 .help("Also offer pre-releases and test builds: early fixes that may not be finished.")
             if model.isBetaApp {
-                Text("This is the online play beta. It updates to newer betas only; the regular Bloodborne app next to it updates itself. Online play is now in the regular app (0.7.0 and later): you can move this one to the Trash.")
+                Text("This is the online play beta. It updates to newer betas only; the regular Bloodborne app next to it updates itself. From 0.7.0 online play is in the regular app, which then offers to move this one to the Trash.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             buttons
