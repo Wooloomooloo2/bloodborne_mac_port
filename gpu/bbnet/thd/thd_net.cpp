@@ -4,6 +4,7 @@
 // The Hunter's Dream ([fb]['R'|'r'] framing through its STUN port), STUN Binding with the relay
 // HELLO, and hole punching. Adapted from droogie/bbhost src/hle/net.cpp and src/net/stun.cpp
 // (566184a), its poll path.
+#include "thd_filter.h"
 #include "thd_internal.h"
 
 #ifdef _WIN32
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -350,7 +352,17 @@ struct UdpPort {
     Relay stun_relay;
     std::condition_variable stun_cv;
     std::map<std::uint64_t, std::chrono::steady_clock::time_point> heard; // addr | port << 32
+    SourceFilter sent; // who may reach the game (thd_filter.h)
+    std::uint64_t dropped = 0;
 };
+// BB_NET_FILTER=0 hands the game datagrams from any source again, as before 0.7.0.
+bool source_filter_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BB_NET_FILTER");
+        return !(v && v[0] == '0' && !v[1]);
+    }();
+    return on;
+}
 // Bounds on what peers can make this process keep: datagrams the game has not read yet (per
 // socket; the oldest goes first, as a full kernel buffer would drop), and the sources heard from
 // (hole punching looks at the last 20 s; older entries go first once there are too many).
@@ -525,15 +537,27 @@ void p2p_reader(std::shared_ptr<UdpPort> port) {
         bool forwarded = false;
         {
             std::lock_guard lk(port->mu);
-            note_heard(*port, source_key(sa.sin_addr.s_addr, sa.sin_port));
+            const std::uint64_t key = source_key(sa.sin_addr.s_addr, sa.sin_port);
+            note_heard(*port, key);
+            if (source_filter_on() && !port->sent.Allowed(key)) {
+                // Not someone we are talking to: never the game's (a session peer gets our
+                // signaling answer or probes first).
+                const std::uint64_t drops = ++port->dropped;
+                if (Trace() || drops <= 8 || drops % 1000 == 0) {
+                    char ip[32];
+                    write_ipv4(ip, sizeof(ip), sa.sin_addr.s_addr);
+                    Log("net: dropped %lld bytes from %s:%u: not a peer we talk to (%llu dropped)",
+                        static_cast<long long>(n), ip, bswap16(sa.sin_port),
+                        static_cast<unsigned long long>(drops));
+                }
+                continue;
+            }
             auto it = hdr ? port->by_vport.find(dst) : port->by_vport.end();
             if (it != port->by_vport.end()) {
                 q = it->second;
             } else if (!port->by_vport.empty()) {
-                // No socket on that vport (or no header): the first bound vport takes it.
-                // TODO(bbport): drop these when the source is neither a room member nor the relay
-                // server. First contact (STUN answers, the relay, a peer's first datagram after
-                // hole punching) must still get through, which needs testing with live players.
+                // No socket on that vport (or no header): the first bound vport takes it. The
+                // source is one we sent to (above).
                 q = port->by_vport.begin()->second;
                 forwarded = true;
             }
@@ -706,6 +730,10 @@ int dgram_send(int s, const void* buf, std::uint64_t len, int flags, const SceSo
     ssize_type n;
     std::uint8_t token[kStunTokenLen];
     sockaddr_in stun_sa{};
+    if (sock.port) {
+        std::lock_guard lk(sock.port->mu);
+        sock.port->sent.Sent(source_key(to->addr, to->port));
+    }
     if (sock.p2p && relay_target(to->addr, to->port, token, &stun_sa)) {
         thread_local std::vector<std::uint8_t> frame_storage(kMaxDatagram + 8 + kRelayHeader);
         std::uint8_t* frame = frame_storage.data();
@@ -1154,6 +1182,7 @@ bool P2pStun(const char* host, std::uint16_t sport, int timeout_ms, std::uint32_
         build_binding_request(req, port->stun_txid, relay != nullptr, have_token ? token : nullptr);
     port->stun_pending = true;
     port->stun_done = false;
+    port->sent.Sent(source_key(sa.sin_addr.s_addr, sa.sin_port)); // the STUN server and its relay
     lk.unlock();
     (void)sock_sendto(port->fd, req, req_len, true, &sa);
     lk.lock();
@@ -1196,6 +1225,10 @@ void P2pSignalSend(std::uint32_t addr, std::uint16_t port_host, const void* data
     }
     if (!port || !addr || !port_host || !data || len > 512) return;
     const std::uint16_t port_nbo = bswap16(port_host);
+    {
+        std::lock_guard lk(port->mu);
+        port->sent.Sent(source_key(addr, port_nbo));
+    }
     std::uint8_t token[kStunTokenLen];
     sockaddr_in stun_sa{};
     const bool relayed = relay_target(addr, port_nbo, token, &stun_sa);
@@ -1256,6 +1289,10 @@ void P2pPunch(const char* label, std::uint32_t addr, std::uint16_t port_host, st
         b.sin_addr.s_addr = local_addr;
         b.sin_port = bswap16(local_port);
         targets.push_back(b);
+    }
+    {
+        std::lock_guard lk(port->mu);
+        for (const sockaddr_in& t : targets) port->sent.Sent(source_key(t.sin_addr.s_addr, t.sin_port));
     }
     const std::string name = label ? label : "peer";
     if (g_punches.fetch_add(1) >= kMaxPunches) {

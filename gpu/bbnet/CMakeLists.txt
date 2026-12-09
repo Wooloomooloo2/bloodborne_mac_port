@@ -132,6 +132,10 @@ set_target_properties(bbnet-vendored-signaling-test PROPERTIES RUNTIME_OUTPUT_DI
     INTERPROCEDURAL_OPTIMIZATION OFF)
 
 # Inbound signaling size/queue caps (short, oversized, flood) — no network.
+add_executable(bbnet-filter-test EXCLUDE_FROM_ALL ../../tests/test_thd_filter.cpp)
+target_include_directories(bbnet-filter-test PRIVATE .)
+target_compile_options(bbnet-filter-test PRIVATE -UNDEBUG)
+set_target_properties(bbnet-filter-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_executable(bbnet-signaling-ingress-test EXCLUDE_FROM_ALL ../../tests/test_thd_signaling_ingress.cpp
     thd/thd_session.cpp)
 target_include_directories(bbnet-signaling-ingress-test PRIVATE ../../tests/thd_shim . thd
