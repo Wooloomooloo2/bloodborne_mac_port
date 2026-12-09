@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // The P2P port's source filter (thd_filter.h): only sources we sent to reach the game.
 #include "thd/thd_filter.h"
+#include "thd/thd_signal.h"
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <string>
 
 int main() {
     using BbThd::SourceFilter;
@@ -36,6 +39,22 @@ int main() {
     g.Sent(peer, t0 + hours(1));
     assert(g.Size() <= SourceFilter::kMax);
     assert(g.Allowed(peer, t0 + hours(1)));
+
+    // Signaling: the sender's id, and only a room member's address (any port) or the relay.
+    std::uint8_t pkt[BbThd::Signal::kPacket] = {0xfe, 'b', 'b', 's', 0x01, 0};
+    std::memcpy(pkt + 6, "Hunter_1", 8);
+    assert(BbThd::Signal::FromId(pkt) == "Hunter_1");
+    std::memset(pkt + 6, 'A', 16); // no NUL inside the field: 16 bytes, never past it
+    pkt[22] = 'B';
+    assert(BbThd::Signal::FromId(pkt) == std::string(16, 'A'));
+    std::memset(pkt + 6, 0, 16);
+    assert(BbThd::Signal::FromId(pkt).empty());
+    const std::uint32_t pub = 0x0a0b0c0d, lan = 0x6401a8c0, other = 0x01020304;
+    assert(BbThd::Signal::FromMember(pub, false, pub, lan));
+    assert(BbThd::Signal::FromMember(lan, false, pub, lan));
+    assert(!BbThd::Signal::FromMember(other, false, pub, lan));
+    assert(!BbThd::Signal::FromMember(0, false, 0, 0));
+    assert(BbThd::Signal::FromMember(other, true, pub, lan));
 
     std::puts("thd filter: ok");
     return 0;

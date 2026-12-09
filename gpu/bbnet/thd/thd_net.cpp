@@ -474,7 +474,9 @@ void p2p_reader(std::shared_ptr<UdpPort> port) {
         socklen_type sl = sizeof(sa);
         ssize_type n = sock_recvfrom(port->fd, buf, storage.size(), true, &sa, &sl);
         if (n < 0) continue;
+        bool via_relay = false;
         if (n >= 4 && buf[0] == kRelayMagic && buf[1] == kRelayToClient && from_relay_server(sa)) {
+            via_relay = true;
             // A relay delivery: the owner of that relay port's datagram, known as server:port.
             const std::uint16_t from_vport = static_cast<std::uint16_t>((buf[2] << 8) | buf[3]);
             std::memmove(buf, buf + 4, static_cast<std::size_t>(n - 4));
@@ -487,10 +489,32 @@ void p2p_reader(std::shared_ptr<UdpPort> port) {
             // short/oversized packets and bound how many sit on the dispatcher (any sender who
             // knows the P2P port could otherwise grow memory without a limit).
             const auto wire = static_cast<std::size_t>(n);
-            if (!Signal::WireOk(wire) || !SignalingQueueTry()) continue;
+            if (!Signal::WireOk(wire)) continue;
+            // Only a member of our room, from its address (or through the relay): a stranger's
+            // ActivationRequest would otherwise get an answer, open the source filter and make
+            // the vendored signaling keep a transport and a connection for it.
+            const std::string from = Signal::FromId(buf);
+            Peer member;
+            if (from.empty() || !PeersFindOnline(from, &member) ||
+                !Signal::FromMember(sa.sin_addr.s_addr, via_relay, member.addr, member.local_addr)) {
+                static std::atomic<std::uint64_t> refused{0};
+                const std::uint64_t r = ++refused;
+                if (Trace() || r <= 8 || r % 1000 == 0) {
+                    char ip[32];
+                    write_ipv4(ip, sizeof(ip), sa.sin_addr.s_addr);
+                    Log("net: signaling from %s:%u refused: not a room member's address (%llu refused)", ip,
+                        bswap16(sa.sin_port), static_cast<unsigned long long>(r));
+                }
+                continue;
+            }
+            if (!SignalingQueueTry()) continue;
             {
                 std::lock_guard lk(port->mu);
-                note_heard(*port, source_key(sa.sin_addr.s_addr, sa.sin_port));
+                const std::uint64_t key = source_key(sa.sin_addr.s_addr, sa.sin_port);
+                note_heard(*port, key);
+                // A member's real source (behind some NATs not the port the server announced)
+                // may send the game its datagrams too.
+                port->sent.Sent(key);
             }
             std::vector<std::uint8_t> packet(buf, buf + Signal::kPacket);
             const std::uint32_t from_addr = sa.sin_addr.s_addr;
