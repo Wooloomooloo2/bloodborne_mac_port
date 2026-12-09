@@ -19,6 +19,16 @@ enum SaveFolder {
         return false
     }
 
+    /// Since 0.7.0 online play is in the regular app. A player whose Bloodborne Beta played its own
+    /// copy of the saves (launch-beta.conf's BB_SAVE_DIR = <data>/savedata-beta) is offered that
+    /// folder, so the progress made online isn't left behind; nil when there is nothing to offer.
+    static func betaSavesToOffer(betaConfig: LaunchConfig, betaSaveDir: URL, current: URL) -> URL? {
+        let beta = betaSaveDir.standardizedFileURL.path
+        guard betaConfig.saveDir?.standardizedFileURL.path == beta, current.standardizedFileURL.path != beta,
+              hasSaves(betaSaveDir) else { return nil }
+        return betaSaveDir
+    }
+
     /// Moving from a folder with saves to another without any: offer to copy them.
     static func shouldOfferCopy(from old: URL, to new: URL) -> Bool {
         old.standardizedFileURL.path != new.standardizedFileURL.path && hasSaves(old) && !hasSaves(new)

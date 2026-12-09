@@ -32,13 +32,8 @@ struct UpdateView: View {
                 get: { model.config.testBuilds }, set: { model.setUpdatePreference(testBuilds: $0) }))
                 .help("Also offer pre-releases and test builds: early fixes that may not be finished.")
             if model.isBetaApp {
-                Text("This is the online play beta. It updates to newer betas only; the regular Bloodborne app next to it updates itself. To stop testing, turn the beta off in the regular app's update window.")
+                Text("This is the online play beta. It updates to newer betas only; the regular Bloodborne app next to it updates itself. Online play is now in the regular app (0.7.0 and later): you can move this one to the Trash.")
                     .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Toggle("Online play beta (0.7)", isOn: Binding(
-                    get: { model.onlineBeta }, set: { model.setOnlineBeta($0) }))
-                    .disabled(updater.busy)
-                    .help("Offer the online play beta, installed as a second app (Bloodborne Beta) next to this one: the game's own co-op and messages through a community server. Unfinished.")
             }
             buttons
         }

@@ -78,7 +78,7 @@ struct LauncherView: View {
                         .controlSize(.large)
                         .disabled(!model.canPlay)
                         .help(model.benchmarkProblem ?? "Measures how the game runs on this Mac: about 6 minutes, with its own save and settings")
-                    if model.otherApp != nil {
+                    if model.isBetaApp, model.otherApp != nil {
                         Button(model.isBetaApp ? "Play Regular Version" : "Play Beta", action: model.playOtherApp)
                             .controlSize(.large)
                             .disabled(model.running)
@@ -198,8 +198,8 @@ struct LauncherView: View {
             }
             .formStyle(.grouped)
             Form {
-                if !model.isBetaApp {
-                    onlineBetaInvite
+                if showsBetaRetirement {
+                    betaRetirement
                 }
                 Section("Effects") {
                     ForEach(GameSettings.visualEffects) { effect in
@@ -212,28 +212,24 @@ struct LauncherView: View {
         }
     }
 
-    /// The regular app's invitation to the online play beta (Bloodborne Beta.app next to it).
-    @ViewBuilder private var onlineBetaInvite: some View {
-        Section("Online play (beta)") {
-            if model.otherApp != nil {
-                Label("Bloodborne Beta is installed next to this app", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text("Play Beta (below) starts the online beta; Play starts this version, as before.")
+    /// Since 0.7.0 online play is in this app: Bloodborne Beta, if still installed next to it, and
+    /// the beta's own copy of the saves, if it played one.
+    private var showsBetaRetirement: Bool { !model.isBetaApp && (model.otherApp != nil || model.betaSavesToOffer != nil) }
+
+    @ViewBuilder private var betaRetirement: some View {
+        Section("Bloodborne Beta") {
+            Label("Online play is now part of Bloodborne", systemImage: "globe")
+                .font(.headline)
+            Text("Set it up on the Online tab. Bloodborne Beta is no longer needed.")
+                .font(.callout)
+            if model.betaSavesToOffer != nil {
+                Text("The beta played its own copy of your saves.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Leave the Beta…") { model.setOnlineBeta(false) }
-            } else if model.onlineBeta {
-                Text("You joined the beta, but it isn't installed yet.")
-                Button("Download the Beta…", action: model.checkForUpdatesNow)
-                    .buttonStyle(.borderedProminent)
-                Button("Leave the Beta") { model.setOnlineBeta(false) }
-                    .buttonStyle(.link)
-            } else {
-                Label("Online play is here, as a beta", systemImage: "globe")
-                    .font(.headline)
-                Text("Co-op with the bells, messages, bloodstains and ghosts through a community server. It installs as a second app, Bloodborne Beta: **this version stays as it is and stays playable**, and you choose which one to start. Your saves are backed up before every beta launch.")
-                    .font(.callout)
-                Button("Join the Beta…") { model.setOnlineBeta(true) }
-                    .buttonStyle(.borderedProminent)
+                Button("Use the Beta's Saves…", action: model.useBetaSaves)
+                    .disabled(model.running)
+            }
+            if model.otherApp != nil {
+                Button("Move Bloodborne Beta to the Trash…", action: model.retireBeta)
                     .disabled(model.running)
             }
         }

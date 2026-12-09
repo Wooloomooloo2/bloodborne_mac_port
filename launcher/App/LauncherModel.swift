@@ -684,8 +684,8 @@ final class LauncherModel: ObservableObject {
         guard config.checkUpdates == true, !running, Updates.isDue(last: config.lastUpdateCheck, now: Date()) else { return }
         config.lastUpdateCheck = Date()
         save()
-        Task { await updater.check(includeTestBuilds: config.testBuilds, offerBeta: onlineBeta,
-                                   installedBeta: installedBetaVersion, skipping: config.skippedVersion, manual: false) }
+        Task { await updater.check(includeTestBuilds: config.testBuilds, offerBeta: false,
+                                   installedBeta: nil, skipping: config.skippedVersion, manual: false) }
     }
 
     /// Automatic checks are off until the player agrees: asked once, at the first start with the
@@ -704,8 +704,8 @@ final class LauncherModel: ObservableObject {
 
     /// The app menu's Check for Updates….
     func checkForUpdatesNow() {
-        Task { await updater.check(includeTestBuilds: config.testBuilds, offerBeta: onlineBeta,
-                                   installedBeta: installedBetaVersion, skipping: nil, manual: true) }
+        Task { await updater.check(includeTestBuilds: config.testBuilds, offerBeta: false,
+                                   installedBeta: nil, skipping: nil, manual: true) }
     }
 
     func installUpdate() {
@@ -730,11 +730,9 @@ final class LauncherModel: ObservableObject {
         save()
     }
 
-    // MARK: The online play beta (Bloodborne Beta.app next to the regular app)
+    // MARK: Bloodborne Beta (the online play beta, 0.7.0 betas), next to the regular app
 
     var isBetaApp: Bool { updater.isBetaApp }
-    /// The regular app offers the beta (to install next to it).
-    var onlineBeta: Bool { config.onlineBeta ?? false }
     /// The other app of the pair next to this one: the beta from the regular app, and back.
     @Published private(set) var otherApp: URL?
 
@@ -744,13 +742,6 @@ final class LauncherModel: ObservableObject {
         let identifier = isBetaApp ? Updates.bundleIdentifier : Updates.betaBundleIdentifier
         let info = NSDictionary(contentsOf: other.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
         otherApp = info?["CFBundleIdentifier"] as? String == identifier && other.path != here.path ? other : nil
-    }
-
-    /// The beta next to the regular app: its version, for the update check.
-    var installedBetaVersion: ReleaseVersion? {
-        guard !isBetaApp, let otherApp else { return nil }
-        let info = NSDictionary(contentsOf: otherApp.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
-        return (info?["CFBundleVersion"] as? String).flatMap(ReleaseVersion.init)
     }
 
     /// Play Beta (or Play Regular Version in the beta): the other app starts the game and this
@@ -774,26 +765,14 @@ final class LauncherModel: ObservableObject {
         }
     }
 
-    /// Joining asks first, then looks for the beta at once (installed next to this app); leaving
-    /// offers to move the beta app to the Trash.
-    func setOnlineBeta(_ on: Bool) {
-        // (Leaving also works for a beta installed by hand, with the switch never turned on.)
-        guard on != onlineBeta || (!on && otherApp != nil), !updater.busy, !isBetaApp else { return }
-        let alert = NSAlert()
-        if on {
-            alert.alertStyle = .warning
-            alert.messageText = "Try the online play beta?"
-            alert.informativeText = """
-                The beta (version 0.7) adds the game's own online play: messages, bloodstains, ghosts and co-op with the bells, through a community server. It is unfinished: invasions don't work yet, and you may meet bugs this version doesn't have.
-
-                It installs as a second app, Bloodborne Beta, next to this one: this version stays, and the launcher's Play Beta starts the beta. Before every beta launch your saves are backed up; in the beta you can also give it its own copy of the saves. While online play is on, mods and cheats are off.
-                """
-            alert.addButton(withTitle: "Join the Beta")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        } else if let otherApp {
+    /// Since 0.7.0 online play is in this app: Bloodborne Beta next to it is no longer needed.
+    /// Offers to move it to the Trash, and stops offering betas.
+    func retireBeta() {
+        guard !isBetaApp, !updater.busy else { return }
+        if let otherApp {
+            let alert = NSAlert()
             alert.messageText = "Move Bloodborne Beta to the Trash?"
-            alert.informativeText = "It is no longer offered either way. Your saves and settings stay; backups made before beta launches are in the Backups window."
+            alert.informativeText = "Online play is now part of Bloodborne (the Online tab), so the beta is no longer needed. Your saves and settings stay; backups made before beta launches are in the Backups window."
             alert.addButton(withTitle: "Move to Trash")
             alert.addButton(withTitle: "Keep It")
             if alert.runModal() == .alertFirstButtonReturn {
@@ -803,10 +782,29 @@ final class LauncherModel: ObservableObject {
                 refreshOtherApp()
             }
         }
-        config.onlineBeta = on
-        config.skippedVersion = nil
+        config.onlineBeta = nil
         save()
-        if on { checkForUpdatesNow() }
+    }
+
+    /// The beta's own copy of the saves (when the beta played one): offered once online play is here.
+    var betaSavesToOffer: URL? {
+        guard !isBetaApp else { return nil }
+        let betaConf = LaunchConfig(ini: IniFile(contentsOf: Layout.betaLaunchConf(env)))
+        return SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaSaveDir, current: saveDir)
+    }
+
+    /// Plays the beta's copy of the saves from now on (the regular ones stay where they are).
+    func useBetaSaves() {
+        guard let folder = betaSavesToOffer, !running else { return }
+        let alert = NSAlert()
+        alert.messageText = "Play the beta's copy of your saves?"
+        alert.informativeText = "Bloodborne Beta played its own copy of your saves (\(folder.path)). Bloodborne will use that folder from now on, with the progress you made in the beta. Your other saves stay in \(saveDir.path); you can switch back under Saves & Folders."
+        alert.addButton(withTitle: "Use the Beta's Saves")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        config.saveDir = folder
+        saveProblem = nil
+        save()
     }
 
     // MARK: The beta's saves: shared with the regular app (default) or its own copy

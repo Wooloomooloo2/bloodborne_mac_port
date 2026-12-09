@@ -632,6 +632,28 @@ do {
     check((try? Updates.newestBeta(json: betaJSON, installed: nil))??.zip.lastPathComponent == "Bloodborne-OnlineBeta-macOS-0.7.0-beta2.zip", "the beta's own zip")
     check(offered("0.7.0-beta1", betaApp: true) == "mac-v0.7.0-beta2" && offered("0.7.0-beta2", betaApp: true) == nil, "the beta app: next beta; up to date")
     check(offered("0.7.0-beta2", tests: true, betaApp: true) == nil, "the beta app: never a regular version")
+    // 0.7.0: online play in the regular app. 0.5.x moves to it; a beta app stays on its beta.
+    let fullJSON = Data(("[" + [release("mac-v0.7.0"), release("mac-v0.7.0-beta3", prerelease: true,
+                                asset: "Bloodborne-OnlineBeta-macOS-0.7.0-beta3.zip"), release("mac-v0.5.17")]
+        .joined(separator: ",") + "]").utf8)
+    check(((try? Updates.newest(json: fullJSON, current: v("0.5.17"), includeTestBuilds: false)) ?? nil)?.tag == "mac-v0.7.0",
+          "0.7.0 reaches the regular app")
+    check(((try? Updates.newest(json: fullJSON, current: v("0.7.0-beta3"), includeTestBuilds: true, betaApp: true)) ?? nil) == nil,
+          "the beta app isn't replaced by the regular one")
+    do {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("bb-beta-saves-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let betaDir = root.appendingPathComponent("savedata-beta"), regular = root.appendingPathComponent("user/savedata")
+        var betaConf = LaunchConfig()
+        betaConf.saveDir = betaDir
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: regular) == nil, "beta saves: none yet")
+        try? FileManager.default.createDirectory(at: betaDir.appendingPathComponent("SPRJ0005"), withIntermediateDirectories: true)
+        try? Data([1]).write(to: betaDir.appendingPathComponent("SPRJ0005/userdata0000"))
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: regular) == betaDir, "beta saves: offered")
+        check(SaveFolder.betaSavesToOffer(betaConfig: betaConf, betaSaveDir: betaDir, current: betaDir) == nil, "beta saves: already used")
+        check(SaveFolder.betaSavesToOffer(betaConfig: LaunchConfig(), betaSaveDir: betaDir, current: regular) == nil,
+              "beta saves: the beta shared the regular saves")
+    }
     check(Updates.isBetaApp(bundleIdentifier: Updates.betaBundleIdentifier) && !Updates.isBetaApp(bundleIdentifier: Updates.bundleIdentifier)
           && Updates.appName(beta: true) == "Bloodborne Beta.app", "beta identity")
     let betaInfo: [String: Any] = ["CFBundleIdentifier": Updates.betaBundleIdentifier, "CFBundleVersion": "0.7.0-beta2"]
