@@ -48,6 +48,7 @@ final class ModsModel: ObservableObject {
     @Published private(set) var modsProblem: String?
     @Published private(set) var cheats: [CheatInfo] = []
     @Published private(set) var external: [ExternalPatch] = []
+    @Published private(set) var goldhenCheats: [GoldhenCheat] = []
     @Published private(set) var patchesProblem: String?
     @Published private(set) var importing = false
     @Published var selection: String?
@@ -84,7 +85,8 @@ final class ModsModel: ObservableObject {
         let modsCommand = layout.pythonCommand(script: "mods.py")
             + ["--report", "--mods-dir", files.mods.path, "--config", files.modsConfig.path]
         let patchesCommand = layout.pythonCommand(script: "patches.py")
-            + ["--list", "--patches-dir", files.patches.path, "--patches-config", files.patchesConfig.path]
+            + ["--list", "--patches-dir", files.patches.path, "--patches-config", files.patchesConfig.path,
+               "--cheats-dir", files.cheats.path, "--cheats-config", files.cheatsConfig.path]
         Task.detached {
             let report = Self.runScript(modsCommand, ModReport.decode)
             let patches = Self.runScript(patchesCommand, PatchList.decode)
@@ -103,6 +105,7 @@ final class ModsModel: ObservableObject {
                 case let .success(p):
                     self.cheats = p.cheats
                     self.external = p.external
+                    self.goldhenCheats = p.goldhen_cheats
                     self.patchesProblem = nil
                 case let .failure(f):
                     self.patchesProblem = f.message
@@ -286,6 +289,41 @@ final class ModsModel: ObservableObject {
     }
 
     func openPatchesFolder() { open(files.patches) }
+
+    func setGoldhen(_ key: String, _ on: Bool) {
+        var selection = PatchSelection(contentsOf: files.cheatsConfig)
+        selection.set(key, on: on)
+        do {
+            try selection.write(to: files.cheatsConfig)
+            goldhenCheats = goldhenCheats.map { var c = $0; if c.key == key { c.enabled = on }; return c }
+        } catch {
+            patchesProblem = "Could not save \(files.cheatsConfig.lastPathComponent): \(error.localizedDescription)"
+        }
+        launcher.refreshEnabledMods()
+    }
+
+    func openCheatsFolder() { open(files.cheats) }
+
+    func isSaveMax(_ key: String) -> Bool {
+        switch key {
+        case "shard": return launcher.settings.saveMaxBloodStoneShard
+        case "twin": return launcher.settings.saveMaxTwinBloodStoneShards
+        case "chunk": return launcher.settings.saveMaxBloodStoneChunk
+        default: return launcher.settings.saveMaxBloodRock
+        }
+    }
+
+    func setSaveMax(_ key: String, _ on: Bool) {
+        guard !launcher.running else { return }
+        switch key {
+        case "shard": launcher.settings.saveMaxBloodStoneShard = on
+        case "twin": launcher.settings.saveMaxTwinBloodStoneShards = on
+        case "chunk": launcher.settings.saveMaxBloodStoneChunk = on
+        default: launcher.settings.saveMaxBloodRock = on
+        }
+        objectWillChange.send()
+        launcher.save()
+    }
 }
 
 struct ModsView: View {
@@ -401,17 +439,14 @@ struct ModsView: View {
                             .font(.caption).foregroundStyle(.orange)
                     }
                     ForEach(entry.cheats) { cheat in
-                        Toggle(isOn: Binding(get: { model.isOn(cheat) }, set: { model.setCheat(cheat, $0) })) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(cheat.label)
-                                if !cheat.note.isEmpty {
-                                    Text(cheat.note).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                                }
-                            }
-                        }
-                        .help(cheat.note)
-                        .disabled(launcher.running)
+                        cheatToggle(cheat.label, caption: cheat.note,
+                                    isOn: Binding(get: { model.isOn(cheat) }, set: { model.setCheat(cheat, $0) }),
+                                    help: cheat.note)
                     }
+                }
+                if entry.group == "Cheats" {
+                    goldhenSection
+                    saveEditsSection
                 }
             }
             Section {
@@ -420,6 +455,61 @@ struct ModsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// One row style for every kind of cheat on this page.
+    private func cheatToggle(_ label: String, caption: String = "", badge: String? = nil,
+                             isOn: Binding<Bool>, help: String = "") -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label)
+                    if let badge {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                    }
+                }
+                if !caption.isEmpty {
+                    Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                }
+            }
+        }
+        .help(help.isEmpty ? label : help)
+        .disabled(launcher.running)
+    }
+
+    private var goldhenSection: some View {
+        Section("GoldHEN cheats") {
+            Text("GoldHEN JSON cheats from the cheats folder (cheats/json), applied at the next start. Only checkbox cheats are supported; other types are skipped.")
+                .font(.caption).foregroundStyle(.secondary)
+            if model.goldhenCheats.isEmpty {
+                Text("No GoldHEN cheat files found.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(model.goldhenCheats) { cheat in
+                cheatToggle(cheat.name, caption: "\(cheat.file) · \(cheat.type)", badge: "GoldHEN",
+                            isOn: Binding(get: { cheat.enabled }, set: { model.setGoldhen(cheat.key, $0) }))
+            }
+            Button("Open Cheats Folder", action: model.openCheatsFolder)
+        }
+    }
+
+    private var saveEditsSection: some View {
+        Section("Save edits") {
+            Text("Applied once to your save before the next launch (the save is backed up first). Each needs at least 1 in inventory or storage.")
+                .font(.caption).foregroundStyle(.orange)
+            cheatToggle("Max Blood Stone Shards", caption: "999 · needs 1 in inventory or storage", badge: "Save edit",
+                        isOn: Binding(get: { model.isSaveMax("shard") }, set: { model.setSaveMax("shard", $0) }))
+            cheatToggle("Max Twin Blood Stone Shards", caption: "999 · needs 1 in inventory or storage", badge: "Save edit",
+                        isOn: Binding(get: { model.isSaveMax("twin") }, set: { model.setSaveMax("twin", $0) }))
+            cheatToggle("Max Blood Stone Chunks", caption: "999 · needs 1 in inventory or storage", badge: "Save edit",
+                        isOn: Binding(get: { model.isSaveMax("chunk") }, set: { model.setSaveMax("chunk", $0) }))
+            cheatToggle("Max Blood Rocks", caption: "999 · needs 1 in inventory or storage", badge: "Save edit",
+                        isOn: Binding(get: { model.isSaveMax("rock") }, set: { model.setSaveMax("rock", $0) }))
+        }
     }
 
     // MARK: Patch files

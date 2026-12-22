@@ -12,6 +12,8 @@ struct ModFiles: Equatable {
     var modsConfig: URL
     var patches: URL
     var patchesConfig: URL
+    var cheats: URL
+    var cheatsConfig: URL
     var backups: URL
 
     init(dataDir: URL, env: [String: String] = [:]) {
@@ -23,6 +25,8 @@ struct ModFiles: Equatable {
         modsConfig = path("BB_MODS_CONFIG", "mods.json")
         patches = path("BB_PATCHES_DIR", "patches")
         patchesConfig = path("BB_PATCHES_CONFIG", "patches.json")
+        cheats = path("BB_CHEATS_DIR", "cheats/json")
+        cheatsConfig = path("BB_CHEATS_CONFIG", "cheats.json")
         backups = dataDir.appendingPathComponent("save-backups")
     }
 }
@@ -140,9 +144,34 @@ struct ExternalPatch: Codable, Equatable, Identifiable {
     var id: String { key }
 }
 
+struct GoldhenCheat: Codable, Equatable, Identifiable {
+    var key: String
+    var file: String
+    var name: String
+    var type: String
+    var enabled: Bool
+    var id: String { key }
+}
+
 struct PatchList: Codable, Equatable {
     var cheats: [CheatInfo]
     var external: [ExternalPatch]
+    var goldhen_cheats: [GoldhenCheat] = []
+
+    enum CodingKeys: String, CodingKey { case cheats, external, goldhen_cheats }
+
+    init(cheats: [CheatInfo], external: [ExternalPatch], goldhen_cheats: [GoldhenCheat] = []) {
+        self.cheats = cheats
+        self.external = external
+        self.goldhen_cheats = goldhen_cheats
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cheats = try c.decode([CheatInfo].self, forKey: .cheats)
+        external = try c.decode([ExternalPatch].self, forKey: .external)
+        goldhen_cheats = try c.decodeIfPresent([GoldhenCheat].self, forKey: .goldhen_cheats) ?? []
+    }
 
     static func decode(_ json: String) throws -> PatchList {
         try JSONDecoder().decode(PatchList.self, from: Data(json.utf8))

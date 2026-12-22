@@ -151,7 +151,11 @@ elif [[ -n ${scaled_output:-} ]]; then
     echo "Output ${scaled_output}: scene ${scaled_render}, direct memory ${BB_DMEM_MB:-5056} MiB (live_resolution=1: live changes)"
 fi
 "$PYTHON" scripts/patches.py --out "$out" --fps "$fps" --extra "$launch_patches" --settings "$BB_CONFIG" --game-dir "$game" --render-res "${BB_RENDER_RES:-}" --output-res "${BB_OUTPUT_RES:-}" \
-    --patches-dir "${BB_PATCHES_DIR:-$data/patches}" --patches-config "${BB_PATCHES_CONFIG:-$data/patches.json}"
+    --patches-dir "${BB_PATCHES_DIR:-$data/patches}" --patches-config "${BB_PATCHES_CONFIG:-$data/patches.json}" \
+    --cheats-dir "${BB_CHEATS_DIR:-$data/cheats/json}" --cheats-config "${BB_CHEATS_CONFIG:-$data/cheats.json}"
+if grep -qE '^save_max_(blood_stone_shard|twin_blood_stone_shards|blood_stone_chunk|blood_rock)=1' "$BB_CONFIG" 2>/dev/null; then
+    "$PYTHON" scripts/save_patches.py --savedata "${BB_USER_DIR:-$data/user}/savedata" --ini "$BB_CONFIG" --clear-ini || true
+fi
 if [[ -z ${BB_VBLANK_HZ:-} ]]; then
     case $fps in uncap) export BB_VBLANK_HZ=0 ;; 90) export BB_VBLANK_HZ=90 ;; *) export BB_VBLANK_HZ=60 ;; esac
     export BB_LAUNCH_AUTO_VBLANK=$BB_VBLANK_HZ

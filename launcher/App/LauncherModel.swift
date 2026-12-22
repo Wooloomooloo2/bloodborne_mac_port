@@ -92,8 +92,12 @@ final class LauncherModel: ObservableObject {
     }
     var saveDir: URL { config.saveDir ?? SaveFolder.defaultURL(dataDir: dataDir) }
     var modFiles: ModFiles { ModFiles(dataDir: dataDir, env: env) }
+    var goldhenCheatKeys: [String] { PatchSelection(contentsOf: modFiles.cheatsConfig).enabled }
     /// "2 mods · 1 cheat on" next to the Mods & Cheats… button.
-    var modsSummary: String { Cheats.summary(mods: enabledMods.count, cheats: settings.cheats.count) }
+    var modsSummary: String {
+        Cheats.summary(mods: enabledMods.count,
+                       cheats: settings.cheats.count + goldhenCheatKeys.count + settings.saveEditKeys.count)
+    }
     var outputChoices: [PixelSize] {
         Resolution.outputs.contains(settings.output) ? Resolution.outputs : Resolution.outputs + [settings.output]
     }
@@ -342,7 +346,9 @@ final class LauncherModel: ObservableObject {
     private func backUpSavesIfNeeded() -> Bool {
         refreshEnabledMods()
         let backups = backupDir
-        let signature = ModSignature(mods: enabledMods, cheats: settings.cheats)
+        let signature = ModSignature(
+            mods: enabledMods,
+            cheats: settings.cheats + goldhenCheatKeys.map { "goldhen:" + $0 } + settings.saveEditKeys)
         guard let reason = SaveBackup.launchReason(mods: signature, lastMods: SaveBackup.lastSignature(backups: backups),
                                                    version: appVersion, lastVersion: SaveBackup.lastVersion(backups: backups),
                                                    isBeta: updater.current?.isBeta == true) else { return true }
