@@ -446,30 +446,6 @@ struct ModsView: View {
             if let problem = model.patchesProblem {
                 Text(problem).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             }
-            Section("More cheats & edits") {
-                Button { cheatsDetail = .goldhen } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("GoldHEN cheats")
-                            Text(goldhenSummary).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-                Button { cheatsDetail = .saveEdits } label: {
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Save edits")
-                            Text("One-way edits to your save — cannot be turned off once applied").font(.caption).foregroundStyle(.orange)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
             ForEach(Cheats.grouped(model.cheats), id: \.group) { entry in
                 Section(entry.group) {
                     if entry.group == "Cheats" {
@@ -486,6 +462,32 @@ struct ModsView: View {
             Section {
                 Text("Applies at the next start. Options that can't be combined turn each other off.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("More cheats & edits") {
+                Button { cheatsDetail = .goldhen } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GoldHEN cheats")
+                            Text(goldhenSummary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button { cheatsDetail = .saveEdits } label: {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Save edits")
+                            Text("One-way edits to your save — cannot be turned off once applied").font(.caption).foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .formStyle(.grouped)
