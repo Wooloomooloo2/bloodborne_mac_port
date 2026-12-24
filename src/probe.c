@@ -571,6 +571,11 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
+/* Patch writes in the padding between segments (GoldHEN cheat caves): recorded here so
+ * their pages can be made executable after the segment protections below. */
+static uint64_t patch_gap_ranges[64][2];
+static uint64_t patch_gap_count;
+static void *cheat_scratch;
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -579,6 +584,8 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
     char magic[8];
     if (!f || fread(magic,1,8,f)!=8 || memcmp(magic,"BBPATCH2",8)) fail("invalid patch file");
     uint64_t base=read64(f), count=read64(f), bytes=0, rebased=0;
+    uint64_t span_end=0;
+    for (uint64_t i=0;i<ns;++i) if (segments[i].address+segments[i].size>span_end) span_end=segments[i].address+segments[i].size;
     unsigned char data[4096];
     const char *conflict=NULL;
     int checked=runtime_validate_patch_set(f,count,&conflict);
@@ -586,7 +593,7 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
     if (checked) fail("bad patch entry or file extent");
     for (uint64_t i=0;i<count;++i) {
         uint64_t offset=read64(f), length=read64(f);
-        if (!length || length>sizeof(data) || !mapped(segments,ns,offset,length) || fread(data,1,length,f)!=length)
+        if (!length || length>sizeof(data) || offset+length>span_end || fread(data,1,length,f)!=length)
             fail("bad patch entry");
         uint64_t slots[sizeof(data)/8]; size_t nslots=0;
         for (uint64_t r=0;r<nr;++r) {
@@ -597,6 +604,19 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
             if (value<base || !mapped(segments,ns,value-base,1)) fail("patch writes a pointer outside the image");
             slots[nslots++]=target;
         }
+        /* GoldHEN master trampolines save a register to fixed scratch VA 0x4000, which
+         * macOS cannot map (PAGEZERO): point that store at an allocated page instead. */
+        if (length>=10 && data[0]==0x48 && data[1]==0xA3) {
+            uint64_t fixed; memcpy(&fixed,data+2,8);
+            if (fixed==0x4000) {
+                if (!cheat_scratch) {
+                    cheat_scratch=mmap(NULL,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+                    if (cheat_scratch==MAP_FAILED) fail("cannot allocate cheat scratch page");
+                }
+                uint64_t page=(uint64_t)(uintptr_t)cheat_scratch;
+                memcpy(data+2,&page,8);
+            }
+        }
         memcpy(image+offset,data,length);
         for (size_t s=0;s<nslots;++s) {
             uint64_t value;
@@ -606,10 +626,29 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
         }
         rebased+=nslots;
         bytes+=length;
+        if (!mapped(segments,ns,offset,length) && patch_gap_count<64) {
+            patch_gap_ranges[patch_gap_count][0]=offset;
+            patch_gap_ranges[patch_gap_count][1]=offset+length;
+            patch_gap_count++;
+        }
     }
     if (fgetc(f)!=EOF) fail("trailing data in patch file");
     fclose(f);
     printf("Patches: %" PRIu64 " writes, %" PRIu64 " bytes applied, %" PRIu64 " pointers rebased\n",count,bytes,rebased);
+}
+/* Make patched pages in the gaps between segments executable (cheat caves live there). */
+static void protect_patch_gaps(Segment *segments, uint64_t ns) {
+    const uint64_t page=4096;
+    for (uint64_t r=0;r<patch_gap_count;++r) {
+        uint64_t start=patch_gap_ranges[r][0] & ~(page-1);
+        uint64_t end=(patch_gap_ranges[r][1]+page-1) & ~(page-1);
+        for (uint64_t at=start;at<end;at+=page) {
+            int in_segment=0;
+            for (uint64_t i=0;i<ns;++i)
+                if (at<segments[i].address+segments[i].size && segments[i].address<at+page) in_segment=1;
+            if (!in_segment && mprotect(image+at,page,PROT_READ|PROT_EXEC)) fail("cannot protect patch cave");
+        }
+    }
 }
 /* Restarts the game through run.sh (the settings menu: a new render resolution is a patch
  * applied at start). Descriptors end with the exec so the old GPU device and its memory are
@@ -970,6 +1009,7 @@ int main(int argc, char **argv) {
         if ((segments[i].flags & 1) && entry >= segments[i].address && entry - segments[i].address < segments[i].size)
             executable_entry = 1;
     }
+    protect_patch_gaps(segments, ns);
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
     if (native_libc) {

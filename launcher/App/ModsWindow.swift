@@ -48,6 +48,7 @@ final class ModsModel: ObservableObject {
     @Published private(set) var modsProblem: String?
     @Published private(set) var cheats: [CheatInfo] = []
     @Published private(set) var external: [ExternalPatch] = []
+    @Published private(set) var goldhenCheats: [GoldhenCheat] = []
     @Published private(set) var patchesProblem: String?
     @Published private(set) var importing = false
     @Published var selection: String?
@@ -84,7 +85,8 @@ final class ModsModel: ObservableObject {
         let modsCommand = layout.pythonCommand(script: "mods.py")
             + ["--report", "--mods-dir", files.mods.path, "--config", files.modsConfig.path]
         let patchesCommand = layout.pythonCommand(script: "patches.py")
-            + ["--list", "--patches-dir", files.patches.path, "--patches-config", files.patchesConfig.path]
+            + ["--list", "--patches-dir", files.patches.path, "--patches-config", files.patchesConfig.path,
+               "--cheats-dir", files.cheats.path, "--cheats-config", files.cheatsConfig.path]
         Task.detached {
             let report = Self.runScript(modsCommand, ModReport.decode)
             let patches = Self.runScript(patchesCommand, PatchList.decode)
@@ -103,6 +105,7 @@ final class ModsModel: ObservableObject {
                 case let .success(p):
                     self.cheats = p.cheats
                     self.external = p.external
+                    self.goldhenCheats = p.goldhen_cheats
                     self.patchesProblem = nil
                 case let .failure(f):
                     self.patchesProblem = f.message
@@ -286,6 +289,41 @@ final class ModsModel: ObservableObject {
     }
 
     func openPatchesFolder() { open(files.patches) }
+
+    func setGoldhen(_ key: String, _ on: Bool) {
+        var selection = PatchSelection(contentsOf: files.cheatsConfig)
+        selection.set(key, on: on)
+        do {
+            try selection.write(to: files.cheatsConfig)
+            goldhenCheats = goldhenCheats.map { var c = $0; if c.key == key { c.enabled = on }; return c }
+        } catch {
+            patchesProblem = "Could not save \(files.cheatsConfig.lastPathComponent): \(error.localizedDescription)"
+        }
+        launcher.refreshEnabledMods()
+    }
+
+    func openCheatsFolder() { open(files.cheats) }
+
+    func isSaveMax(_ key: String) -> Bool {
+        switch key {
+        case "shard": return launcher.settings.saveMaxBloodStoneShard
+        case "twin": return launcher.settings.saveMaxTwinBloodStoneShards
+        case "chunk": return launcher.settings.saveMaxBloodStoneChunk
+        default: return launcher.settings.saveMaxBloodRock
+        }
+    }
+
+    func setSaveMax(_ key: String, _ on: Bool) {
+        guard !launcher.running else { return }
+        switch key {
+        case "shard": launcher.settings.saveMaxBloodStoneShard = on
+        case "twin": launcher.settings.saveMaxTwinBloodStoneShards = on
+        case "chunk": launcher.settings.saveMaxBloodStoneChunk = on
+        default: launcher.settings.saveMaxBloodRock = on
+        }
+        objectWillChange.send()
+        launcher.save()
+    }
 }
 
 struct ModsView: View {
@@ -297,6 +335,9 @@ struct ModsView: View {
     // Not a TabView (LauncherView: #47, a SwiftUI accessibility loop on macOS 26.0.1).
     private enum Page: Hashable { case mods, cheats, patches }
     @State private var page = Page.mods
+
+    private enum CheatsDetail: Hashable { case goldhen, saveEdits }
+    @State private var cheatsDetail: CheatsDetail?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -319,6 +360,7 @@ struct ModsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: ModsView.size.width, minHeight: ModsView.size.height)
+        .onChange(of: page) { _, _ in cheatsDetail = nil }
     }
 
     private func problem(_ text: String?) -> some View {
@@ -386,6 +428,16 @@ struct ModsView: View {
     // MARK: Cheats
 
     private var cheatsPage: some View {
+        Group {
+            switch cheatsDetail {
+            case .goldhen: goldhenDetailPage
+            case .saveEdits: saveEditsDetailPage
+            case nil: cheatsOverviewPage
+            }
+        }
+    }
+
+    private var cheatsOverviewPage: some View {
         Form {
             if launcher.running {
                 Text("The game is running: these apply at the next start, change them once it has ended.")
@@ -401,21 +453,142 @@ struct ModsView: View {
                             .font(.caption).foregroundStyle(.orange)
                     }
                     ForEach(entry.cheats) { cheat in
-                        Toggle(isOn: Binding(get: { model.isOn(cheat) }, set: { model.setCheat(cheat, $0) })) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(cheat.label)
-                                if !cheat.note.isEmpty {
-                                    Text(cheat.note).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                                }
-                            }
-                        }
-                        .help(cheat.note)
-                        .disabled(launcher.running)
+                        cheatToggle(cheat.label, caption: cheat.note,
+                                    isOn: Binding(get: { model.isOn(cheat) }, set: { model.setCheat(cheat, $0) }),
+                                    help: cheat.note)
                     }
                 }
             }
             Section {
                 Text("Applies at the next start. Options that can't be combined turn each other off.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("More cheats & edits") {
+                Button { cheatsDetail = .goldhen } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GoldHEN cheats")
+                            Text(goldhenSummary).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button { cheatsDetail = .saveEdits } label: {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Save edits")
+                            Text("One-way edits to your save — cannot be turned off once applied").font(.caption).foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// One row style for every kind of cheat on this page.
+    private func cheatToggle(_ label: String, caption: String = "", badge: String? = nil,
+                             isOn: Binding<Bool>, help: String = "") -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label)
+                    if let badge {
+                        Text(badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                    }
+                }
+                if !caption.isEmpty {
+                    Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                }
+            }
+        }
+        .help(help.isEmpty ? label : help)
+        .disabled(launcher.running)
+    }
+
+    private var goldhenSummary: String {
+        let on = model.goldhenCheats.filter(\.enabled).count
+        return on == 0 ? "None on" : "\(on) on"
+    }
+
+    private var goldhenDetailPage: some View {
+        Form {
+            Section {
+                Button("Back to Cheats & Tweaks") { cheatsDetail = nil }
+            }
+            Section("GoldHEN cheats") {
+                Text("GoldHEN JSON cheats from the cheats folder (cheats/json), applied at the next start. Only checkbox cheats are supported; other types are skipped.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.goldhenCheats.isEmpty {
+                    Text("No GoldHEN cheat files found.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(model.goldhenCheats) { cheat in
+                    cheatToggle(cheat.name, caption: "\(cheat.file) · \(cheat.type)", badge: "GoldHEN",
+                                isOn: Binding(get: { cheat.enabled }, set: { model.setGoldhen(cheat.key, $0) }))
+                }
+                Button("Open Cheats Folder", action: model.openCheatsFolder)
+            }
+            Section {
+                Text("Applies at the next start. Turn a cheat off here before the next launch to stop using it.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func saveEditRow(_ key: String, _ label: String) -> some View {
+        let queued = model.isSaveMax(key)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(label)
+                    Text("One-way")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                }
+                Text(queued ? "Queued — will be applied before the next launch. Cancel now if you don't want it."
+                            : "999 · needs 1 in inventory or storage")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+            }
+            Spacer()
+            if queued {
+                Button("Cancel queued edit") { model.setSaveMax(key, false) }
+            } else {
+                Button("Apply 999 on next launch") { model.setSaveMax(key, true) }
+            }
+        }
+        .disabled(launcher.running)
+    }
+
+    private var saveEditsDetailPage: some View {
+        Form {
+            Section {
+                Button("Back to Cheats & Tweaks") { cheatsDetail = nil }
+            }
+            Section("Save edits") {
+                Text("These are one-way save edits, not toggles: once applied before a launch, you cannot turn them off — only restore a backup to undo. A backup is made first. Each needs at least 1 in inventory or storage.")
+                    .font(.caption).foregroundStyle(.orange)
+                saveEditRow("shard", "Max Blood Stone Shards")
+                saveEditRow("twin", "Max Twin Blood Stone Shards")
+                saveEditRow("chunk", "Max Blood Stone Chunks")
+                saveEditRow("rock", "Max Blood Rocks")
+            }
+            Section {
+                Text("Applying runs once, just before the next launch, then unticks itself. To undo afterwards, restore a save backup (Save Data page).")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

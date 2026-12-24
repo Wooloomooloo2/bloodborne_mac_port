@@ -2,6 +2,7 @@
 from paths import ROOT
 import contextlib
 import io
+import json
 import os
 import struct
 import subprocess
@@ -16,7 +17,8 @@ from patches import (EBOOT_BASE, OUTPUT_SIZE, RESOLUTION_TEMPLATE, SCENE_HEIGHT,
                      SCENE_WIDTH, UI_HEIGHT, UI_WIDTH, compile_patches,
                      render_size, resolution_writes, scaled_sizes, effect_patches,
                      validate_patch_requirements, external_patches, external_selection,
-                     compile_external, PatchAudit)
+                     compile_external, PatchAudit, list_json, goldhen_cheat_files,
+                     goldhen_cheat_selection, compile_goldhen_cheats)
 
 XML = ROOT / 'patches/Bloodborne.xml'
 SEGMENTS = [(0, 0x6000000)]
@@ -344,6 +346,67 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'frame rate patch'):
             validate_patch_requirements(['60 FPS++', 'Enemy Control'], Path('.'))
         validate_patch_requirements(['Enemy Control'], Path('.'))
+
+
+GOLDHEN_GOOD = """{
+  "id": "CUSA03173", "version": "01.09", "process": "eboot.bin",
+  "master": {"challenged": "yes", "memory": [
+    {"offset": "1000", "on": "AABB"},
+    {"offset": "2000", "on": "33"}]},
+  "mods": [
+    {"name": "Infinite Health", "type": "checkbox", "memory": [
+      {"offset": "1002", "on": "CCDD", "off": "0000"}]},
+    {"name": "Unsupported", "type": "dropdown", "memory": [
+      {"offset": "3000", "on": "EE"}]}
+  ]
+}"""
+
+
+class GoldhenCheatTests(unittest.TestCase):
+    def test_discovery_selection_and_compile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'CUSA03173_01.09.json').write_text(GOLDHEN_GOOD)
+            (folder / 'CUSA99999_01.09.json').write_text(
+                GOLDHEN_GOOD.replace('CUSA03173', 'CUSA99999'))
+            (folder / 'CUSA03173_01.00.json').write_text(
+                GOLDHEN_GOOD.replace('"01.09"', '"01.00"'))
+            found = goldhen_cheat_files(folder, '01.09')
+            self.assertEqual([key for key, _, _, _ in found],
+                             ['CUSA03173_01.09.json/Infinite Health',
+                              'CUSA03173_01.09.json/Unsupported'])
+            self.assertEqual(compile_goldhen_cheats(
+                goldhen_cheat_selection(found, None), SEGMENTS), [])
+            config = folder / 'cheats.json'
+            config.write_text(json.dumps(
+                {'enabled': ['CUSA03173_01.09.json/Infinite Health',
+                             'CUSA03173_01.09.json/Unsupported']}))
+            selected = goldhen_cheat_selection(found, config)
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                writes = compile_goldhen_cheats(selected, SEGMENTS)
+            # Master first, then the selected checkbox mod (ordered overlap
+            # inside one file is the cave template being patched in place).
+            self.assertEqual(writes, [(0x1000, b'\xaa\xbb'), (0x2000, b'\x33'),
+                                      (0x1002, b'\xcc\xdd')])
+            self.assertIn('unsupported type', log.getvalue())
+            listed = json.loads(list_json(XML, '01.09', None, None, folder, config))
+            self.assertEqual([c['name'] for c in listed['goldhen_cheats']],
+                             ['Infinite Health', 'Unsupported'])
+            self.assertTrue(all(c['enabled'] for c in listed['goldhen_cheats']))
+
+    def test_out_of_eboot_cheat_file_is_skipped_whole(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / 'CUSA03173_01.09.json').write_text(
+                GOLDHEN_GOOD.replace('"1000"', '"6000000"'))
+            config = folder / 'cheats.json'
+            config.write_text(json.dumps(
+                {'enabled': ['CUSA03173_01.09.json/Infinite Health']}))
+            found = goldhen_cheat_files(folder, '01.09')
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(compile_goldhen_cheats(
+                    goldhen_cheat_selection(found, config), SEGMENTS), [])
+            self.assertIn('is outside the eboot', log.getvalue())
 
 
 class CheatTests(unittest.TestCase):

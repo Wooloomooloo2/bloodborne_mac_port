@@ -160,6 +160,19 @@ struct GameSettings: Equatable {
     /// bbport.ini cheats= (the Mods & Cheats window; scripts/patches.py applies them at launch).
     /// Names the launcher does not list stay as read.
     var cheats: [String] = []
+    /// bbport.ini save_max_*=1 (the Mods & Cheats window; scripts/save_patches.py applies
+    /// them to the save before launch, then clears the keys).
+    var saveMaxBloodStoneShard = false
+    var saveMaxTwinBloodStoneShards = false
+    var saveMaxBloodStoneChunk = false
+    var saveMaxBloodRock = false
+
+    var saveEditKeys: [String] {
+        [saveMaxBloodStoneShard ? "save_max_blood_stone_shard" : nil,
+         saveMaxTwinBloodStoneShards ? "save_max_twin_blood_stone_shards" : nil,
+         saveMaxBloodStoneChunk ? "save_max_blood_stone_chunk" : nil,
+         saveMaxBloodRock ? "save_max_blood_rock" : nil].compactMap { $0 }
+    }
 
     init() {}
 
@@ -209,6 +222,10 @@ struct GameSettings: Equatable {
         metalfxWhiteSceneFix = ini["metalfx_white_scene_fix"] == "1"
         if let v = flag("texture_compression") { textureCompression = v }
         cheats = Cheats.parse(ini["cheats"])
+        if let v = flag("save_max_blood_stone_shard") { saveMaxBloodStoneShard = v }
+        if let v = flag("save_max_twin_blood_stone_shards") { saveMaxTwinBloodStoneShards = v }
+        if let v = flag("save_max_blood_stone_chunk") { saveMaxBloodStoneChunk = v }
+        if let v = flag("save_max_blood_rock") { saveMaxBloodRock = v }
     }
 
     /// Writes the launcher's settings into `ini`; every other line stays (a `renderer` key from
@@ -250,6 +267,10 @@ struct GameSettings: Equatable {
         ini["metalfx_white_scene_fix"] = metalfxWhiteSceneFix ? "1" : "0"
         ini["texture_compression"] = textureCompression ? "1" : "0"
         ini["cheats"] = Cheats.format(cheats)
+        ini["save_max_blood_stone_shard"] = saveMaxBloodStoneShard ? "1" : nil
+        ini["save_max_twin_blood_stone_shards"] = saveMaxTwinBloodStoneShards ? "1" : nil
+        ini["save_max_blood_stone_chunk"] = saveMaxBloodStoneChunk ? "1" : nil
+        ini["save_max_blood_rock"] = saveMaxBloodRock ? "1" : nil
     }
 
     /// The scene size the game renders.

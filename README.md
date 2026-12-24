@@ -734,6 +734,12 @@ button shows what's on ("No mods or cheats", "2 mods · 1 cheat on").
   with its own note. Pairs that do opposite things switch each other off: rally decay or no rally,
   lighter or heavier corpse physics. The choices are stored as `cheats=` in `bbport.ini`. *Enemy
   Control* is not offered: it rewrites the same code as the frame-rate patches.
+- **GoldHEN cheats** are `.json` cheat files you put in `~/Library/Application
+  Support/Bloodborne/cheats/json` (matching title ID and app version), each with an on/off switch.
+  Only checkbox cheats are supported; other types are skipped. They are applied at the next start,
+  like the patches above.
+- **Save edits** (Max Blood Stone Shards/Twin/Chunks/Rocks) are applied once to your save before
+  the next launch, after a backup, and need at least 1 of the material in inventory or storage.
 - **Patch Files** lists `.xml` patch files you put in `~/Library/Application
   Support/Bloodborne/patches`, each with an on/off switch.
 - **Save backups:** before the first launch with a set of mods or cheats it hasn't seen,

@@ -135,7 +135,7 @@ def cheat_patches(settings):
     return list(dict.fromkeys(names))
 
 
-def list_json(xml,app_version,patches_dir,patches_config):
+def list_json(xml,app_version,patches_dir,patches_config,cheats_dir=None,cheats_config=None):
     """--list: the cheats and the external patch files for the launcher, as JSON."""
     notes={m.get('Name'):(m.get('Note') or '').replace('\\n','\n')
            for m in ET.parse(xml).getroot().iter('Metadata') if m.get('AppVer')==app_version}
@@ -147,8 +147,15 @@ def list_json(xml,app_version,patches_dir,patches_config):
         on={key for key,_,_ in external_selection(found,patches_config)}
         external=[{'key':key,'file':path.name,'name':meta.get('Name'),'author':meta.get('Author',''),
                    'note':(meta.get('Note') or '').replace('\\n','\n'),'enabled':key in on}
-                  for key,path,meta in found]
-    return json.dumps({'cheats':cheats,'external':external},indent=1)
+                   for key,path,meta in found]
+    goldhen=[]
+    if cheats_dir:
+        found=goldhen_cheat_files(cheats_dir,app_version)
+        on={key for key,_,_,_ in goldhen_cheat_selection(found,cheats_config)}
+        goldhen=[{'key':key,'file':path.name,'name':mod.get('name',''),'type':mod.get('type','checkbox'),
+                  'enabled':key in on}
+                 for key,path,data,mod in found]
+    return json.dumps({'cheats':cheats,'external':external,'goldhen_cheats':goldhen},indent=1)
 
 
 SCENE_WIDTH=0x02196A6B-EBOOT_BASE
@@ -441,10 +448,107 @@ def compile_external(selected, segments, audit=None):
     return writes
 
 
+def goldhen_cheat_files(directory, app_version='01.09'):
+    """[(key, path, data, mod)] of GoldHEN JSON cheats for a Bloodborne title/version.
+
+    GoldHEN JSON offsets are relative to the eboot base (image offset 0).
+    key is "<file name>/<cheat name>" (the launcher's selection, cheats.json)."""
+    found=[]
+    directory=Path(directory)
+    for path in sorted(directory.glob('*.json')) if directory.is_dir() else []:
+        try:
+            data=json.loads(path.read_text())
+        except (OSError,json.JSONDecodeError) as error:
+            print(f'Patches: {path.name}: {error}',file=sys.stderr)
+            continue
+        if data.get('id') not in BLOODBORNE_IDS or str(data.get('version')) != app_version:
+            continue
+        if data.get('process','eboot.bin') != 'eboot.bin':
+            continue
+        mods=data.get('mods') if isinstance(data.get('mods'),list) else []
+        for mod in mods:
+            if isinstance(mod,dict) and mod.get('name'):
+                found.append((f"{path.name}/{mod['name']}",path,data,mod))
+    return found
+
+
+def goldhen_cheat_selection(found, config):
+    """Selected GoldHEN cheats: cheats.json {"enabled": [...], "disabled": [...]} (opt-in)."""
+    settings={}
+    if config and Path(config).is_file():
+        try:
+            settings=json.loads(Path(config).read_text())
+        except (OSError,json.JSONDecodeError) as error:
+            print(f'Patches: {Path(config).name}: {error}',file=sys.stderr)
+    enabled=set(settings.get('enabled',[]))
+    disabled=set(settings.get('disabled',[]))
+    return [item for item in found if item[0] in enabled and item[0] not in disabled]
+
+
+def _goldhen_writes(entries):
+    writes=[]
+    for entry in entries:
+        if not isinstance(entry,dict):
+            raise ValueError('malformed GoldHEN cheat memory entry')
+        offset=int(entry['offset'],16)  # relative to the eboot base (image offset)
+        raw=entry.get('on')
+        if raw is None:
+            raise ValueError('missing on bytes')
+        data=bytes.fromhex(str(raw).replace(' ',''))
+        if not data:
+            raise ValueError('empty on bytes')
+        writes.append((offset,data))
+    return writes
+
+
+def compile_goldhen_cheats(selected, segments, audit=None):
+    """GoldHEN JSON cheats as launch-time writes (master code + selected checkbox mods)."""
+    writes=[]
+    audit = audit if audit is not None else PatchAudit()
+    by_file={}
+    for key,path,data,mod in selected:
+        by_file.setdefault(path,{'data':data,'mods':[]})['mods'].append((key,mod))
+    for path,item in by_file.items():
+        data=item['data']
+        try:
+            supported=[]
+            for key,mod in item['mods']:
+                if mod.get('type','checkbox') != 'checkbox':
+                    print(f'Patches: goldhen {key}: unsupported type {mod.get("type")!r}, skipped',file=sys.stderr)
+                    continue
+                supported.append(mod)
+            if not supported:
+                continue
+            entries=[]
+            master=data.get('master') or {}
+            if isinstance(master,dict) and master.get('memory'):
+                entries += list(master['memory'])
+            for mod in supported:
+                entries += list(mod.get('memory') or [])
+            ours=[]
+            span_end=max((end for _,end in segments),default=0)
+            for offset,chunk in _goldhen_writes(entries):
+                # GoldHEN caves live in the padding between segments, still inside the image.
+                if offset+len(chunk)>span_end:
+                    raise ValueError(f'address {offset+EBOOT_BASE:#x} is outside the eboot')
+                if reason:=unsafe_write(offset,chunk):
+                    print(f'Patches: goldhen {path.name}: skipped write at {offset+EBOOT_BASE:#x} ({reason})',file=sys.stderr)
+                    continue
+                ours.append((offset,chunk))
+            writes += audit.add(f'{path.name}/cheats', ours)
+            print(f'Patches: goldhen {path.name}/cheats ({len(supported)} mods, {len(ours)} writes)')
+        except (ValueError,KeyError,TypeError) as error:
+            print(f'Patches: skipped goldhen {path.name}: {error}',file=sys.stderr)
+            continue
+    return writes
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--patches-dir',type=Path,help='third-party patch XML files (shadPS4 format)')
     p.add_argument('--patches-config',type=Path,help='patches.json: enabled/disabled external patches')
+    p.add_argument('--cheats-dir',type=Path,help='GoldHEN JSON cheat files')
+    p.add_argument('--cheats-config',type=Path,help='cheats.json: enabled/disabled GoldHEN cheats')
     p.add_argument('--xml',type=Path,default=Path(__file__).resolve().parent.parent/'patches/Bloodborne.xml')
     p.add_argument('--fps',choices=sorted(FPS_PRESETS),default='uncap')
     p.add_argument('--extra',default='',help='additional patch names, separated by ";"')
@@ -461,7 +565,7 @@ def main():
                    help='print "RENDER OUTPUT" (WxH) when bbport.ini selects an output other than 1080p')
     a=p.parse_args()
     if a.list:
-        print(list_json(a.xml,a.app_version,a.patches_dir,a.patches_config))
+        print(list_json(a.xml,a.app_version,a.patches_dir,a.patches_config,a.cheats_dir,a.cheats_config))
         return
     if a.print_ultrawide:
         print(ultrawide_patch(read_settings(a.settings)))
@@ -519,6 +623,9 @@ def main():
         # equal writes and a patch's own ordered rewrites remain valid.
         writes+=compile_external(external_selection(external_patches(a.patches_dir,a.app_version,a.xml),
                                                     a.patches_config),segments,audit)
+    if a.cheats_dir:
+        writes+=compile_goldhen_cheats(goldhen_cheat_selection(
+            goldhen_cheat_files(a.cheats_dir,a.app_version),a.cheats_config),segments,audit)
     # BBPATCH2: the patch base, so the loader can rebase pointers the patches write into
     # relocated slots (60/90 FPS++ replace function pointers).
     blob=struct.pack('<8sQQ',b'BBPATCH2',EBOOT_BASE,len(writes))
