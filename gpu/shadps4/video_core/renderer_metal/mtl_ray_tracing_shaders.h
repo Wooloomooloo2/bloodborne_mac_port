@@ -41,11 +41,14 @@ struct alignas(16) TraceParams {
     std::array<float, 2> size;  ///< scene pixels
     std::array<float, 2> jitter;
     std::array<u32, 2> trace_size;
-    u32 mode, scale;
+    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask)
     float range, bias;
-    std::array<u32, 2> pad;
+    u32 frame, rays;  ///< soft shadow: noise frame, rays per pixel
+    float cone;       ///< soft shadow: tan of the light disc's angular radius
+    float depth_tol;  ///< mask filter: relative view-depth step that ends a surface
+    std::array<float, 2> mask_size; ///< mask target pixels (the filter maps them to the scene)
 };
-static_assert(sizeof(TraceParams) == 80);
+static_assert(sizeof(TraceParams) == 96);
 
 inline constexpr const char* kSource = R"MSL(
 #include <metal_stdlib>
@@ -73,11 +76,12 @@ struct TraceParams {
     uint2 trace_size;
     uint mode, scale;
     float range, bias;
-    uint2 pad;
+    uint frame, rays;
+    float cone, depth_tol;
+    float2 mask_size;
 };
 
-// One dispatch in the renderer's own compute encoder: it waits (isolated write) for every earlier
-// encoder, then signals the fence the gather waits for.
+// Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
 kernel void rt_sync(device uint* d [[buffer(0)]]) { d[0] = 1u; }
 
 kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
@@ -194,8 +198,28 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
             } else {
                 const float3 origin = pos + n * (p.bias * (1.0 + 0.01 * pos.z));
                 isect.accept_any_intersection(true);
-                ray r(origin, L, 0.0, p.light.w);
-                value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                if (p.mode == 3u && p.cone > 0.0) {
+                    // Soft: rays spread over the light's disc (Vogel spiral, rotated per pixel
+                    // and frame by interleaved gradient noise).
+                    const float3 t = normalize(abs(L.y) < 0.99 ? cross(L, float3(0.0, 1.0, 0.0))
+                                                               : cross(L, float3(1.0, 0.0, 0.0)));
+                    const float3 b = cross(L, t);
+                    const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
+                    const float noise = fract(52.9829189 * fract(dot(q, float2(0.06711056, 0.00583715))));
+                    const uint count = max(p.rays, 1u);
+                    float lit = 0.0;
+                    for (uint i = 0u; i < count; ++i) {
+                        const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
+                        const float angle = (noise + float(i) * 0.381966) * 6.2831853;
+                        const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
+                        ray r(origin, dir, 0.0, p.light.w);
+                        lit += isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                    }
+                    value = lit / float(count);
+                } else {
+                    ray r(origin, L, 0.0, p.light.w);
+                    value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                }
             }
         }
     }
@@ -223,6 +247,34 @@ fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[bu
     }
     const float shade = mix(0.35, 1.0, v);
     return float4(shade, shade, shade, 1.0);
+}
+
+// The moon shadow mask: the traced visibility (mode 3) into the mask's blue channel (.z, the
+// cascade shadow the game's DDirLightShadowed1 reads; the pipeline writes blue only), through a
+// 3x3 filter that stays on the pixel's surface (relative view-depth step under depth_tol).
+static float ViewZ(texture2d<float, access::read> depth, int2 px, constant TraceParams& p) {
+    px = clamp(px, int2(0), int2(p.size) - 1);
+    const float d = depth.read(uint2(px)).r;
+    return d >= 1.0 ? 1e9 : p.proj.w / min(d - p.proj.z, -1e-8);
+}
+fragment float4 rt_mask(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                        texture2d<float, access::read> result [[texture(0)]],
+                        texture2d<float, access::read> depth [[texture(1)]]) {
+    const float2 scene = floor(in.pos.xy) * p.size / p.mask_size;
+    const int2 c = min(int2(scene) / int(p.scale), int2(p.trace_size) - 1);
+    const float zc = ViewZ(depth, int2(scene), p);
+    float sum = 0.0, weight = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int2 q = clamp(c + int2(dx, dy), int2(0), int2(p.trace_size) - 1);
+            const float z = ViewZ(depth, q * int(p.scale), p);
+            const float w = (dx == 0 && dy == 0) || abs(z - zc) <= p.depth_tol * zc ? 1.0 : 0.0;
+            sum += w * result.read(uint2(q)).r;
+            weight += w;
+        }
+    }
+    const float v = sum / max(weight, 1.0);
+    return float4(v, v, v, v);
 }
 )MSL";
 

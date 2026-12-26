@@ -10,7 +10,139 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 2 (current): BLAS cache, refits, render-pass composite
+## Iteration 3 (current): no drain, capture on demand, the game's moon, live moon shadow
+
+**Live result of iteration 2** (supervisor, same stand: 1440p output, MetalFX quality, scene
+1708x960, uncapped; GPU ms = frame average from the benchmark CSV): baseline 101.6 FPS / 7.08
+ms; `BB_OBJECT_MOTION_ALL=1` without RT 93.8 FPS / 10.60 ms (capturing every draw: +3.5 ms);
+`BB_RT=1 BB_RT_DEBUG=0` 68.8 FPS / 14.53 ms with `BLAS+TLAS 0.94 ms (gather 0.05, BLAS 0.38,
+TLAS 0.51)`, 2676887 tris in 463 instances, all hits, refit 223k tris/frame; `DEBUG=2` 64.8 FPS
+/ 15.42 ms (trace 0.35 ms); `DEBUG=1` 46.5 FPS (trace 6.18 ms: primary rays through 463
+overlapping instances, debug only). Camera check `1.76e-05`: the game's view / inverse view are
+a true pair, the distance view lines up exactly with the raster. So about 3 ms of GPU time in
+`DEBUG=0` was unaccounted for (14.53 - 10.60 - 0.94).
+
+### 1. The ~3 ms: what it most likely was, and what changed
+
+Iteration 2 ordered the gather with an **isolated write** (`e.ComputeEncoder(Access::Write)`, a
+1-thread kernel). In mtl_order.h an isolated write gets *full barriers before and after*: the
+sync encoder waited for every encoder in flight (the whole frame so far drained before it could
+start), and every encoder opened after it waited for it as well (a second drain point at the
+temporal upscaler, every frame). GPU timestamps on our own encoders only measure the encoders
+themselves, so the bubbles around them never showed in `BLAS+TLAS`. The other difference to the
+`BB_OBJECT_MOTION_ALL` run: twice the position capacity (8M vs 4M vertices) and our encoders
+sampling timestamps (Metal notes that sampling can stop adjacent encoders overlapping).
+
+Now: the gather runs **in the renderer's own compute encoder**, opened with `Access::Read` for
+guest memory and `Access::Read` for object motion's class after an `OrderBarrier(MotionHistory)`
+(new `motion` argument of `Encoder::ComputeEncoder`). That encoder waits only for the end of the
+passes that stored positions (long finished at that point), takes an ordinary slot, and nothing
+after it waits for it; our fence (and the tracked soup) orders the BLAS encoder after it. The
+1-thread kernel is gone. No full barrier is left. When nothing needs gathering (standing still
+with no refits) there is no gather encoder at all; BLAS/TLAS encoders on the same command buffer
+only touch our own tracked resources.
+
+Needs a live run to confirm. Bisect switches: `BB_RT_STAGES` (bit 1 BLAS builds/refits, 2 TLAS,
+4 trace; `0` = capture and CPU work only), `BB_RT_TIMING=0` (no timestamp sampling),
+`BB_RT_CAPTURE=0` (iteration 2's capture of every draw every frame).
+
+### 2. Capture cost: positions only where needed
+
+Before, every G-buffer pipeline took the object-motion variant and every draw stored its
+positions every frame (as `BB_OBJECT_MOTION_ALL=1`). Now (`BB_RT_CAPTURE=2`, default):
+
+- `RayTracing::AddDraw` returns whether the draw's positions are wanted this frame: a cache miss,
+  a skinned draw (refit), a changed small palette (refit), a refresh. Cache hits of static draws
+  get object motion's parameter 0 (no stores, no loads), exactly as without ray tracing.
+- Pipelines take the motion variant only as they do without ray tracing (bone palettes) except on
+  **capture frames** (`RayTracing::CaptureAll`, read by the pipeline cache): the frame after one
+  where a draw wanted positions it did not have (a miss on a pipeline without the variant, or a
+  deferred build), and every `BB_RT_CAPTURE_EVERY` frames if set. Draws without the variant still
+  get their key and a TLAS instance (`PipelineCache::MotionCapable` marks them; the rasterizer
+  hashes their streams like a motion draw's).
+- Standing still: no capture frames; only skinned draws (and small skeletons while their palette
+  changes) store positions, as in the baseline. While the cache fills (area change) frames are
+  capture frames until every draw has a BLAS (~11 frames for 2.7M triangles at 250k a frame).
+- `BB_RT_CAPTURE=1` keeps the variant on every G-buffer pipeline but stores only on demand (to
+  split the attachment bandwidth from the vertex stores in an A/B).
+
+What MetalFX loses: nothing compared with no ray tracing (static draws have always had camera
+motion only, skinned and moving-palette draws keep their object motion). Compared with
+`BB_OBJECT_MOTION_ALL` it loses object motion on static draws, where it equals camera motion
+anyway, and on props that move without a bone palette (doors, lifts), which the baseline also
+lacks. The log's `positions stored for N draws` and `% capture frames` show it working.
+
+### 3. The game's moon direction
+
+`Rasterizer::Draw` hands every light accumulation draw (vertex shader `GXLightAcc.vpo`,
+`8747a367`, as on the PC) to `RayTracing::OnLightDraw` before its pass: its fragment constant
+buffers (size, guest data) and its bound textures. A buffer whose size is a multiple of 288 (not
+864) is `cbLight` (225 `LightSetParam` sets of 288 bytes live); float4 `[0]` of set
+`BB_RT_LIGHT_SET` (0, the moon in the PC tracer's runs) is the world-space direction toward the
+light (dotted with the world normal), rotated into view space with `CameraMotion::CurrentView`
+for every trace that frame (also the debug view 2). `BB_RT_LIGHT_NEGATE=1` flips it if the
+shadows fall toward the moon; without a light draw this frame (or `BB_RT_LIGHT_GAME=0`) the
+`BB_RT_LIGHT_DIR` / `BB_RT_LIGHT_WORLD` fallback is used. `BB_RT_LOG_LIGHT=1` logs each light
+pixel shader once (hash, buffer sizes, textures with size / format / usage, `gbuffer` marks)
+and the moon's world/view direction and colour every 300 frames. The log's `game light N%`
+says how often the game's direction was available.
+
+### 4. The live moon shadow (`BB_RT_SHADOWS=1`)
+
+The shadowed directional draw is recognised by its 864-byte `cbSceneParam` (only the shadowed
+variant binds it), or by `BB_RT_LIGHT_PS` (default `d92266b9`, the PC hash of
+`DDirLightShadowed1`). Before its render pass:
+
+1. `Build` runs there (cache decisions, gather, BLAS, TLAS) instead of at the upscaler.
+2. Among the draw's textures: the depth (a depth format) and the shadow mask: the colour render
+   target with a blue channel that no G-buffer pass wrote this frame (G-buffer targets are noted
+   at every motion-capable draw). `BB_RT_SHADOW_MASK=n` picks texture n of the draw by hand
+   (indices as `BB_RT_LOG_LIGHT=1` prints them). A one-time line gives the mask and depth found.
+3. `rt_trace` mode 3: per pixel `BB_RT_SHADOW_RAYS` (2) rays toward the moon spread over its disc
+   (`BB_RT_SHADOW_DISC`, 1.5 degrees across; Vogel spiral rotated by interleaved gradient noise
+   per pixel and frame), visibility = fraction unblocked, at 1/`BB_RT_SHADOW_SCALE` resolution.
+4. `rt_mask`: a fullscreen render pass into the mask that writes **blue only** (`.z`, the cascade
+   shadow `DDirLightShadowed1` reads; `.x` SSAO and `.w` untouched), through a 3x3 filter that
+   stays on the pixel's surface (neighbours whose view depth differs by more than
+   `BB_RT_SHADOW_DEPTH_TOL`, 2 %, are left out). The game's cascade value is replaced
+   (`BB_RT_SHADOW_STRENGTH` blends, by the blend colour), or with `BB_RT_SHADOW_MIN=1` the
+   darker of both is kept. MetalFX then accumulates the noise temporally, as the stock shadow.
+
+Timing: the trace is the `trace` ms of the log (the first trace of the frame; the mask pass is
+not timed separately). The synthetic bench puts 2 rays at about 2x one hard ray.
+
+### 5. Live toggle
+
+**F10** (in the GPU process window, `gpu/shim/window.cpp`, consumed before the overlay and the
+game; unbound in the default controls) flips `RayTracing::ToggleShadows`; the next frame logs
+`Ray tracing: shadows on` / `off`. Off keeps everything current (capture, BLAS, TLAS every frame)
+and skips only the trace and the mask write, so switching is instant and the A/B differs by the
+trace alone. On Mac keyboards F10 needs fn unless "Use F1, F2, etc. keys as standard function
+keys" is set. The ⌘, overlay can drive the same switch later: `Vulkan::RayTracing::SetShadows`
+/ `ShadowsOn` (atomics, any thread; e.g. a checkbox in `gpu/shim/bbport_overlay.cpp`).
+
+New variables (iteration 3): `BB_RT_SHADOWS`, `BB_RT_SHADOW_RAYS` (2), `BB_RT_SHADOW_DISC`
+(1.5), `BB_RT_SHADOW_SCALE` (1), `BB_RT_SHADOW_DEPTH_TOL` (0.02), `BB_RT_SHADOW_STRENGTH` (1),
+`BB_RT_SHADOW_MIN`, `BB_RT_SHADOW_MASK`, `BB_RT_LIGHT_SET` (0), `BB_RT_LIGHT_PS` (`0xd92266b9`),
+`BB_RT_LIGHT_NEGATE`, `BB_RT_LIGHT_GAME` (`0` = environment light), `BB_RT_LOG_LIGHT`,
+`BB_RT_CAPTURE` (2), `BB_RT_CAPTURE_EVERY` (0), `BB_RT_STAGES` (7), `BB_RT_TIMING` (`0` off).
+`BB_RT_DEBUG` now defaults to 0 when `BB_RT_SHADOWS=1` (else 2).
+
+Log line (every ~5 s, per-frame averages): `Ray tracing: N tris in N TLAS instances (N draws, N
+skipped, N deferred, N without positions); cache N entries (N MB), N hits, N misses, N stale,
+rebuilt N tris (N builds), refit N tris (N), N refreshed, N evicted, N failed; positions stored
+for N draws, N% capture frames; BLAS+TLAS X ms (BLAS X, TLAS X), trace X ms; moon shadow N% of
+frames, game light N%; ...` (the gather now runs in the renderer's encoder and is not timed: 0.05
+ms live in iteration 2).
+
+Gaps added in iteration 3: the mask is found by elimination (verify with `BB_RT_LOG_LIGHT=1`);
+the light set is assumed to be 0 for every pixel (the game picks it per pixel from the G-buffer
+alpha); a pipeline prepared by a worker thread may use the previous frame's capture choice
+(harmless: a later capture frame); the bb-rt worktree's own pipeline cache now fails
+`build_macos.sh --test`'s MSL check (219 of 451 stored keys load; the same binary passes on the
+main checkout's cache), so delete `out/macdata/user/cache` there or check against another cache.
+
+## Iteration 2: BLAS cache, refits, render-pass composite
 
 **Live result of iteration 1** (supervisor, benchmark throughput stand, Central Yharnam start,
 2560x1440 output, MetalFX quality, scene 1708x960, uncapped): baseline 101.6 FPS, GPU 7.08
@@ -236,15 +368,19 @@ cp ../bloodborne_mac_port/out/macdata/bench-metalfx-quality.ini out/macdata/bbpo
 BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 \
   BB_FRAME_STATS=1 bash run.sh
 
-# 1. Alignment: grey distance view blended over the scene (stand still to judge edges).
+# 1. Moon shadow, live A/B with F10 (fn+F10 on Mac keyboards); log the light draws once.
 BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 \
-  BB_UPSCALER=metalfx BB_RT=1 BB_RT_DEBUG=1 BB_FRAME_STATS=1 bash run.sh
+  BB_UPSCALER=metalfx BB_RT=1 BB_RT_SHADOWS=1 BB_RT_LOG_LIGHT=1 BB_FRAME_STATS=1 bash run.sh
+#    cost of the acceleration structures alone: start with the shadows off (F10 turns them on)
+#    or BB_RT_STAGES=3; capture/CPU only: BB_RT_STAGES=0; no timestamps: BB_RT_TIMING=0;
+#    iteration 2's capture: BB_RT_CAPTURE=0; softer/cheaper: BB_RT_SHADOW_RAYS=1|4,
+#    BB_RT_SHADOW_SCALE=2; keep the game's cascades too: BB_RT_SHADOW_MIN=1;
+#    shadows toward the moon instead of away: BB_RT_LIGHT_NEGATE=1
 
-# 2. Shadows toward a fixed view-space light (default high, slightly right/ahead).
+# 2. Debug views (as before): distance (1) or hard shadow toward the game's moon (2).
 BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 \
   BB_UPSCALER=metalfx BB_RT=1 BB_RT_DEBUG=2 BB_FRAME_STATS=1 bash run.sh
-#    world-fixed light instead (shadows stay put when turning): add BB_RT_LIGHT_WORLD=0,1,0
-#    half-resolution trace: add BB_RT_SCALE=2; build cost only: BB_RT_DEBUG=0
+#    build cost only, no trace: BB_RT_DEBUG=0
 
 # run.sh prints to stdout: tee it, then
 #   grep "Ray tracing:\|Object motion:\|Frame stats" <log>
@@ -257,7 +393,7 @@ vertical mirror (else `BB_RT_FLIP_Y=1`) and no swimming of static geometry when 
 instance transform); a `debug view not composited` line means the scene colour is not a render
 target (timings still valid).
 
-## Phase 2 notes (not built)
+## Phase 2 notes (written before iteration 3, which builds the moon direction and the mask replacement)
 
 - **Projection** is already the game's (CameraMotion reads the 864-byte scene constants:
   `proj = (m[52], m[57], m[62], m[63])`), not an env var. The gather assumes `clip.w = view z`

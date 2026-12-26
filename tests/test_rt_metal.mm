@@ -199,7 +199,7 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> result = [dev newTextureWithDescriptor:d];
-    std::vector<double> build_ms, trace_ms;
+    std::vector<double> build_ms, trace_ms, soft_ms;
     Tlas tlas = MakeTlas(dev, accel, InstanceTransform(Identity3x4(), Identity3x4()));
     for (int run = 0; run < 7; ++run) {
         id<MTLCommandBuffer> b = [queue commandBuffer];
@@ -234,8 +234,26 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
         [t endEncoding];
         [c commit];
         [c waitUntilCompleted];
+        // The moon shadow: 2 rays over a 1.5 degree disc.
+        id<MTLCommandBuffer> d = [queue commandBuffer];
+        tp.mode = 3;
+        tp.rays = 2;
+        tp.cone = std::tan(0.75f * 3.14159265f / 180.0f);
+        tp.frame = u32(run);
+        t = [d computeCommandEncoder];
+        [t setComputePipelineState:trace];
+        [t setBytes:&tp length:sizeof(tp) atIndex:0];
+        [t useResource:accel usage:MTLResourceUsageRead];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:result atIndex:1];
+        [t dispatchThreads:MTLSizeMake(BW, BH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [d commit];
+        [d waitUntilCompleted];
         build_ms.push_back((b.GPUEndTime - b.GPUStartTime) * 1e3);
         trace_ms.push_back((c.GPUEndTime - c.GPUStartTime) * 1e3);
+        soft_ms.push_back((d.GPUEndTime - d.GPUStartTime) * 1e3);
     }
     // Refit cost (skinned draws): a refittable BLAS over the same triangles.
     desc.usage = MTLAccelerationStructureUsagePreferFastBuild | MTLAccelerationStructureUsageRefit;
@@ -266,11 +284,12 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
     std::sort(refit_ms.begin(), refit_ms.end());
     std::sort(build_ms.begin(), build_ms.end());
     std::sort(trace_ms.begin(), trace_ms.end());
+    std::sort(soft_ms.begin(), soft_ms.end());
     std::printf("rt-metal-test bench: %u random triangles: build %.2f ms (AS %.0f MB, scratch %.0f "
-                "MB), refit %.2f ms, BLAS+TLAS(1 instance) shadow trace 2560x1440 %.2f ms "
-                "(medians)\n",
+                "MB), refit %.2f ms; through a 1-instance TLAS at 2560x1440: hard shadow %.2f ms, "
+                "moon shadow (2 rays, 1.5 deg) %.2f ms (medians)\n",
                 tris, build_ms[3], sizes.accelerationStructureSize / 1048576.0,
-                sizes.buildScratchBufferSize / 1048576.0, refit_ms[3], trace_ms[3]);
+                sizes.buildScratchBufferSize / 1048576.0, refit_ms[3], trace_ms[3], soft_ms[3]);
 }
 
 int main(int argc, char** argv) {
@@ -427,10 +446,44 @@ int main(int argc, char** argv) {
         [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:white.data()
                  bytesPerRow:W * 4];
 
+        // The moon shadow mask pass (RGBA8 mask, blue only, replace by the blend colour).
+        MTLRenderPipelineDescriptor* mpd = [MTLRenderPipelineDescriptor new];
+        mpd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        mpd.fragmentFunction = [lib newFunctionWithName:@"rt_mask"];
+        mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        mpd.colorAttachments[0].blendingEnabled = YES;
+        mpd.colorAttachments[0].writeMask = MTLColorWriteMaskBlue;
+        mpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor;
+        mpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+        mpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        mpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        id<MTLRenderPipelineState> mask_pso = [dev newRenderPipelineStateWithDescriptor:mpd
+                                                                                  error:&error];
+        CHECK(mask_pso != nil, "mask pipeline: %s",
+              error ? error.localizedDescription.UTF8String : "");
+        if (!mask_pso) {
+            return 1;
+        }
+        id<MTLTexture> mask = Texture(dev, MTLPixelFormatRGBA8Unorm,
+                                      MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        std::vector<u8> mask_init(W * H * 4);
+        for (u32 i = 0; i < W * H; ++i) {
+            mask_init[i * 4 + 0] = 10, mask_init[i * 4 + 1] = 20, mask_init[i * 4 + 2] = 30,
+                         mask_init[i * 4 + 3] = 40;
+        }
+        [mask replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mask_init.data()
+                bytesPerRow:W * 4];
+
         const auto run = [&](u32 mode, bool do_blend,
-                             std::array<float, 12> view_now = Identity3x4()) {
+                             std::array<float, 12> view_now = Identity3x4(), float cone = 0.0f,
+                             u32 rays = 1) {
             Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()));
             TraceParams tp{};
+            tp.cone = cone;
+            tp.rays = rays;
+            tp.frame = 3;
+            tp.depth_tol = 0.02f;
+            tp.mask_size = {float(W), float(H)};
             tp.proj = {xs, ys, zs, zo};
             tp.light = {0.0f, 0.0f, -1.0f, 500.0f}; // toward the camera
             tp.size = {float(W), float(H)};
@@ -463,11 +516,16 @@ int main(int argc, char** argv) {
                 rp.colorAttachments[0].texture = color;
                 rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                if (mode == 3) {
+                    rp.colorAttachments[0].texture = mask;
+                }
                 id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rp];
-                [r setRenderPipelineState:composite];
+                [r setRenderPipelineState:mode == 3 ? mask_pso : composite];
                 [r setViewport:MTLViewport{0, 0, double(W), double(H), 0, 1}];
+                [r setBlendColorRed:1 green:1 blue:1 alpha:1];
                 [r setFragmentBytes:&tp length:sizeof(tp) atIndex:0];
                 [r setFragmentTexture:result atIndex:0];
+                [r setFragmentTexture:depth atIndex:1];
                 [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [r endEncoding];
             }
@@ -499,6 +557,30 @@ int main(int argc, char** argv) {
               px[0], px[3]);
         [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
         CHECK(px[0] == 255, "composite corner %u, want 255", px[0]);
+
+        // Mode 3 (moon shadow): with no disc it is the hard shadow; with a wide disc and 8 rays
+        // the shadow's edge gets a penumbra (values between 0 and 1), the centre stays dark and
+        // the corner lit. The mask pass writes blue only.
+        run(3, false, Identity3x4(), 0.0f, 4);
+        CHECK(ResultAt(result, 32, 32) == 0.0f && ResultAt(result, 2, 2) == 1.0f,
+              "mode 3 without disc: centre %g corner %g", ResultAt(result, 32, 32),
+              ResultAt(result, 2, 2));
+        run(3, true, Identity3x4(), std::tan(4.0f * 3.14159265f / 180.0f), 8);
+        CHECK(ResultAt(result, 32, 32) == 0.0f, "mode 3 centre %g, want shadowed",
+              ResultAt(result, 32, 32));
+        CHECK(ResultAt(result, 2, 2) == 1.0f, "mode 3 corner %g, want lit", ResultAt(result, 2, 2));
+        u32 partial = 0;
+        for (u32 x = 0; x < W; ++x) {
+            const float v = ResultAt(result, x, 32);
+            partial += v > 0.0f && v < 1.0f ? 1 : 0;
+        }
+        CHECK(partial >= 2, "mode 3: %u penumbra pixels on the centre row, want some", partial);
+        [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 10 && px[1] == 20 && px[2] == 0 && px[3] == 40,
+              "mask centre %u %u %u %u, want 10 20 0 40", px[0], px[1], px[2], px[3]);
+        [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 10 && px[2] == 255 && px[3] == 40, "mask corner %u %u %u %u, want 10 20 255 40",
+              px[0], px[1], px[2], px[3]);
 
         // A cached BLAS seen from a camera 5 units further back: the TLAS instance moves it.
         run(1, false, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5});

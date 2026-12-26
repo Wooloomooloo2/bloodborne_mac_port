@@ -512,6 +512,20 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
+bool PipelineCache::MotionCapable(const AmdGpu::Regs& regs) {
+    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable) {
+        return false;
+    }
+    u32 bound = 0;
+    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+    }
+    return bound >= 5 && !regs.color_buffers[Shader::MotionVectors::Output] &&
+           BoundDepthAttachment(regs).HasDepth() && regs.depth_buffer.NumSamples() == 1 &&
+           !regs.IsClipDisabled() &&
+           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
+}
+
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
@@ -543,18 +557,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
-    bool motion_possible = false;
-    {
-        u32 bound = 0;
-        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
-        }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
-                          !regs.color_buffers[Shader::MotionVectors::Output] &&
-                          depth_attachment.HasDepth() &&
-                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
-                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
-    }
+    const bool motion_possible =
+        Shader::MotionVectors::positions_address != 0 && MotionCapable(regs);
     sel.motion = false;
 
     // First pass to fill render target information needed by shader recompiler
@@ -629,7 +633,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        if (all_motion || RayTracing::Active()) { // bbport RT spike: every G-buffer draw
+        // bbport RT spike: every G-buffer draw on capture frames (RayTracing::CaptureAll).
+        if (all_motion || RayTracing::CaptureAll()) {
             sel.motion = true;
         }
         if (sel.motion && !RefreshGraphicsStages(sel)) {

@@ -190,8 +190,10 @@ public:
     /// The open compute encoder (id<MTLComputeCommandEncoder>, opened if needed) for kernels
     /// encoded outside the Encoder (tessellation and geometry emulation). The caller's pipeline
     /// and slots are re-applied by its next Dispatch. `buffers`: what the caller's kernels do to
-    /// untracked buffers (as for SetComputePipeline).
-    void* ComputeEncoder(Access buffers = Access::Write);
+    /// untracked buffers (as for SetComputePipeline). `motion`: what they do to object motion's
+    /// position history (HazardClass::MotionHistory; Read orders the encoder after an
+    /// OrderBarrier on that class).
+    void* ComputeEncoder(Access buffers = Access::Write, Access motion = Access::None);
 
     // Blits. Inside a render pass they end the render encoder; the pass continues afterwards.
     void CopyBuffer(BufferRef src, BufferRef dst, u64 size);

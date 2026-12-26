@@ -150,6 +150,9 @@ public:
     /// bbport: worker side of draw preparation: selects the pipeline key for `sel.regs` without
     /// creating anything. False when a program or permutation does not exist yet.
     bool PrepareGraphicsPipeline(PipelineSelection& sel);
+    /// bbport: a G-buffer draw that may take the object-motion variant (5+ colour targets,
+    /// single-sample depth, vertex shader only, clipping on).
+    static bool MotionCapable(const AmdGpu::Regs& regs);
 
     /// bbport: GPU-thread side: the pipeline for a prepared draw after checking that registers
     /// and flattened user data match; null to take the regular path.

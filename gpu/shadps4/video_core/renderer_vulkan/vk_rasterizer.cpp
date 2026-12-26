@@ -1081,6 +1081,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
+    rt_gbuffer = !motion_draw && ray_tracing->Enabled() && PipelineCache::MotionCapable(Regs());
 
     SetDrawEncoders(*pipeline);
     PrepareRenderState(pipeline);
@@ -1117,7 +1118,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    if (motion_draw && motion_geometry) {
+    if ((motion_draw || rt_gbuffer) && motion_geometry) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto [base_vertex, first_instance] =
             GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
@@ -1132,9 +1133,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        bool gated = !all_motion && !RayTracing::Active();
+        bool gated = !all_motion;
         u64 palette = 0;
-        bool skinned = false; // a character-size bone palette (RT spike: rebuilt every frame)
+        bool skinned = false; // a character-size bone palette (RT spike: refit every frame)
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
@@ -1155,13 +1156,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
         push_data.motion_param = 0;
-        if (!gated || object_motion->Moving({.shader = vs.pgm_hash,
-                                             .geometry = motion_geometry,
-                                             .indices = index_address,
-                                             .index_count = regs.num_indices,
-                                             .instances = regs.num_instances.NumInstances(),
-                                             .first_instance = first_instance},
-                                            palette)) {
+        // bbport RT spike: every G-buffer draw gets its key (the BLAS cache); positions are
+        // stored only where object motion wants them or the ray tracer does.
+        const bool rt = ray_tracing->Enabled();
+        const bool moving = motion_draw &&
+                            (!gated || object_motion->Moving({.shader = vs.pgm_hash,
+                                                              .geometry = motion_geometry,
+                                                              .indices = index_address,
+                                                              .index_count = regs.num_indices,
+                                                              .instances = regs.num_instances.NumInstances(),
+                                                              .first_instance = first_instance},
+                                                             palette));
+        if (moving || rt) {
             Motion::VertexRange range{base_vertex, regs.num_indices};
             u64 topology = 0;
             if (is_indexed) {
@@ -1199,13 +1205,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .first_instance = first_instance,
                 .vertices = range,
             };
-            push_data.motion_param = object_motion->PrepareDraw(motion_key);
-            if (push_data.motion_param && ray_tracing->Enabled()) {
-                ray_tracing->AddDraw({
+            bool rt_wants = false;
+            if (rt) {
+                for (u32 i = 0; i < state.num_colors; ++i) {
+                    ray_tracing->NoteGBufferTarget(state.colors[i].texture);
+                }
+                rt_wants = ray_tracing->AddDraw({
                     .key = motion_key,
                     .skinned = skinned,
                     .palette = palette,
-                    .param = object_motion->LastParam(),
                     .triangle_list = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList,
                     .indexed = is_indexed,
                     .index16 = index_size == 2,
@@ -1215,6 +1223,53 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .indices = index_bind.buffer,
                 });
             }
+            if (motion_draw && (moving || rt_wants)) {
+                push_data.motion_param = object_motion->PrepareDraw(motion_key);
+                if (rt_wants && push_data.motion_param) {
+                    ray_tracing->SetPositions(object_motion->LastParam());
+                }
+            }
+        }
+    }
+    // bbport RT spike: the game's light accumulation draws (moon direction; the traced moon
+    // shadow goes into the mask the shadowed directional light samples, before its pass).
+    if (ray_tracing->Enabled() && camera_motion->HasCamera()) {
+        const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ps && RayTracing::IsLightVs(vs.pgm_hash)) {
+            std::array<std::pair<u32, const void*>, 16> buffers{};
+            u32 num_buffers = 0;
+            for (const auto& resource : ps->buffers) {
+                if (resource.IsSpecial() || num_buffers == buffers.size()) continue;
+                const auto buffer = resource.GetSharp(*ps);
+                const u32 size = buffer.GetSize();
+                const VAddr address = buffer.base_address;
+                if (buffer.Valid() && size && memory->IsValidGpuMapping(address, 0) &&
+                    memory->ClampRangeSize(address, size) == size) {
+                    buffers[num_buffers++] = {size, reinterpret_cast<const void*>(address)};
+                }
+            }
+            std::array<void*, Shader::NUM_IMAGES> textures{};
+            u32 num_textures = 0;
+            for (const auto& info : image_infos) {
+                if (info.texture && num_textures < textures.size()) {
+                    textures[num_textures++] = info.texture;
+                }
+            }
+            const auto& viewport = regs.viewports[0];
+            ray_tracing->OnLightDraw({
+                .ps_hash = ps->pgm_hash,
+                .buffers = buffers.data(),
+                .num_buffers = num_buffers,
+                .textures = textures.data(),
+                .num_textures = num_textures,
+                .width = u32(std::abs(viewport.xscale * 2.0f * target_scale[0]) + 0.5f),
+                .height = u32(std::abs(viewport.yscale * 2.0f * target_scale[1]) + 0.5f),
+                .proj = camera_motion->CurrentProjection(),
+                .view = camera_motion->CurrentView(),
+                .inv_view = camera_motion->CurrentInvView(),
+                .jitter = upscaler->Jitter(),
+            });
         }
     }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
@@ -1321,6 +1376,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
+    rt_gbuffer = false;
     motion_geometry = 0;
     // (The count clamp and the indirect geometry kernels read the records in compute encoders.)
     SetDrawEncoders(*pipeline, true);
@@ -1889,7 +1945,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         // If there are no streams, there is nothing further to do.
         return;
     }
-    if (motion_draw) {
+    if (motion_draw || rt_gbuffer) {
         // Include every stream: identical position buffers can be paired with different
         // skinning/instance data. Index topology and base offsets are matched separately.
         motion_geometry = ready ? ready->buffers_hash

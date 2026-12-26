@@ -15,6 +15,7 @@
 #include "bbport_cursor.h"
 #include "bbport_mouse.h"
 #include "bbport_overlay.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 
 namespace Frontend {
 
@@ -246,6 +247,14 @@ bool WindowSDL::PollEvents() {
         // never saw L3+R3 or its gamepad navigation.
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
             SDL_OpenGamepad(event.gdevice.which);
+        }
+        // bbport RT spike: F10 flips the ray-traced moon shadow (BB_RT=1 BB_RT_SHADOWS=1). On
+        // Mac keyboards F10 needs fn unless the F keys are standard function keys. The overlay
+        // can drive the same switch (Vulkan::RayTracing::SetShadows / ShadowsOn).
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            event.key.scancode == SDL_SCANCODE_F10 && Vulkan::RayTracing::Active()) {
+            Vulkan::RayTracing::ToggleShadows();
+            continue;
         }
         if (BbOverlay::HandleEvent(event) || BbMouse::HandleEvent(window, event)) {
             continue;
