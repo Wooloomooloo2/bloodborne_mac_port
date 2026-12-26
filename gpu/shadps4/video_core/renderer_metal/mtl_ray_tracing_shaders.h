@@ -148,7 +148,7 @@ static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant Tra
 }
 
 kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
-                     primitive_acceleration_structure accel [[buffer(1)]],
+                     instance_acceleration_structure accel [[buffer(1)]],
                      texture2d<float, access::read> depth [[texture(0)]],
                      texture2d<float, access::write> result [[texture(1)]],
                      uint2 gid [[thread_position_in_grid]]) {
@@ -156,7 +156,7 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
         return;
     }
     const int2 px = int2(gid * p.scale);
-    intersector<> isect;
+    intersector<instancing> isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
     float value;
@@ -165,7 +165,7 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
         const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
         const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         ray r(float3(0.0), normalize(float3(ndc.x / p.proj.x, ndc.y / p.proj.y, 1.0)), 0.0, 1e7);
-        auto hit = isect.intersect(r, accel);
+        auto hit = isect.intersect(r, accel, 0xffu);
         value = hit.type == intersection_type::triangle ? exp(-hit.distance / p.range) : -1.0;
     } else {
         // Shadow ray from the depth's surface toward the light: 1 lit, 0 shadowed.
@@ -195,31 +195,66 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                 const float3 origin = pos + n * (p.bias * (1.0 + 0.01 * pos.z));
                 isect.accept_any_intersection(true);
                 ray r(origin, L, 0.0, p.light.w);
-                value = isect.intersect(r, accel).type == intersection_type::triangle ? 0.0 : 1.0;
+                value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
             }
         }
     }
     result.write(float4(value), gid);
 }
 
-kernel void rt_blend(constant TraceParams& p [[buffer(0)]],
-                     texture2d<float, access::read> result [[texture(1)]],
-                     texture2d<float, access::read_write> color [[texture(2)]],
-                     uint2 gid [[thread_position_in_grid]]) {
-    if (any(gid >= uint2(p.size))) {
-        return;
-    }
-    const uint2 rp = min(gid / p.scale, p.trace_size - 1u);
+// Fullscreen composite into the scene colour (a render target: render pass with blending).
+// View 1: (grey | dark blue, alpha 0.5) blended over; view 2: multiplied (0.35 shadowed).
+struct FsOut {
+    float4 pos [[position]];
+};
+vertex FsOut rt_fs_vertex(uint vid [[vertex_id]]) {
+    const float2 uv = float2(float((vid << 1u) & 2u), float(vid & 2u));
+    FsOut o;
+    o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                             texture2d<float, access::read> result [[texture(0)]]) {
+    const uint2 px = uint2(in.pos.xy);
+    const uint2 rp = min(px / p.scale, p.trace_size - 1u);
     const float v = result.read(rp).r;
-    float4 c = color.read(gid);
     if (p.mode == 1u) {
-        const float3 t = v < 0.0 ? float3(0.0, 0.0, 0.3) : float3(v);
-        c.rgb = mix(c.rgb, t, 0.5);
-    } else {
-        c.rgb *= mix(0.35, 1.0, v);
+        return float4(v < 0.0 ? float3(0.0, 0.0, 0.3) : float3(v), 0.5);
     }
-    color.write(c, gid);
+    const float shade = mix(0.35, 1.0, v);
+    return float4(shade, shade, shade, 1.0);
 }
 )MSL";
+
+/// a * b for 3x4 affine matrices (rows [R | t]), as CameraMotion's Multiply.
+inline std::array<float, 12> Multiply3x4(const std::array<float, 12>& a,
+                                         const std::array<float, 12>& b) {
+    std::array<float, 12> out{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float v = c == 3 ? a[r * 4 + 3] : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                v += a[r * 4 + k] * b[k * 4 + c];
+            }
+            out[r * 4 + c] = v;
+        }
+    }
+    return out;
+}
+
+/// A TLAS instance's transform (BLAS space = the view of the frame that built it, TLAS space =
+/// the current view): view_now * inverse(view_built), as MTLPackedFloat4x3 (four columns of
+/// three floats: the 3x3 part's columns, then the translation).
+inline std::array<float, 12> InstanceTransform(const std::array<float, 12>& view_now,
+                                               const std::array<float, 12>& inv_view_built) {
+    const auto m = Multiply3x4(view_now, inv_view_built);
+    std::array<float, 12> packed{};
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            packed[c * 3 + r] = m[r * 4 + c];
+        }
+    }
+    return packed;
+}
 
 } // namespace Vulkan::RtSpike

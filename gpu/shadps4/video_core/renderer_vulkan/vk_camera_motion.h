@@ -94,6 +94,9 @@ public:
     [[nodiscard]] const std::array<float, 12>& CurrentView() const noexcept {
         return current.view;
     }
+    [[nodiscard]] const std::array<float, 12>& CurrentInvView() const noexcept {
+        return current.inv_view;
+    }
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;

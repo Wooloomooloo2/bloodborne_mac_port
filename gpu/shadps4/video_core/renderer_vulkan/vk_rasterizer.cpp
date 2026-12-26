@@ -1134,6 +1134,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }();
         bool gated = !all_motion && !RayTracing::Active();
         u64 palette = 0;
+        bool skinned = false; // a character-size bone palette (RT spike: rebuilt every frame)
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
@@ -1142,6 +1143,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Skeleton) {
                 gated = false;
+                skinned = true;
                 break;
             }
             const VAddr address = buffer.base_address;
@@ -1187,7 +1189,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     topology = scanned.topology;
                 }
             }
-            push_data.motion_param = object_motion->PrepareDraw({
+            const Motion::Draw motion_key{
                 .shader = vs.pgm_hash,
                 .geometry = motion_geometry,
                 .indices = index_address,
@@ -1196,9 +1198,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .instances = regs.num_instances.NumInstances(),
                 .first_instance = first_instance,
                 .vertices = range,
-            });
+            };
+            push_data.motion_param = object_motion->PrepareDraw(motion_key);
             if (push_data.motion_param && ray_tracing->Enabled()) {
                 ray_tracing->AddDraw({
+                    .key = motion_key,
+                    .skinned = skinned,
+                    .palette = palette,
                     .param = object_motion->LastParam(),
                     .triangle_list = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList,
                     .indexed = is_indexed,

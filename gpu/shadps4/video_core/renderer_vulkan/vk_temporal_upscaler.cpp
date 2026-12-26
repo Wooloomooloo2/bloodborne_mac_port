@@ -852,7 +852,7 @@ void TemporalUpscaler::Run() {
     // bbport RT spike: build and trace at scene resolution before the upscale.
     if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
         rt->Trace(input_color, input_depth, w, h, camera_motion.CurrentProjection(),
-                  camera_motion.CurrentView(), jitter);
+                  camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);
     }
     if (BbSettings::Get().upscaler != BbSettings::UpscalerSpatial)
         camera_motion.RecordMotion(input_depth, motion_image.Get(), w, h);
@@ -1100,7 +1100,7 @@ void TemporalUpscaler::RunScaled() {
     // bbport RT spike: build and trace at scene resolution before the upscale.
     if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
         rt->Trace(color_texture, depth_texture, w, h, camera_motion.CurrentProjection(),
-                  camera_motion.CurrentView(), jitter);
+                  camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);
     }
     if (BbSettings::Get().upscaler != BbSettings::UpscalerSpatial)
         camera_motion.RecordMotion(depth_texture, motion_image.Get(), w, h);

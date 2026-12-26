@@ -3,10 +3,13 @@
 // bbport SPIKE (docs/spikes/RT_METAL_SPIKE.md): hardware ray tracing in the native Metal renderer,
 // to measure whether ray-traced moon shadows fit a 60 FPS frame on M3+ GPUs. Throwaway code.
 //
-// BB_RT=1 only. Per frame the accepted G-buffer draws (triangle lists whose clip positions object
-// motion stored, vk_object_motion.h) are gathered on the GPU into a view-space triangle soup, one
-// MTLPrimitiveAccelerationStructure is built from it, and a debug / shadow kernel traces against
-// it at scene resolution right before the temporal upscaler (TemporalUpscaler::Run/RunScaled).
+// BB_RT=1 only. The accepted G-buffer draws (triangle lists whose clip positions object motion
+// stored, vk_object_motion.h) each get a BLAS, cached by object motion's draw identity and built
+// in the view space of the frame that built it (gathered on the GPU from the positions). Each
+// frame emits one TLAS instance per draw with transform view_now * inverse(view_built) (the
+// game's camera, CameraMotion), refits skinned draws, builds new ones within a triangle budget,
+// and a debug / shadow kernel traces the TLAS at scene resolution right before the temporal
+// upscaler (TemporalUpscaler::Run/RunScaled); a fullscreen render pass composites the result.
 //
 // The approach (gather from object-motion positions, clip -> view as (x / xs, y / ys, w), one
 // acceleration structure per frame, debug view whose edges sit on the rasterised ones) follows
@@ -20,6 +23,7 @@
 #include <memory>
 #include "common/types.h"
 #include "video_core/renderer_metal/mtl_object.h"
+#include "video_core/renderer_vulkan/motion_history.h"
 
 namespace Metal {
 class Device;
@@ -57,6 +61,9 @@ public:
     /// A G-buffer draw with an object-motion parameter (`param`: ObjectMotion's 8 u32: store,
     /// load, vertices, flags, first vertex, first instance, instances, 0).
     struct DrawInput {
+        Motion::Draw key{}; ///< object motion's draw identity (the BLAS cache key, + occurrence)
+        bool skinned{};     ///< character-size bone palette: refit every frame
+        u64 palette{};      ///< hash of a small bone palette (0: none): refit when it changes
         const u32* param{};
         bool triangle_list{};
         bool indexed{};
@@ -70,11 +77,14 @@ public:
 
     /// Builds this frame's acceleration structure and runs the trace pass over `width` x `height`
     /// pixels of `depth` (id<MTLTexture>, depth in red), blending the result into `color`
-    /// (id<MTLTexture>) when it is shader-writable. Once per frame; records in order on the
-    /// scheduler. `proj`: CameraMotion's x scale, y scale, z scale, z offset; `view`: world to
-    /// view (3x4 rows), for BB_RT_LIGHT_WORLD; `jitter`: pixels (x right, y down).
+    /// (id<MTLTexture>). Once per frame; records in order on the
+    /// scheduler. `proj`: CameraMotion's x scale, y scale, z scale, z offset; `view` / `inv_view`:
+    /// the game's world to view and view to world (3x4 rows: instance transforms and
+    /// BB_RT_LIGHT_WORLD); `jitter`: pixels (x right, y down). `color` gets the debug view through
+    /// a render pass (it must be a render target).
     void Trace(void* color, void* depth, u32 width, u32 height, const std::array<float, 4>& proj,
-               const std::array<float, 12>& view, const std::array<float, 2>& jitter);
+               const std::array<float, 12>& view, const std::array<float, 12>& inv_view,
+               const std::array<float, 2>& jitter);
 
 private:
     struct Impl;

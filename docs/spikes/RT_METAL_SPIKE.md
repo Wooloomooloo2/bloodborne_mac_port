@@ -10,7 +10,78 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## What was built
+## Iteration 2 (current): BLAS cache, refits, render-pass composite
+
+**Live result of iteration 1** (supervisor, benchmark throughput stand, Central Yharnam start,
+2560x1440 output, MetalFX quality, scene 1708x960, uncapped): baseline 101.6 FPS, GPU 7.08
+ms/frame; `BB_RT=1 BB_RT_DEBUG=1` 23.5 FPS with `2676887 tris in 463 draws (14 skipped, 0
+dropped), gather+build 31.47 ms, trace 0.55 ms; gather 0.50 + build 30.97`. The per-frame full
+build is the whole cost; the trace is cheap. The debug view was not visible: the scene colour at
+the hook is RGBA8Unorm (format 70) with usage ShaderRead | RenderTarget (5), not shader-writable.
+
+What changed:
+
+1. **Composite**: the R16F trace result goes into the scene colour through a fullscreen-triangle
+   render pass (`rt_fs_vertex` / `rt_composite`, RGB write mask so the alpha the post reads is
+   kept): view 1 blends `(grey | dark blue, 0.5)` over (src alpha / one minus src alpha), view 2
+   multiplies (dst * src, 0.35 where shadowed). One pipeline pair per colour pixel format, made
+   at first use. Still before the upscaler.
+2. **BLAS cache** (after the PC tracer's `rt_blas_cache.h`): each accepted draw is keyed by
+   object motion's identity (`Motion::Draw`: vertex shader hash, vertex streams, index address,
+   index topology hash, index count, instances, first instance, vertex range) plus its
+   occurrence in the frame. Its BLAS is built once, in the view space of the frame that built it
+   (gathered from that frame's positions), and kept with that frame's `inv_view`. Every frame
+   each draw with a BLAS becomes one TLAS instance with transform `view_now * inv_view_built`
+   (`RtSpike::InstanceTransform`, packed as `MTLPackedFloat4x3`); the trace kernel uses an
+   `instance_acceleration_structure` and `intersector<instancing>`.
+   - **World space**: I kept the BLAS in its build view and compose with the game's own pair
+     (`CameraMotion::CurrentView` world->view, `CurrentInvView` view->world from the scene
+     constants, offsets 8 and 180), as the PC tracer does; camera motion vectors already depend
+     on that pair (`previous.view * current.inv_view`). The first traced frame logs
+     `Ray tracing: camera check: |view * inv_view - I| max X` to confirm it is a true inverse.
+     Gathering straight into world space would be the same maths with `inv_view` applied in the
+     gather; no reason to prefer it for the spike.
+   - **Updates**: draws with a character-size bone palette (`skinned`, the rasterizer's
+     `BufferRole::Skeleton`) and draws whose small bone palette hash changed are *refit* in place
+     (`MTLAccelerationStructureUsageRefit`, `refitAccelerationStructure:... destination:nil`),
+     about 7x cheaper than a build on this GPU; a draw seen changing for the first time gets one
+     refittable rebuild. Non-skinned moving props are not detected (no probe; see gaps);
+     `BB_RT_REFRESH=N` rebuilds cached BLASes older than N frames with the budget left.
+   - **Budget**: new BLAS builds are capped at `BB_RT_BUILD_BUDGET` triangles per frame (250k;
+     the first build of a frame always goes); misses past it are deferred (no instance this
+     frame, retried next frame), changed draws past it keep their old BLAS (`stale`). Refits have
+     their own budget (`BB_RT_REFIT_BUDGET`, 2M). Each build/refit gets its own range of one
+     scratch buffer (`BB_RT_SCRATCH_MB`, 256).
+   - **Pool / eviction**: one `MTLAccelerationStructure` per entry, sized exactly; entries unused
+     for `BB_RT_EVICT_FRAMES` (120) are evicted, and least recently used ones when the pool
+     passes `BB_RT_BLAS_MB` (1536). Replaced and evicted BLASes are released 10 frames later
+     (the draw-slot ring waits for the GPU 8 frames back, command buffers do not retain).
+   - **Order per frame** (one scheduler command at the upscaler): sync kernel + fence (only when
+     something is gathered), gather of the rebuilt/refit draws, one BLAS encoder (builds +
+     refits), one TLAS encoder (fast build, up to 8192 instances, sized once), trace (with
+     `useResource` on every instanced BLAS), composite render pass.
+3. **Log** every ~5 s (per-frame averages):
+
+   `Ray tracing: N tris in N TLAS instances (N draws, N skipped, N deferred); cache N entries
+   (N MB), N hits, N misses, N stale, rebuilt N tris (N builds), refit N tris (N), N refreshed,
+   N evicted, N failed; BLAS+TLAS X ms (gather X, BLAS X, TLAS X), trace X ms; N frames (N timed),
+   N without geometry`
+
+   `BLAS+TLAS` = gather + BLAS encoder + TLAS encoder GPU time (timestamps at each encoder's start
+   and end); `trace` excludes the composite pass.
+
+Expected standing still on the stand: cache hits for the static world (~450 draws), refits for
+the characters only, a TLAS of ~460 instances. Synthetic costs on this M4 Max (`out/rt-metal-test
+--bench`, random triangles): refit 0.7 ms per 0.5M triangles, 1.4 ms per 1M; build 4.6 ms per
+0.5M, 9.2 ms per 1M. So ~1.5 ms needs the refit triangles per frame under ~1M and no builds; the
+first seconds in an area fill the cache at 250k triangles a frame (~11 frames for 2.7M).
+
+New variables (iteration 2): `BB_RT_BUILD_BUDGET` (250000), `BB_RT_REFIT_BUDGET` (2097152),
+`BB_RT_REFRESH` (0 = off), `BB_RT_EVICT_FRAMES` (120), `BB_RT_SCRATCH_MB` (256), `BB_RT_BLAS_MB`
+(1536). `BB_RT_TRIANGLES` (4M) now caps only the triangles gathered in one frame (rebuilt + refit
+draws); draws bigger than it are skipped.
+
+## What was built (iteration 1; the build, blend and log are superseded above)
 
 Per frame, only while `BB_RT=1` and the device can trace:
 
@@ -127,6 +198,13 @@ per-frame soup. The live log gives the real triangle counts and times.
 
 ## Known gaps (spike)
 
+- BLAS cache: moving objects without a bone palette (doors, lifts, vertex animation, buffers
+  rewritten in place) keep their first BLAS: the PC tracer's per-instance probe (compare a few
+  vertices with the stored fingerprint) is not ported; `BB_RT_REFRESH` is the blunt fallback.
+  Draw-order swaps between equal keys also go unnoticed.
+- A skinned draw over the refit budget, or a changed draw over the build budget, keeps its
+  stale BLAS for that frame; deferred misses are missing from the TLAS for a few frames.
+- One `MTLAccelerationStructure` allocation per new BLAS (no heap, no compaction).
 - Only on-screen geometry of the frame's G-buffer draws: shadows of off-screen occluders
   (behind the camera, outside the frustum) are missing and pop with the camera.
 - Tessellated draws (the city's ground), strips/fans and indirect draws are not gathered
@@ -172,11 +250,12 @@ BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 \
 #   grep "Ray tracing:\|Object motion:\|Frame stats" <log>
 ```
 
-What to look for: the `Ray tracing: on (...)` line; every ~5 s the stats line (triangles per
-frame, `gather+build` and `trace` ms); FPS with and without `BB_RT`; view 1 edges on the
-rasterised edges and no vertical mirror (else `BB_RT_FLIP_Y=1`); `dropped` > 0 means raise
-`BB_RT_TRIANGLES`; a `debug view not blended` line means the scene colour at the hook is not
-writable (timings still valid).
+What to look for: the `Ray tracing: on (...)` and `camera check` lines; every ~5 s the stats line
+(`BLAS+TLAS` and `trace` ms, hits/misses/refits; let it settle ~1 s after load, the cache fills at
+the build budget); FPS with and without `BB_RT`; view 1 edges on the rasterised edges, no
+vertical mirror (else `BB_RT_FLIP_Y=1`) and no swimming of static geometry when turning (a wrong
+instance transform); a `debug view not composited` line means the scene colour is not a render
+target (timings still valid).
 
 ## Phase 2 notes (not built)
 

@@ -4,7 +4,8 @@
 // the MSL the renderer compiles at startup, gathers a hand-built frame (16-bit indices with a
 // base-vertex bias and a restart marker, a non-indexed instanced draw) from clip positions,
 // checks the soup against clip -> view on the CPU, builds the acceleration structure and runs
-// the primary-ray view, the shadow view and the blend.
+// the primary-ray view, the shadow view and the render-pass composite through a one-instance
+// TLAS (as the BLAS cache does), and the cache's instance transform maths on the CPU.
 //
 //   clang++ -std=c++20 -fobjc-arc -Igpu/shim -Igpu/shadps4 tests/test_rt_metal.mm \
 //       -framework Metal -framework Foundation -o out/rt-metal-test && out/rt-metal-test
@@ -55,6 +56,92 @@ float ResultAt(id<MTLTexture> t, u32 x, u32 y) {
     __fp16 v = 0;
     [t getBytes:&v bytesPerRow:W * 2 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
     return float(v);
+}
+
+/// A TLAS of one instance of `blas` (MTLPackedFloat4x3 `packed`), as the renderer builds it.
+struct Tlas {
+    id<MTLAccelerationStructure> as;
+    id<MTLBuffer> scratch, instances;
+    MTLInstanceAccelerationStructureDescriptor* desc;
+};
+Tlas MakeTlas(id<MTLDevice> dev, id<MTLAccelerationStructure> blas,
+              const std::array<float, 12>& packed) {
+    Tlas t{};
+    MTLAccelerationStructureInstanceDescriptor d{};
+    std::memcpy(&d.transformationMatrix, packed.data(), sizeof(packed));
+    d.options = MTLAccelerationStructureInstanceOptionOpaque;
+    d.mask = 0xff;
+    d.accelerationStructureIndex = 0;
+    t.instances = [dev newBufferWithBytes:&d length:sizeof(d) options:MTLResourceStorageModeShared];
+    // Sized as the renderer does: for many instances, with no BLAS list yet.
+    MTLInstanceAccelerationStructureDescriptor* sizing =
+        [MTLInstanceAccelerationStructureDescriptor descriptor];
+    sizing.instanceCount = 8192;
+    sizing.instancedAccelerationStructures = @[];
+    sizing.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:sizing];
+    CHECK(sizes.accelerationStructureSize > 0, "TLAS sizes for 8192 instances");
+    t.as = [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    t.scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                 options:MTLResourceStorageModePrivate];
+    t.desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    t.desc.instancedAccelerationStructures = @[ blas ];
+    t.desc.instanceCount = 1;
+    t.desc.instanceDescriptorBuffer = t.instances;
+    t.desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+    t.desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    return t;
+}
+
+std::array<float, 12> Identity3x4() {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+}
+
+/// Rotation about an axis (unit) by `angle`, then translation `t`: rows [R | t].
+std::array<float, 12> Rigid(std::array<float, 3> a, float angle, std::array<float, 3> t) {
+    const float c = std::cos(angle), s = std::sin(angle), k = 1 - c;
+    return {c + a[0] * a[0] * k,        a[0] * a[1] * k - a[2] * s, a[0] * a[2] * k + a[1] * s, t[0],
+            a[1] * a[0] * k + a[2] * s, c + a[1] * a[1] * k,        a[1] * a[2] * k - a[0] * s, t[1],
+            a[2] * a[0] * k - a[1] * s, a[2] * a[1] * k + a[0] * s, c + a[2] * a[2] * k,        t[2]};
+}
+std::array<float, 12> InverseRigid(const std::array<float, 12>& m) {
+    std::array<float, 12> r{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            r[i * 4 + j] = m[j * 4 + i];
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        r[i * 4 + 3] = -(r[i * 4 + 0] * m[3] + r[i * 4 + 1] * m[7] + r[i * 4 + 2] * m[11]);
+    }
+    return r;
+}
+std::array<float, 3> Apply(const std::array<float, 12>& m, std::array<float, 3> p) {
+    return {m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+            m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+            m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]};
+}
+/// The packed (column-major 4x3) instance transform applied to a point.
+std::array<float, 3> ApplyPacked(const std::array<float, 12>& c, std::array<float, 3> p) {
+    return {c[0] * p[0] + c[3] * p[1] + c[6] * p[2] + c[9],
+            c[1] * p[0] + c[4] * p[1] + c[7] * p[2] + c[10],
+            c[2] * p[0] + c[5] * p[1] + c[8] * p[2] + c[11]};
+}
+
+/// BLAS cache maths: a point stored in the view of the frame that built the BLAS, moved by
+/// view_now * inverse(view_built), is the point seen with the current view.
+void TestInstanceTransform() {
+    const auto built = Rigid({0.0f, 1.0f, 0.0f}, 0.4f, {3.0f, -1.0f, 12.0f});
+    const auto now = Rigid({0.6f, 0.8f, 0.0f}, -1.1f, {-7.0f, 2.5f, 4.0f});
+    const auto m = InstanceTransform(now, InverseRigid(built));
+    for (const auto world : {std::array<float, 3>{1, 2, 3}, {-40, 5, 100}, {0, 0, 0}}) {
+        const auto got = ApplyPacked(m, Apply(built, world));
+        const auto want = Apply(now, world);
+        for (int k = 0; k < 3; ++k) {
+            CHECK(std::fabs(got[k] - want[k]) < 1e-3f, "instance transform %d: %g, want %g", k,
+                  got[k], want[k]);
+        }
+    }
 }
 
 } // namespace
@@ -113,10 +200,15 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> result = [dev newTextureWithDescriptor:d];
     std::vector<double> build_ms, trace_ms;
+    Tlas tlas = MakeTlas(dev, accel, InstanceTransform(Identity3x4(), Identity3x4()));
     for (int run = 0; run < 7; ++run) {
         id<MTLCommandBuffer> b = [queue commandBuffer];
         id<MTLAccelerationStructureCommandEncoder> a = [b accelerationStructureCommandEncoder];
         [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+        [a endEncoding];
+        a = [b accelerationStructureCommandEncoder];
+        [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                  scratchBufferOffset:0];
         [a endEncoding];
         [b commit];
         id<MTLCommandBuffer> c = [queue commandBuffer];
@@ -134,7 +226,8 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
         id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
         [t setComputePipelineState:trace];
         [t setBytes:&tp length:sizeof(tp) atIndex:0];
-        [t setAccelerationStructure:accel atBufferIndex:1];
+        [t useResource:accel usage:MTLResourceUsageRead];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
         [t setTexture:depth atIndex:0];
         [t setTexture:result atIndex:1];
         [t dispatchThreads:MTLSizeMake(BW, BH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -144,12 +237,40 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
         build_ms.push_back((b.GPUEndTime - b.GPUStartTime) * 1e3);
         trace_ms.push_back((c.GPUEndTime - c.GPUStartTime) * 1e3);
     }
+    // Refit cost (skinned draws): a refittable BLAS over the same triangles.
+    desc.usage = MTLAccelerationStructureUsagePreferFastBuild | MTLAccelerationStructureUsageRefit;
+    const MTLAccelerationStructureSizes rs = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> refittable =
+        [dev newAccelerationStructureWithSize:rs.accelerationStructureSize];
+    id<MTLBuffer> rscratch = [dev newBufferWithLength:std::max(rs.buildScratchBufferSize,
+                                                               rs.refitScratchBufferSize)
+                                              options:MTLResourceStorageModePrivate];
+    std::vector<double> refit_ms;
+    for (int run = 0; run < 8; ++run) {
+        id<MTLCommandBuffer> b = [queue commandBuffer];
+        id<MTLAccelerationStructureCommandEncoder> a = [b accelerationStructureCommandEncoder];
+        if (run == 0) {
+            [a buildAccelerationStructure:refittable descriptor:desc scratchBuffer:rscratch
+                      scratchBufferOffset:0];
+        } else {
+            [a refitAccelerationStructure:refittable descriptor:desc destination:nil
+                            scratchBuffer:rscratch scratchBufferOffset:0];
+        }
+        [a endEncoding];
+        [b commit];
+        [b waitUntilCompleted];
+        if (run > 0) {
+            refit_ms.push_back((b.GPUEndTime - b.GPUStartTime) * 1e3);
+        }
+    }
+    std::sort(refit_ms.begin(), refit_ms.end());
     std::sort(build_ms.begin(), build_ms.end());
     std::sort(trace_ms.begin(), trace_ms.end());
     std::printf("rt-metal-test bench: %u random triangles: build %.2f ms (AS %.0f MB, scratch %.0f "
-                "MB), shadow trace 2560x1440 %.2f ms (medians of 7)\n",
+                "MB), refit %.2f ms, BLAS+TLAS(1 instance) shadow trace 2560x1440 %.2f ms "
+                "(medians)\n",
                 tris, build_ms[3], sizes.accelerationStructureSize / 1048576.0,
-                sizes.buildScratchBufferSize / 1048576.0, trace_ms[3]);
+                sizes.buildScratchBufferSize / 1048576.0, refit_ms[3], trace_ms[3]);
 }
 
 int main(int argc, char** argv) {
@@ -177,8 +298,28 @@ int main(int argc, char** argv) {
             return p;
         };
         id<MTLComputePipelineState> gather = pso("rt_gather"), trace = pso("rt_trace"),
-                                    blend = pso("rt_blend"), sync = pso("rt_sync");
-        if (!gather || !trace || !blend || !sync) {
+                                    sync = pso("rt_sync");
+        if (!gather || !trace || !sync) {
+            return 1;
+        }
+        TestInstanceTransform();
+        // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
+        MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        rpd.fragmentFunction = [lib newFunctionWithName:@"rt_composite"];
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        rpd.colorAttachments[0].blendingEnabled = YES;
+        rpd.colorAttachments[0].writeMask =
+            MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorZero;
+        rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+        rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        id<MTLRenderPipelineState> composite = [dev newRenderPipelineStateWithDescriptor:rpd
+                                                                                   error:&error];
+        CHECK(composite != nil, "composite pipeline: %s",
+              error ? error.localizedDescription.UTF8String : "");
+        if (!composite) {
             return 1;
         }
 
@@ -279,13 +420,16 @@ int main(int argc, char** argv) {
                  bytesPerRow:W * 4];
         id<MTLTexture> result = Texture(dev, MTLPixelFormatR16Float,
                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        id<MTLTexture> color = Texture(dev, MTLPixelFormatRGBA16Float,
-                                       MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-        std::vector<__fp16> white(W * H * 4, __fp16(1.0f));
+        // The live scene colour: RGBA8, ShaderRead | RenderTarget (not shader-writable).
+        id<MTLTexture> color = Texture(dev, MTLPixelFormatRGBA8Unorm,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        std::vector<u8> white(W * H * 4, 255);
         [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:white.data()
-                 bytesPerRow:W * 8];
+                 bytesPerRow:W * 4];
 
-        const auto run = [&](u32 mode, bool do_blend) {
+        const auto run = [&](u32 mode, bool do_blend,
+                             std::array<float, 12> view_now = Identity3x4()) {
+            Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()));
             TraceParams tp{};
             tp.proj = {xs, ys, zs, zo};
             tp.light = {0.0f, 0.0f, -1.0f, 500.0f}; // toward the camera
@@ -301,19 +445,32 @@ int main(int argc, char** argv) {
             [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch
                       scratchBufferOffset:0];
             [a endEncoding];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
             id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+            [t useResource:accel usage:MTLResourceUsageRead];
             [t setComputePipelineState:trace];
             [t setBytes:&tp length:sizeof(tp) atIndex:0];
-            [t setAccelerationStructure:accel atBufferIndex:1];
+            [t setAccelerationStructure:tlas.as atBufferIndex:1];
             [t setTexture:depth atIndex:0];
             [t setTexture:result atIndex:1];
             [t dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            if (do_blend) {
-                [t setComputePipelineState:blend];
-                [t setTexture:color atIndex:2];
-                [t dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            }
             [t endEncoding];
+            if (do_blend) {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = color;
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rp];
+                [r setRenderPipelineState:composite];
+                [r setViewport:MTLViewport{0, 0, double(W), double(H), 0, 1}];
+                [r setFragmentBytes:&tp length:sizeof(tp) atIndex:0];
+                [r setFragmentTexture:result atIndex:0];
+                [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [r endEncoding];
+            }
             [c commit];
             [c waitUntilCompleted];
             CHECK(c.status == MTLCommandBufferStatusCompleted, "mode %u: command buffer status %ld",
@@ -336,11 +493,81 @@ int main(int argc, char** argv) {
         CHECK(ResultAt(result, 32, 32) == 0.0f, "mode 2 centre %g, want shadowed",
               ResultAt(result, 32, 32));
         CHECK(ResultAt(result, 2, 2) == 1.0f, "mode 2 corner %g, want lit", ResultAt(result, 2, 2));
-        __fp16 px[4];
-        [color getBytes:px bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
-        CHECK(std::fabs(float(px[0]) - 0.35f) < 0.01f, "blend centre %g, want 0.35", float(px[0]));
-        [color getBytes:px bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
-        CHECK(float(px[0]) == 1.0f, "blend corner %g, want 1", float(px[0]));
+        u8 px[4];
+        [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
+        CHECK(std::abs(int(px[0]) - 89) <= 1 && px[3] == 255, "composite centre %u alpha %u, want 89 255",
+              px[0], px[3]);
+        [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 255, "composite corner %u, want 255", px[0]);
+
+        // A cached BLAS seen from a camera 5 units further back: the TLAS instance moves it.
+        run(1, false, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5});
+        const float moved = ResultAt(result, 32, 32);
+        CHECK(std::fabs(moved - std::exp(-10.0f / 50.0f)) < 0.01f, "instance-moved centre %g, want %g",
+              moved, std::exp(-10.0f / 50.0f));
+        // Refit in place (skinned draws): a refittable BLAS, the soup's quad moved to z = 8.
+        {
+            desc.usage = MTLAccelerationStructureUsagePreferFastBuild |
+                         MTLAccelerationStructureUsageRefit;
+            const MTLAccelerationStructureSizes rs = [dev accelerationStructureSizesWithDescriptor:desc];
+            id<MTLAccelerationStructure> refittable =
+                [dev newAccelerationStructureWithSize:rs.accelerationStructureSize];
+            id<MTLBuffer> rscratch =
+                [dev newBufferWithLength:std::max<u64>(std::max<u64>(rs.buildScratchBufferSize,
+                                                                     rs.refitScratchBufferSize), 16)
+                                 options:MTLResourceStorageModePrivate];
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:refittable descriptor:desc scratchBuffer:rscratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            float* v = static_cast<float*>(soup.contents);
+            for (u32 t = 0; t < 2; ++t) {
+                for (u32 k = 0; k < 3; ++k) {
+                    v[t * 9 + k * 3 + 2] = 8.0f;
+                }
+            }
+            c = [queue commandBuffer];
+            a = [c accelerationStructureCommandEncoder];
+            [a refitAccelerationStructure:refittable descriptor:desc destination:nil
+                            scratchBuffer:rscratch scratchBufferOffset:0];
+            [a endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            CHECK(c.status == MTLCommandBufferStatusCompleted, "refit status %ld", (long)c.status);
+            // The refit result, traced through a TLAS.
+            Tlas tlas = MakeTlas(dev, refittable, InstanceTransform(Identity3x4(), Identity3x4()));
+            TraceParams tp{};
+            tp.proj = {xs, ys, zs, zo};
+            tp.light = {0.0f, 0.0f, -1.0f, 500.0f};
+            tp.size = {float(W), float(H)};
+            tp.trace_size = {W, H};
+            tp.mode = 1;
+            tp.scale = 1;
+            tp.range = 50.0f;
+            c = [queue commandBuffer];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+            [t useResource:refittable usage:MTLResourceUsageRead];
+            [t setComputePipelineState:trace];
+            [t setBytes:&tp length:sizeof(tp) atIndex:0];
+            [t setAccelerationStructure:tlas.as atBufferIndex:1];
+            [t setTexture:depth atIndex:0];
+            [t setTexture:result atIndex:1];
+            [t dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            const float refit_centre = ResultAt(result, 32, 32);
+            CHECK(std::fabs(refit_centre - std::exp(-8.0f / 50.0f)) < 0.01f,
+                  "refit centre %g, want %g", refit_centre, std::exp(-8.0f / 50.0f));
+            desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+        }
         // The renderer samples GPU timestamps at the start and end of its gather, build and trace
         // encoders (pass descriptors' sample buffer attachments): the build encoder's must work.
         if ([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
