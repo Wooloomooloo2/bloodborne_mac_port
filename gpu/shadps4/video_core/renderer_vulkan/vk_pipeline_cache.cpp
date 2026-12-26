@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 
 namespace Vulkan {
@@ -628,7 +629,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        if (all_motion) {
+        if (all_motion || RayTracing::Active()) { // bbport RT spike: every G-buffer draw
             sel.motion = true;
         }
         if (sel.motion && !RefreshGraphicsStages(sel)) {

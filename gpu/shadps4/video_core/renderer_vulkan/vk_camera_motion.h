@@ -83,6 +83,17 @@ public:
     [[nodiscard]] std::array<u32, 2> RenderSize() const noexcept {
         return render_size;
     }
+    /// bbport RT spike: the current camera's projection (x scale, y scale, z scale, z offset)
+    /// and world-to-view matrix (3x4 rows); `HasCamera`: this frame's camera was seen.
+    [[nodiscard]] bool HasCamera() const noexcept {
+        return current.valid;
+    }
+    [[nodiscard]] const std::array<float, 4>& CurrentProjection() const noexcept {
+        return current.proj;
+    }
+    [[nodiscard]] const std::array<float, 12>& CurrentView() const noexcept {
+        return current.view;
+    }
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;

@@ -14,6 +14,7 @@
 #include "video_core/renderer_metal/mtl_buffer.h"
 #include "video_core/renderer_metal/mtl_device.h"
 #include "video_core/renderer_metal/mtl_encoder.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_metal/mtl_texture.h"
 #include "video_core/renderer_metal/vk_to_mtl.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -21,10 +22,13 @@
 namespace Vulkan {
 
 ObjectMotion::ObjectMotion(Metal::Device& device_, Scheduler& scheduler_)
-    : device{device_}, scheduler{scheduler_} {
+    : device{device_}, scheduler{scheduler_},
+      ParamsPerFrame{RayTracing::ParamsPerFrame(8192)},
+      PositionsPerFrame{RayTracing::PositionsPerFrame(4u << 20)} {
     // Pipeline selection limits the extra attachment and vertex stores to likely
     // animated draws. A setting or environment override can still disable the path.
-    if (!BbSettings::Get().object_motion ||
+    // bbport RT spike: BB_RT=1 needs the positions, whatever the menu setting.
+    if ((!BbSettings::Get().object_motion && !RayTracing::Active()) ||
         BbSettings::Get().upscaler == BbSettings::UpscalerOff) {
         std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");
         return;
@@ -139,14 +143,9 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
     const u32 slot = u32(frame % FrameSlots);
     const u32 index = 1 + slot * ParamsPerFrame + params_used++;
     u32* param = params_mapped + index * 8;
-    param[0] = allocation.store;
-    param[1] = allocation.load;
-    param[2] = allocation.vertices;
-    param[3] = flags;
-    param[4] = allocation.first_vertex;
-    param[5] = allocation.first_instance;
-    param[6] = allocation.instances;
-    param[7] = 0;
+    last_param = {allocation.store,        allocation.load,           allocation.vertices, flags,
+                  allocation.first_vertex, allocation.first_instance, allocation.instances, 0};
+    std::memcpy(param, last_param.data(), sizeof(last_param));
     params_ticks[slot] = scheduler.CurrentTick();
     return index;
 }

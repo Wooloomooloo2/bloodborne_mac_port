@@ -71,7 +71,13 @@ Rasterizer::Rasterizer(Metal::Device& device_, Scheduler& scheduler_, Runtime& r
     BbSettings::ConfigureUpscalerSupport(BbMetalFx::Supported(device), FfxMetal::Supported(device),
                                          BbMetalFx::SpatialSupported(device));
     // Object motion first: it fixes the buffer addresses the motion shader variants embed.
+    // bbport RT spike: before object motion, which stores every G-buffer draw's positions
+    // while ray tracing is active.
+    ray_tracing = std::make_unique<RayTracing>(device, scheduler);
     object_motion = std::make_unique<ObjectMotion>(device, scheduler);
+    if (ray_tracing->Enabled() && !object_motion->Enabled()) {
+        ray_tracing->Disable("object motion is off: select an upscaler (BB_UPSCALER)");
+    }
     camera_motion = std::make_unique<CameraMotion>(device, scheduler, texture_cache, runtime);
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(device, scheduler, texture_cache, runtime,
@@ -1066,6 +1072,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
+        ray_tracing->OnFrameStart();
         NoteFrameStart();
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
@@ -1125,7 +1132,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        bool gated = !all_motion;
+        bool gated = !all_motion && !RayTracing::Active();
         u64 palette = 0;
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
@@ -1190,6 +1197,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .first_instance = first_instance,
                 .vertices = range,
             });
+            if (push_data.motion_param && ray_tracing->Enabled()) {
+                ray_tracing->AddDraw({
+                    .param = object_motion->LastParam(),
+                    .triangle_list = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList,
+                    .indexed = is_indexed,
+                    .index16 = index_size == 2,
+                    .restart = regs.enable_primitive_restart != 0,
+                    .index_count = regs.num_indices,
+                    .base_vertex = s32(base_vertex),
+                    .indices = index_bind.buffer,
+                });
+            }
         }
     }
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted

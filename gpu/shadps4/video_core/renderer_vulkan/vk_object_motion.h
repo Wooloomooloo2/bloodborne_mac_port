@@ -34,6 +34,12 @@ public:
 
     using DrawInfo = Motion::Draw;
     u32 PrepareDraw(const DrawInfo& draw);
+    /// The 8 u32 of the parameter the last PrepareDraw wrote (store, load, vertices, flags, first
+    /// vertex, first instance, instances, 0), for the ray tracing spike's gather (a copy: the
+    /// parameter ring is write-combined, slow to read back).
+    [[nodiscard]] const u32* LastParam() const noexcept {
+        return last_param.data();
+    }
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette) {
         return history.Moving(key, palette);
@@ -88,9 +94,10 @@ private:
     // Parameter ring (host visible): FrameSlots frames of ParamsPerFrame entries (two u32x4),
     // element 0 all zero (motion off).
     static constexpr u32 FrameSlots = 4;
-    static constexpr u32 ParamsPerFrame = 8192;
+    // bbport RT spike: larger with BB_RT=1 (RayTracing::ParamsPerFrame/PositionsPerFrame).
+    const u32 ParamsPerFrame;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
-    static constexpr u32 PositionsPerFrame = 4u << 20;
+    const u32 PositionsPerFrame;
     Motion::History history{PositionsPerFrame};
     Motion::IndexRangeCache index_ranges;
     std::array<u64, FrameSlots> params_ticks{};
@@ -98,6 +105,7 @@ private:
     // and declared on the encoders that use them (see the constructor for the ordering).
     Metal::Object params_buffer;
     u32* params_mapped{};
+    std::array<u32, 8> last_param{};
     Metal::Object positions_buffer;
 
     u64 frame = 0;

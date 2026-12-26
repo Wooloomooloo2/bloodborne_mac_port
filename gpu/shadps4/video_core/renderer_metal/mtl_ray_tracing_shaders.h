@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mark Hall
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport SPIKE: the ray tracing kernels (MSL, compiled at startup) and their records
+// (mtl_ray_tracing.h). A header of its own so tests/test_rt_metal.mm runs them on plain Metal.
+// The gather follows Joao vitor alves' rt_gather.comp / rt_geometry.h GatherTriangle (GPL-2.0,
+// github.com/Joaovitor404silva/bloodborne-pc-path-tracing).
+
+#pragma once
+
+#include <array>
+#include "common/types.h"
+
+namespace Vulkan::RtSpike {
+
+// GPU records (MSL structs of the same layout below).
+struct RtDraw {
+    u64 indices;   ///< GPU address of the first index (indexed draws)
+    u32 tri_base;  ///< first soup triangle
+    u32 tris;      ///< triangles per instance
+    u32 store;     ///< ObjectMotion store base (position slot of vertex first_vertex, instance 0)
+    s32 bias;      ///< slot = index + bias (index = vertex number for non-indexed draws)
+    u32 vertices;  ///< slots per instance
+    u32 instances;
+    u32 flags;     ///< 1 indexed, 2 16-bit indices, 4 primitive restart
+    u32 pad;
+};
+static_assert(sizeof(RtDraw) == 40);
+
+struct GatherParams {
+    u64 positions; ///< GPU address of ObjectMotion's positions (float4)
+    u32 draws;
+    u32 triangles;
+    float xs, ys, flip_y;
+    u32 pad;
+};
+static_assert(sizeof(GatherParams) == 32);
+
+struct alignas(16) TraceParams {
+    std::array<float, 4> proj;  ///< x scale, y scale, z scale, z offset
+    std::array<float, 4> light; ///< view-space direction to the light, w = ray length
+    std::array<float, 2> size;  ///< scene pixels
+    std::array<float, 2> jitter;
+    std::array<u32, 2> trace_size;
+    u32 mode, scale;
+    float range, bias;
+    std::array<u32, 2> pad;
+};
+static_assert(sizeof(TraceParams) == 80);
+
+inline constexpr const char* kSource = R"MSL(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct RtDraw {
+    const device uchar* indices;
+    uint tri_base, tris, store;
+    int bias;
+    uint vertices, instances, flags, pad;
+};
+struct GatherParams {
+    const device float4* positions;
+    uint draws, triangles;
+    float xs, ys, flip_y;
+    uint pad;
+};
+struct TraceParams {
+    float4 proj;
+    float4 light;
+    float2 size;
+    float2 jitter;
+    uint2 trace_size;
+    uint mode, scale;
+    float range, bias;
+    uint2 pad;
+};
+
+// One dispatch in the renderer's own compute encoder: it waits (isolated write) for every earlier
+// encoder, then signals the fence the gather waits for.
+kernel void rt_sync(device uint* d [[buffer(0)]]) { d[0] = 1u; }
+
+kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
+                      const device RtDraw* draws [[buffer(1)]],
+                      device float* soup [[buffer(2)]],
+                      uint tid [[thread_position_in_grid]]) {
+    if (tid >= p.triangles) {
+        return;
+    }
+    uint lo = 0u, hi = p.draws;
+    while (hi - lo > 1u) {
+        const uint mid = (lo + hi) / 2u;
+        if (draws[mid].tri_base <= tid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float3 v[3] = {float3(0.0), float3(0.0), float3(0.0)};
+    bool ok = p.draws > 0u;
+    const RtDraw d = draws[lo];
+    const uint local = tid - d.tri_base;
+    ok = ok && tid >= d.tri_base && d.tris > 0u && local < d.tris * d.instances;
+    if (ok) {
+        const uint inst = local / d.tris;
+        const uint prim = local - inst * d.tris;
+        for (uint k = 0u; k < 3u && ok; ++k) {
+            const uint i = prim * 3u + k;
+            uint index = i;
+            if ((d.flags & 1u) != 0u) {
+                if ((d.flags & 2u) != 0u) {
+                    index = uint(((const device ushort*)d.indices)[i]);
+                    ok = !((d.flags & 4u) != 0u && index == 0xffffu);
+                } else {
+                    index = ((const device uint*)d.indices)[i];
+                    ok = !((d.flags & 4u) != 0u && index == 0xffffffffu);
+                }
+            }
+            const long slot = long(index) + long(d.bias);
+            ok = ok && slot >= 0 && slot < long(d.vertices);
+            if (ok) {
+                const float4 c = p.positions[d.store + inst * d.vertices + uint(slot)];
+                // Clip -> view without the perspective divide: x = xs * vx, y = ys * vy, w = vz.
+                v[k] = float3(c.x / p.xs, p.flip_y * c.y / p.ys, c.w);
+                ok = all(isfinite(v[k]));
+            }
+        }
+    }
+    device float* out = soup + ulong(tid) * 9ul;
+    const float nan_value = as_type<float>(0x7fc00000u); // inactive triangle
+    for (uint k = 0u; k < 3u; ++k) {
+        const float3 w = ok ? v[k] : float3(nan_value);
+        out[k * 3u + 0u] = w.x;
+        out[k * 3u + 1u] = w.y;
+        out[k * 3u + 2u] = w.z;
+    }
+}
+
+// The scene depth's view position (as camera_motion.comp: depth = zs + zo / z, NDC y up).
+static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
+                     thread float& d) {
+    px = clamp(px, int2(0), int2(p.size) - 1);
+    d = depth.read(uint2(px)).r;
+    const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = p.proj.w / min(d - p.proj.z, -1e-8);
+    return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
+}
+
+kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
+                     primitive_acceleration_structure accel [[buffer(1)]],
+                     texture2d<float, access::read> depth [[texture(0)]],
+                     texture2d<float, access::write> result [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 px = int2(gid * p.scale);
+    intersector<> isect;
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    float value;
+    if (p.mode == 1u) {
+        // Primary ray: grey = exp(-distance / range), -1 = miss.
+        const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
+        const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        ray r(float3(0.0), normalize(float3(ndc.x / p.proj.x, ndc.y / p.proj.y, 1.0)), 0.0, 1e7);
+        auto hit = isect.intersect(r, accel);
+        value = hit.type == intersection_type::triangle ? exp(-hit.distance / p.range) : -1.0;
+    } else {
+        // Shadow ray from the depth's surface toward the light: 1 lit, 0 shadowed.
+        float d, dl, dr, du, dd;
+        const float3 pos = ViewAt(depth, px, p, d);
+        if (d >= 1.0) {
+            value = 1.0; // sky
+        } else {
+            const float3 l = ViewAt(depth, px - int2(1, 0), p, dl);
+            const float3 rt = ViewAt(depth, px + int2(1, 0), p, dr);
+            const float3 u = ViewAt(depth, px - int2(0, 1), p, du);
+            const float3 dn = ViewAt(depth, px + int2(0, 1), p, dd);
+            // The neighbour on the same surface: the smaller depth step.
+            const float3 dx = abs(rt.z - pos.z) < abs(pos.z - l.z) ? rt - pos : pos - l;
+            const float3 dy = abs(dn.z - pos.z) < abs(pos.z - u.z) ? dn - pos : pos - u;
+            float3 n = normalize(cross(dx, dy));
+            if (!all(isfinite(n))) {
+                n = -normalize(pos);
+            }
+            if (dot(n, pos) > 0.0) {
+                n = -n; // face the camera (at the origin)
+            }
+            const float3 L = p.light.xyz;
+            if (dot(n, L) <= 0.0) {
+                value = 0.0; // facing away from the light
+            } else {
+                const float3 origin = pos + n * (p.bias * (1.0 + 0.01 * pos.z));
+                isect.accept_any_intersection(true);
+                ray r(origin, L, 0.0, p.light.w);
+                value = isect.intersect(r, accel).type == intersection_type::triangle ? 0.0 : 1.0;
+            }
+        }
+    }
+    result.write(float4(value), gid);
+}
+
+kernel void rt_blend(constant TraceParams& p [[buffer(0)]],
+                     texture2d<float, access::read> result [[texture(1)]],
+                     texture2d<float, access::read_write> color [[texture(2)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= uint2(p.size))) {
+        return;
+    }
+    const uint2 rp = min(gid / p.scale, p.trace_size - 1u);
+    const float v = result.read(rp).r;
+    float4 c = color.read(gid);
+    if (p.mode == 1u) {
+        const float3 t = v < 0.0 ? float3(0.0, 0.0, 0.3) : float3(v);
+        c.rgb = mix(c.rgb, t, 0.5);
+    } else {
+        c.rgb *= mix(0.35, 1.0, v);
+    }
+    color.write(c, gid);
+}
+)MSL";
+
+} // namespace Vulkan::RtSpike
