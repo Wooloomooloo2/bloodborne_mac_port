@@ -2973,3 +2973,21 @@ Cost after the fix (route, alternating, simulator running):
 | Low | 12.24 / 13.48 | 13 / 28 | 0.81 |
 
 All passes ran at 59.7–59.9 FPS. Removing the bogus casters did not lower the cost (Medium on: 14.40–14.54 before).
+
+**Round 3: guards from the review (9336d7a, 5a4d9c1).**
+
+What changed:
+- A shadowed draw with no moon in the current frame now leaves the game's mask instead of using a fixed direction.
+- The moon must agree with the game's cascade-0 light axis (|cos| ≥ 0.99, `MoonCascadeAgreement`).
+- Once `d92266b9` has been seen, only that shader qualifies.
+- Each of these is logged once and counted in the stats line: "moon rejected", "without a moon", "several".
+
+Results on the benchmark harness (RT on, Medium, `BB_RT_LOG_LIGHT=1`):
+
+| Pass | Moon found | Rejected | Without a moon | Several | Draw chosen | Moon (world) | Cascade \|cos\| |
+|---|---|---|---|---|---|---|---|
+| Traversal route (27 stat lines) | 100% | 0% | 0% | 0% | `d92266b9` | (-0.248, 0.530, 0.811), constant | 1.0000 (27 samples) |
+| Hunter's Dream stand | 100% | 0% | 0% | 0% | `d92266b9` | (-0.327, 0.407, 0.853) | 1.0000 |
+| Owner's spot | – | – | – | – | – | (0.696, 0.616, -0.370) | 1.0000 |
+
+The Dream has a valid moon. With RT on, its foliage and ground are darker than with RT off (out/rt-owner-spot/round3/).
