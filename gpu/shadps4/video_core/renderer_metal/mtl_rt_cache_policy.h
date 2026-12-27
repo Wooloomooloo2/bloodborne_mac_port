@@ -60,13 +60,14 @@ inline constexpr u64 RtPoolCap(u64 physical_bytes) noexcept {
 
 class RtCachePolicy {
 public:
-    /// World units; 0 = persistence off. Off by default: alternating A/Bs on the traversal route
-    /// (2026-12-27, docs/spikes/RT_METAL_SPIKE.md) gave +0.5 ms GPU p95 but ~+18 frames over
-    /// 30 ms with it on. BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
+    /// World units; 0 = persistence off. Off by default for now: it fixes the round 4 pop (a
+    /// caster behind the camera, the tower over the owner's courtyard, left the TLAS when the
+    /// camera turned) but cost 3.5x the trace time on the traversal route (FINDINGS round 4).
+    /// BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
     static constexpr float DefaultKeepRadius = 0.0f;
     static constexpr float TunedKeepRadius = 200.0f;
     static constexpr u32 DefaultIdleFrames = 1800;     ///< 30 s at 60 FPS
-    static constexpr size_t DefaultKeepMax = 128;      ///< kept (undrawn) TLAS instances
+    static constexpr size_t DefaultKeepMax = 1024;     ///< kept (undrawn) TLAS instances
     static constexpr float OverlapIoU = 0.5f;          ///< a duplicate of a drawn entry
 
     /// `idle_frames`: how long an undrawn static entry stays in the TLAS; `evict_frames`: how
@@ -87,8 +88,14 @@ public:
         if (!a.Valid() || !b.Valid()) {
             return 0.0f;
         }
+        return BoxIoU(a.Min(), a.Max(), b.Min(), b.Max());
+    }
+    /// BoxIoU of decoded valid boxes (min, max).
+    [[nodiscard]] static float BoxIoU(const std::array<float, 3>& alo,
+                                      const std::array<float, 3>& ahi,
+                                      const std::array<float, 3>& blo,
+                                      const std::array<float, 3>& bhi) noexcept {
         constexpr float grow = 0.01f;
-        const auto alo = a.Min(), ahi = a.Max(), blo = b.Min(), bhi = b.Max();
         float va = 1.0f, vb = 1.0f, vi = 1.0f;
         for (int c = 0; c < 3; ++c) {
             const float a0 = alo[c] - grow, a1 = ahi[c] + grow;
@@ -221,22 +228,56 @@ public:
 
     /// Whether an entry with world bounds `world_box` can shadow anything in view: the box swept
     /// away from the moon (`light_dir`: world direction toward the moon, need not be unit; zero:
-    /// no moon known, false) by `length`, i.e. the AABB of the box and the box moved by
-    /// -light_dir * length, is not entirely outside any of the 6 `planes` (RtFrustumPlanes).
-    /// Conservative: may keep a box whose shadow misses the view, never drops one that reaches it.
+    /// no moon known, false) by `length` (the shadow ray's length), i.e. the AABB of the box and
+    /// the box moved by -light_dir * length, is not entirely outside any of the 6 `planes`
+    /// (RtFrustumPlanes).
+    /// `receivers` (optional; this frame's drawn boxes, their union) bounds it further: a shadow
+    /// ray starts at a visible point inside them and goes toward the moon, so it meets the box
+    /// only after at most (box.hi - receivers.lo) / l on an axis where l > 0 (and
+    /// (receivers.hi - box.lo) / -l where l < 0); the sweep stops there, and the swept box must
+    /// meet the receivers. Conservative: may keep a box whose shadow misses the view, never drops
+    /// one that reaches a receiver within the ray length.
     [[nodiscard]] static bool CanShadowView(const RtShaders::RtBounds& world_box,
                                             const float light_dir[3], float length,
-                                            const float planes[6][4]) noexcept {
+                                            const float planes[6][4],
+                                            const RtShaders::RtBounds* receivers = nullptr) noexcept {
         const float len2 = light_dir[0] * light_dir[0] + light_dir[1] * light_dir[1] +
                            light_dir[2] * light_dir[2];
         if (!world_box.Valid() || !(len2 > 0.0f) || !std::isfinite(len2)) {
             return false;
         }
-        const float k = length / std::sqrt(len2);
+        const float inv = 1.0f / std::sqrt(len2);
+        const float l[3] = {light_dir[0] * inv, light_dir[1] * inv, light_dir[2] * inv};
         auto lo = world_box.Min(), hi = world_box.Max();
+        float k = length;
+        const bool recv = receivers && receivers->Valid();
+        std::array<float, 3> rlo{}, rhi{};
+        if (recv) {
+            rlo = receivers->Min();
+            rhi = receivers->Max();
+            for (int c = 0; c < 3; ++c) {
+                if (l[c] > 1e-6f) {
+                    k = std::min(k, (hi[c] - rlo[c]) / l[c]);
+                } else if (l[c] < -1e-6f) {
+                    k = std::min(k, (rhi[c] - lo[c]) / -l[c]);
+                } else if (hi[c] < rlo[c] || lo[c] > rhi[c]) {
+                    return false; // the ray never changes this coordinate
+                }
+            }
+            if (!(k >= 0.0f)) {
+                return false;
+            }
+        }
         for (int c = 0; c < 3; ++c) {
-            const float sweep = -light_dir[c] * k;
+            const float sweep = -l[c] * k;
             (sweep < 0.0f ? lo : hi)[c] += sweep;
+        }
+        if (recv) {
+            for (int c = 0; c < 3; ++c) {
+                if (hi[c] < rlo[c] || lo[c] > rhi[c]) {
+                    return false;
+                }
+            }
         }
         for (int i = 0; i < 6; ++i) {
             const float* p = planes[i];
@@ -249,6 +290,109 @@ public:
             }
         }
         return true;
+    }
+
+    /// Of kept candidates (their boxes, last drawn frames and draw identities: the draw without
+    /// its occurrence number), those that duplicate no newer one: an old occurrence of the same
+    /// draw at the same place (same group, IoU >= OverlapIoU). Indices, newest first. Such
+    /// duplicates only cost trace time. Overlapping boxes of different draws (parts of one
+    /// building, another LOD) are not duplicates: dropping a part for its box loses its shadow
+    /// (round 4: the tower behind the courtyard). The first `fixed` boxes are already in the
+    /// TLAS (this frame's draws): never returned, and every candidate that duplicates one goes. Same answer as testing each candidate against every accepted
+    /// box, through a grid of box centres: IoU >= 0.5 puts each box's centre inside the other
+    /// (ContainsCentre), so a candidate looks only at the centres in the cells its box covers.
+    [[nodiscard]] static std::vector<size_t> DistinctKept(std::span<const RtShaders::RtBounds> boxes,
+                                                          std::span<const u64> last_used,
+                                                          std::span<const u64> groups,
+                                                          size_t fixed = 0) {
+        const size_t n = boxes.size();
+        fixed = std::min(fixed, n);
+        constexpr float cell = 16.0f;
+        constexpr s64 max_cells = 64; ///< a candidate covering more is tested against all
+        const auto cell_of = [&](float v) { return s32(std::floor(v / cell)); };
+        const auto key = [](s32 x, s32 y, s32 z) {
+            return (u64(u32(x) & 0x1fffff) << 42) | (u64(u32(y) & 0x1fffff) << 21) |
+                   u64(u32(z) & 0x1fffff);
+        };
+        // Decoded once: min, max, centre.
+        struct Box {
+            std::array<float, 3> lo, hi, c;
+            bool valid;
+        };
+        std::vector<Box> d(n);
+        std::vector<std::pair<u64, u32>> centres; ///< (centre's cell, box), sorted
+        centres.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            d[i].valid = boxes[i].Valid();
+            d[i].lo = boxes[i].Min();
+            d[i].hi = boxes[i].Max();
+            d[i].c = boxes[i].Centre();
+            if (d[i].valid) {
+                centres.emplace_back(key(cell_of(d[i].c[0]), cell_of(d[i].c[1]), cell_of(d[i].c[2])),
+                                     u32(i));
+            }
+        }
+        std::sort(centres.begin(), centres.end());
+        std::vector<u8> accepted(n, 0);
+        std::vector<u32> accepted_list;
+        for (size_t i = 0; i < fixed; ++i) {
+            accepted[i] = 1;
+            accepted_list.push_back(u32(i));
+        }
+        std::vector<size_t> order;
+        order.reserve(n - fixed);
+        for (size_t i = fixed; i < n; ++i) {
+            order.push_back(i);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return last_used[a] > last_used[b]; });
+        std::vector<size_t> out;
+        for (const size_t i : order) {
+            const Box& b = d[i];
+            // ContainsCentre, then BoxIoU (the same arithmetic as the RtBounds versions).
+            const auto dup_of = [&](u32 j) {
+                if (!accepted[j] || j == i || groups[j] != groups[i]) {
+                    return false;
+                }
+                const Box& o = d[j];
+                for (int k = 0; k < 3; ++k) {
+                    if (!(b.c[k] >= o.lo[k] - 0.01f && b.c[k] <= o.hi[k] + 0.01f)) {
+                        return false;
+                    }
+                }
+                return BoxIoU(o.lo, o.hi, b.lo, b.hi) >= OverlapIoU;
+            };
+            bool dup = false;
+            if (b.valid) {
+                const s32 x0 = cell_of(b.lo[0] - 0.01f), x1 = cell_of(b.hi[0] + 0.01f);
+                const s32 y0 = cell_of(b.lo[1] - 0.01f), y1 = cell_of(b.hi[1] + 0.01f);
+                const s32 z0 = cell_of(b.lo[2] - 0.01f), z1 = cell_of(b.hi[2] + 0.01f);
+                if (s64(x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > max_cells) {
+                    for (size_t m = 0; !dup && m < accepted_list.size(); ++m) {
+                        dup = dup_of(accepted_list[m]);
+                    }
+                } else {
+                    for (s32 x = x0; !dup && x <= x1; ++x) {
+                        for (s32 y = y0; !dup && y <= y1; ++y) {
+                            for (s32 z = z0; !dup && z <= z1; ++z) {
+                                const u64 k = key(x, y, z);
+                                for (auto it = std::lower_bound(centres.begin(), centres.end(),
+                                                                std::pair<u64, u32>{k, 0});
+                                     !dup && it != centres.end() && it->first == k; ++it) {
+                                    dup = dup_of(it->second);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!dup) {
+                accepted[i] = 1;
+                accepted_list.push_back(u32(i));
+                out.push_back(i);
+            }
+        }
+        return out;
     }
 
     /// Entries (indices into `entries`) to evict, in order, so that `bytes_needed` more fits

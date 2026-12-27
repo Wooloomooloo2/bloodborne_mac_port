@@ -456,7 +456,7 @@ void TestCachePolicy() {
           (unsigned long long)(Vulkan::RtPoolCap(48ull << 30) / MiB));
     CHECK(Vulkan::RtPoolCap(16ull << 30) == (16ull << 30) / 25, "16 GB: cap 4%%");
     CHECK(Vulkan::RtPoolCap(8ull << 30) == (8ull << 30) / 25, "8 GB: cap 4%%");
-    // Persistence is off by default (A/Bs 2026-12-27: +18 frames over 30 ms on the route);
+    // Persistence is off by default until its cost on the route is fixed (round 4);
     // BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
     CHECK(RtCachePolicy::DefaultKeepRadius == 0.0f && RtCachePolicy::TunedKeepRadius == 200.0f &&
               RtCachePolicy::DefaultIdleFrames == 1800,
@@ -642,6 +642,116 @@ void TestCachePolicy() {
               "turned camera: shadow away from the view");
     }
 
+    // The receivers (this frame's drawn boxes, their union) bound the sweep: a shadow ray from a
+    // visible point toward the moon reaches a caster only within the receivers' extent, so the
+    // box sweeps away from the moon only until it leaves the receivers' slab on every axis.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        float planes[6][4];
+        const std::array<float, 12> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        Vulkan::RtFrustumPlanes(view, 1.0f, 1.0f, planes);
+        // Ground at y -2..0 from z 5 to 60 in view; moon high behind the camera (y up, -z).
+        const RtBounds ground = RtBounds::FromBox({-30, -2, 5}, {30, 0, 60});
+        const float moon[3] = {0, 0.8f, -0.6f}; // toward the moon: up and back
+        // A 10-unit post 5 units behind the camera: shadow 10 / 0.8 * 0.6 = 7.5 units long,
+        // reaching z = +2.5: short of the ground in view (z >= 5).
+        const RtBounds post = RtBounds::FromBox({-0.5f, 0, -5}, {0.5f, 10, -4.5f});
+        CHECK(RtCachePolicy::CanShadowView(post, moon, 400.0f, planes),
+              "without receivers the long sweep reaches the view");
+        CHECK(!RtCachePolicy::CanShadowView(post, moon, 400.0f, planes, &ground),
+              "receivers: a short post behind the camera cannot shadow the visible ground");
+        // A 40-unit tower at the same place: shadow 30 units long, onto the ground in view.
+        const RtBounds tower = RtBounds::FromBox({-3, 0, -8}, {3, 40, -2});
+        CHECK(RtCachePolicy::CanShadowView(tower, moon, 400.0f, planes, &ground),
+              "receivers: a tower behind the camera shadows the visible ground");
+        // The ray length still caps the sweep: 5 units reach z = +1, short of the ground.
+        CHECK(!RtCachePolicy::CanShadowView(tower, moon, 5.0f, planes, &ground),
+              "receivers: the ray length still caps the sweep");
+        // A box below every receiver cannot shadow them (rays go up toward the moon).
+        const RtBounds cellar = RtBounds::FromBox({-3, -50, 10}, {3, -40, 20});
+        CHECK(!RtCachePolicy::CanShadowView(cellar, moon, 400.0f, planes, &ground),
+              "receivers: a box under the ground shadows nothing visible");
+        // Receivers off to the side: the sweep must meet them, not just the frustum.
+        const RtBounds wall_far = RtBounds::FromBox({200, -2, 5}, {210, 0, 60});
+        CHECK(!RtCachePolicy::CanShadowView(tower, moon, 400.0f, planes, &wall_far),
+              "receivers elsewhere: no shadow on them");
+        // In view already: kept.
+        const RtBounds crate = RtBounds::FromBox({-1, 0, 10}, {1, 2, 12});
+        CHECK(RtCachePolicy::CanShadowView(crate, moon, 400.0f, planes, &ground),
+              "receivers: a box in view is kept");
+        // Invalid receivers: as without.
+        const RtBounds none = RtBounds::Empty();
+        CHECK(RtCachePolicy::CanShadowView(post, moon, 400.0f, planes, &none),
+              "no receivers known: the plain sweep");
+    }
+
+    // Kept candidates that duplicate each other (old occurrences of one draw at the same place:
+    // same draw identity, IoU >= 0.5): the most recently drawn stays, the others go. Boxes that
+    // overlap but belong to different draws (parts of one building, another LOD) all stay: a
+    // part dropped for its box would lose its shadow.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        const RtBounds a = RtBounds::FromBox({0, 0, 0}, {10, 10, 10});
+        const RtBounds a_lod = RtBounds::FromBox({0.2f, 0, 0}, {10.2f, 10, 10});
+        const RtBounds a_old = RtBounds::FromBox({0, 0.3f, 0}, {10, 10.3f, 10});
+        const RtBounds b = RtBounds::FromBox({20, 0, 0}, {30, 10, 10});
+        const RtBounds half = RtBounds::FromBox({5, 0, 0}, {15, 10, 10}); // IoU 1/3 with a
+        const std::vector<RtBounds> boxes{a_old, a, b, a_lod, half};
+        const std::vector<u64> last{100, 500, 300, 400, 200};
+        // a_old and a are one draw (group 7); a_lod is another draw (group 8) at the same place.
+        const std::vector<u64> group{7, 7, 9, 8, 7};
+        auto kept = RtCachePolicy::DistinctKept(boxes, last, group);
+        std::sort(kept.begin(), kept.end());
+        CHECK((kept == std::vector<size_t>{1, 2, 3, 4}),
+              "duplicates: a's old occurrence goes; b, the other draw, the half overlap stay "
+              "(%zu kept)", kept.size());
+        CHECK(RtCachePolicy::DistinctKept({}, {}, {}).empty(), "no candidates");
+        // The first `fixed` boxes are already in the TLAS (drawn): never returned, and a
+        // candidate that duplicates one of the same draw goes whatever its age.
+        const std::vector<RtBounds> with_drawn{a, b, a_lod, half, a_old};
+        const std::vector<u64> last2{~0ull, ~0ull, 400, 200, 900};
+        const std::vector<u64> group2{7, 9, 8, 7, 7};
+        auto kept2 = RtCachePolicy::DistinctKept(with_drawn, last2, group2, 2);
+        std::sort(kept2.begin(), kept2.end());
+        CHECK((kept2 == std::vector<size_t>{2, 3}),
+              "drawn first: the other draw and the half overlap stay (%zu kept)", kept2.size());
+        // Many boxes in one place and a big one: the same answer as the plain pairwise test.
+        std::vector<RtBounds> many;
+        std::vector<u64> ages, groups;
+        for (int i = 0; i < 300; ++i) {
+            const float x = float((i * 37) % 50), z = float((i * 11) % 40);
+            const float sx = 1.0f + float(i % 7), sz = 1.0f + float(i % 5);
+            many.push_back(RtBounds::FromBox({x, 0, z}, {x + sx, 3, z + sz}));
+            ages.push_back(u64(i * 7919 % 1000));
+            groups.push_back(u64(i % 3));
+        }
+        many.push_back(RtBounds::FromBox({-500, -10, -500}, {500, 10, 500}));
+        ages.push_back(5);
+        groups.push_back(1);
+        auto fast = RtCachePolicy::DistinctKept(many, ages, groups, 10);
+        std::vector<size_t> order;
+        for (size_t i = 10; i < many.size(); ++i) {
+            order.push_back(i);
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t x, size_t y) { return ages[x] > ages[y]; });
+        std::vector<size_t> slow, accepted{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        for (const size_t i : order) {
+            bool dup = false;
+            for (const size_t j : accepted) {
+                dup = dup || (groups[j] == groups[i] &&
+                              RtCachePolicy::BoxIoU(many[j], many[i]) >= RtCachePolicy::OverlapIoU);
+            }
+            if (!dup) {
+                accepted.push_back(i);
+                slow.push_back(i);
+            }
+        }
+        std::sort(fast.begin(), fast.end());
+        std::sort(slow.begin(), slow.end());
+        CHECK(fast == slow, "grid and pairwise agree (%zu vs %zu)", fast.size(), slow.size());
+    }
+
     // Kept entries that duplicate a drawn one (another LOD or an old occurrence at the same
     // place: world-box IoU >= 0.5) are dropped.
     {
@@ -679,7 +789,7 @@ void TestCachePolicy() {
     {
         RtCachePolicy q(100 * MiB, 200.0f, 1800, 120, 3);
         CHECK(q.KeepMax() == 3, "keep max %zu", q.KeepMax());
-        CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 128, "default keep max 128");
+        CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 1024, "default keep max 1024");
         const std::vector<float> dist{50.0f, 5.0f, 120.0f, 1.0f, 30.0f};
         auto nearest = q.NearestKept(dist);
         std::sort(nearest.begin(), nearest.end());
@@ -698,6 +808,7 @@ void TestRenderer() {
     settings.ray_tracing = BbSettings::RtOff; // start off: the scene must still be built
     // The persistent scene is off by default; these cases turn it on as BB_RT_KEEP_RADIUS=200.
     setenv("BB_RT_KEEP_RADIUS", "200", 1);
+    setenv("BB_RT_DISTINCT_EVERY", "1", 1); // the duplicate test every frame (counters below)
     settings.rt_quality = BbSettings::RtMedium;
     Metal::Device device;
     Vulkan::Scheduler scheduler(device, false);
@@ -839,7 +950,7 @@ void TestRenderer() {
             draw(0xc0c, 20, true);
         }
         if (draws && with_d) {
-            draw(0xd0d, 1); // another LOD of A, at A's place
+            draw(a_shader, 1); // A drawn twice: its second occurrence, at A's place
         }
         if (ambient) {
             rt.OnLightDraw({
@@ -1017,9 +1128,19 @@ void TestRenderer() {
     CHECK(RayTracing::LastCostMs() > 0.0f, "cost %g ms, want a measurement",
           double(RayTracing::LastCostMs()));
 
-    // Persistent scene: B, a character C and D (another LOD of A, same place) drawn, then off
-    // screen (only A drawn). B (static, near the camera) stays in the TLAS; C (a stale pose) does
-    // not, nor D (a duplicate of the drawn A).
+    // Persistent scene: B, a character C and D (A's second occurrence, same place) drawn, then
+    // off screen (only A drawn). B (static, near the camera) stays in the TLAS; C (a stale pose)
+    // does not, nor D (an old occurrence of the drawn A).
+    // A kept entry's shadow must reach a receiver (a drawn box, here A): the moon for these cases
+    // sits so that B (x 3..4, y -1..0, z 8) shadows toward A (x, y -1..1, z 5).
+    const std::vector<float> scene_saved = scene_params;
+    {
+        const float m[3] = {3.5f, -0.5f, 3.0f};
+        const float len = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        scene_params[80] = m[0] / len, scene_params[81] = m[1] / len, scene_params[82] = m[2] / len;
+        PutCascade(scene_params.data(), {scene_params[80], scene_params[81], scene_params[82]},
+                   {xs, ys, zs, zo});
+    }
     RayTracing::SetShadows(true);
     for (int i = 0; i < 10; ++i) {
         frame(true, 0.0f, true, true, true); // builds C and D; every entry's bounds read back
@@ -1084,6 +1205,43 @@ void TestRenderer() {
     CHECK(cached_all == 4 && c.cached == cached_all,
           "idle 125 frames under the high-water mark: cached %u, want %u (4)", c.cached,
           cached_all);
+    // B's shadow cannot reach a receiver (moon straight toward the camera: B's shadow falls
+    // away from A, onto nothing drawn): not kept.
+    scene_params = scene_saved;
+    rt.SetKeepRadius(200.0f);
+    for (int i = 0; i < 10; ++i) {
+        frame(true, 0.0f, true, true, true); // every entry's bounds read back
+    }
+    frame(false);
+    c = rt.GetCounters();
+    CHECK(c.keep_candidates == 1 && c.kept == 0 && c.kept_overlap == 1,
+          "B's shadow reaches no drawn box: %u candidates (D only), kept %u, overlap %u, "
+          "want 1 0 1", c.keep_candidates, c.kept, c.kept_overlap);
+    // A drawn entry without bounds yet (new this frame): the receivers are not known, so the
+    // plain sweep decides and B, whose shadow falls into the view, is kept.
+    rt.OnFrameStart();
+    {
+        std::array<float, 12> view = identity, inv_view = identity;
+        draw(a_shader, 1);
+        draw(0xe0e, 1); // new: built this frame, its bounds read back later
+        rt.OnLightDraw({
+            .ps_hash = 0xd92266b9u,
+            .buffers = buffers.data(),
+            .num_buffers = u32(buffers.size()),
+            .textures = textures,
+            .num_textures = 2,
+            .width = W,
+            .height = H,
+            .proj = {xs, ys, zs, zo},
+            .view = view,
+            .inv_view = inv_view,
+            .jitter = {0.0f, 0.0f},
+        });
+        scheduler.Finish();
+    }
+    c = rt.GetCounters();
+    CHECK(c.kept == 1, "a drawn entry without bounds: receivers unknown, B kept (%u)", c.kept);
+    rt.SetKeepRadius(0.0f);
 
     // Alpha-tested draws (Task 7): A, the blocker, with a discarding pixel shader. Its shadow
     // then stays the game's (the mask keeps blue 30 behind it); opaque, the traced shadow
