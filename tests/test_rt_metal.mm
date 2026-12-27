@@ -164,12 +164,6 @@ void TestInstanceTransform() {
     }
 }
 
-/// The moon direction: floats 80-82 of the game's scene constants (cbSceneParam, 864 bytes: far
-/// plane 3000, 1 / far, render size; the view at 8-19) hold the world direction toward the moon.
-/// Logged in play at the owner's spot: constant while the camera turns and moves. The 288-byte
-/// cbLight buffers the tracer read before are point lights (a view-space position and a radius in
-/// float4 [0]; the shadowed directional draw's own cbLight is all zero), so the "moon" swung with
-/// the camera and with whichever point light was drawn last.
 /// Alpha-tested casters: the recompiler's discard flag, or the game's DB_SHADER_CONTROL with
 /// KILL_ENABLE (bit 6). At the owner's spot the ground clutter (ps 1c3953c6) and a ground
 /// layer (dbeccd9c) kill pixels with has_discard false (DB_SHADER_CONTROL 0x60); as opaque
@@ -182,6 +176,46 @@ void TestAlphaTestedCaster() {
     CHECK(!Vulkan::RtAlphaTested(false, 0xffffffbfu), "every other DB_SHADER_CONTROL bit: opaque");
 }
 
+/// Writes cascade 0 (floats 112-127, row-major, input (ndc x, ndc y, depth, 1)) of an orthographic
+/// light looking along -l_view (l_view: the view-space direction toward the light), as the game's
+/// scene constants carry it: light rows (u, v, l) in view space, composed with the inverse of
+/// the camera projection's (view -> ndc, depth) mapping.
+void PutCascade(float* scene, std::array<float, 3> l, std::array<float, 4> proj) {
+    const float ln = std::sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+    l = {l[0] / ln, l[1] / ln, l[2] / ln};
+    std::array<float, 3> up = std::fabs(l[1]) < 0.9f ? std::array<float, 3>{0, 1, 0}
+                                                      : std::array<float, 3>{1, 0, 0};
+    auto cross = [](std::array<float, 3> a, std::array<float, 3> b) {
+        return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                                    a[0] * b[1] - a[1] * b[0]};
+    };
+    auto u = cross(up, l);
+    const float un = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    u = {u[0] / un, u[1] / un, u[2] / un};
+    const auto v = cross(l, u);
+    const float n[4][4] = {{u[0], u[1], u[2], 0.05f}, {v[0], v[1], v[2], -0.1f},
+                           {l[0] * 0.01f, l[1] * 0.01f, l[2] * 0.01f, 0.5f}, {0, 0, 0, 1}};
+    // (ndc x, ndc y, depth, 1) * z = H (x, y, z, 1); H^-1:
+    const float xs_ = proj[0], ys_ = proj[1], zs_ = proj[2], zw = proj[3];
+    const float hinv[4][4] = {{1 / xs_, 0, 0, 0}, {0, 1 / ys_, 0, 0}, {0, 0, 0, 1},
+                              {0, 0, 1 / zw, -zs_ / zw}};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += n[r][k] * hinv[k][c];
+            }
+            scene[112 + r * 4 + c] = sum;
+        }
+    }
+}
+
+/// The moon direction: floats 80-82 of the game's scene constants (cbSceneParam, 864 bytes: far
+/// plane 3000, 1 / far, render size; the view at 8-19) hold the world direction toward the moon.
+/// Logged in play at the owner's spot: constant while the camera turns and moves. The 288-byte
+/// cbLight buffers the tracer read before are point lights (a view-space position and a radius in
+/// float4 [0]; the shadowed directional draw's own cbLight is all zero), so the "moon" swung with
+/// the camera and with whichever point light was drawn last.
 void TestMoonFromScene() {
     std::vector<float> scene(216, 0.0f);
     scene[0] = 3000.0f, scene[1] = 1.0f / 3000.0f, scene[4] = 1708.0f, scene[5] = 960.0f;
@@ -202,6 +236,35 @@ void TestMoonFromScene() {
     scene[80] = scene[81] = scene[82] = 0.0f;
     CHECK(!MoonFromSceneParams(scene.data(), dir), "zero: no moon");
     CHECK(!MoonFromSceneParams(nullptr, dir), "no buffer: no moon");
+
+    // The moon is checked against the game's own cascade (review I2): the light direction of
+    // cascade 0 (its null direction in view space) rotated to world must agree (|cos| >= 0.99).
+    // A unit vector that is not the light (a camera forward, a fog direction) is rejected.
+    const std::array<float, 4> proj{1.428f, 2.539f, 1.0f, -0.05007f};
+    const std::array<float, 3> moon{0.6958f / n, 0.6157f / n, -0.3699f / n};
+    const std::array<float, 12> ident{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    std::vector<float> sc(216, 0.0f);
+    PutCascade(sc.data(), moon, proj); // camera = world
+    float agree = MoonCascadeAgreement(sc.data(), proj, ident, moon);
+    CHECK(agree > 0.999f, "cascade of the moon, camera = world: agreement %g", agree);
+    agree = MoonCascadeAgreement(sc.data(), proj, ident, {0.0f, 0.0f, 1.0f});
+    CHECK(agree < 0.99f, "camera forward in the moon slot: agreement %g, want < 0.99", agree);
+    // A camera turned 90 degrees about y, 3 units up: view -> world rows; the cascade is built in
+    // view space (the moon rotated into the camera's frame).
+    const std::array<float, 12> inv{0, 0, 1, 5, 0, 1, 0, 3, -1, 0, 0, -2}; // view -> world
+    const std::array<float, 3> moon_view{inv[0] * moon[0] + inv[4] * moon[1] + inv[8] * moon[2],
+                                         inv[1] * moon[0] + inv[5] * moon[1] + inv[9] * moon[2],
+                                         inv[2] * moon[0] + inv[6] * moon[1] + inv[10] * moon[2]};
+    std::fill(sc.begin(), sc.end(), 0.0f);
+    PutCascade(sc.data(), moon_view, proj);
+    agree = MoonCascadeAgreement(sc.data(), proj, inv, moon);
+    CHECK(agree > 0.999f, "turned camera: agreement %g", agree);
+    agree = MoonCascadeAgreement(sc.data(), proj, ident, moon);
+    CHECK(agree < 0.99f, "turned camera, rotation ignored: agreement %g, want < 0.99", agree);
+    std::fill(sc.begin(), sc.end(), 0.0f);
+    agree = MoonCascadeAgreement(sc.data(), proj, ident, moon);
+    CHECK(agree < 0.99f, "no cascade (zeros): agreement %g, want < 0.99", agree);
+    CHECK(MoonCascadeAgreement(nullptr, proj, ident, moon) < 0.99f, "no buffer");
 }
 
 /// Shadow length follows the caster (owner's report: "the shadows are all equal length, not
@@ -832,7 +895,6 @@ void TestRenderer() {
           "first on: cached %u builds %llu traces %llu, want 1 1 1", c.cached,
           (unsigned long long)c.builds, (unsigned long long)c.traces);
     CHECK(mask_changed() > 0, "first on: the traced shadow reaches the mask");
-
     // Off after that: still built (a new draw too), nothing traced, the mask untouched.
     RayTracing::ToggleShadows();
     CHECK(!RayTracing::ShadowsOn() && !settings.rt_live, "ToggleShadows turns it off");

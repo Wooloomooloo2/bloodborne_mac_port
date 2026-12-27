@@ -504,6 +504,43 @@ inline bool MoonFromSceneParams(const float* data, std::array<float, 3>& out) {
     out = {x / len, y / len, z / len};
     return true;
 }
+/// How well a moon direction (world) agrees with the light of the game's own shadow cascade 0
+/// (scene constants floats 112-127, row-major, input (ndc x, ndc y, depth, 1)): |cos| between
+/// the moon and the cascade's null direction (the view-space direction along which its u and v
+/// do not change), rotated to world with `inv_view` (view -> world 3x4 rows). `proj`: the
+/// camera's x scale, y scale, z scale, z offset (depth = z scale + z offset / view z). -1 when
+/// there is no usable cascade. The sign is not checked (the cascade gives the axis only).
+inline float MoonCascadeAgreement(const float* data, const std::array<float, 4>& proj,
+                                  const std::array<float, 12>& inv_view,
+                                  const std::array<float, 3>& moon) {
+    if (!data) {
+        return -1.0f;
+    }
+    // Row r of the cascade composed with the camera's view -> (ndc, depth) mapping (times view
+    // z): x a*xs, y b*ys, z c*zs + e.
+    const auto row = [&](int r) {
+        const float* m = data + 112 + r * 4;
+        return std::array<float, 3>{m[0] * proj[0], m[1] * proj[1], m[2] * proj[2] + m[3]};
+    };
+    const auto a = row(0), b = row(1);
+    std::array<float, 3> d{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                           a[0] * b[1] - a[1] * b[0]};
+    const float dl = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!std::isfinite(dl) || dl < 1e-12f) {
+        return -1.0f;
+    }
+    const std::array<float, 3> w{
+        inv_view[0] * d[0] + inv_view[1] * d[1] + inv_view[2] * d[2],
+        inv_view[4] * d[0] + inv_view[5] * d[1] + inv_view[6] * d[2],
+        inv_view[8] * d[0] + inv_view[9] * d[1] + inv_view[10] * d[2]};
+    const float wl = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    const float ml = std::sqrt(moon[0] * moon[0] + moon[1] * moon[1] + moon[2] * moon[2]);
+    if (!(wl > 1e-12f) || !(ml > 1e-12f)) {
+        return -1.0f;
+    }
+    const float c = std::abs(w[0] * moon[0] + w[1] * moon[1] + w[2] * moon[2]) / (wl * ml);
+    return std::isfinite(c) ? c : -1.0f;
+}
 
 /// a * b for 3x4 affine matrices (rows [R | t]), as CameraMotion's Multiply.
 inline std::array<float, 12> Multiply3x4(const std::array<float, 12>& a,
