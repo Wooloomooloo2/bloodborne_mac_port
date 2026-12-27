@@ -1258,6 +1258,39 @@ do {
     try? fm.removeItem(at: dir)
 }
 
+// Ray tracing: the same classification table as tests/test_rt_settings.cpp, ini round trip.
+do {
+    for n in ["Apple M3 Pro", "Apple M4 Max", "Apple M3 Ultra", "Apple M6 Pro"] {
+        check(RtSupport.classify(name: n, apple9: true) == .recommended, "rt \(n) recommended")
+    }
+    for n in ["Apple M3", "Apple M4", "Apple M5", "Apple Paravirtual device", "Apple M3 Professional", "Apple M3 Maxwell"] {
+        check(RtSupport.classify(name: n, apple9: true) == .offered, "rt \(n) offered")
+    }
+    for n in ["Apple M2 Max", "Apple M1", "Apple M4 Max"] {
+        check(RtSupport.classify(name: n, apple9: false) == .unsupported, "rt \(n) unsupported")
+    }
+    check(RtSupport.recommended.autoStartsOn && !RtSupport.offered.autoStartsOn && !RtSupport.unsupported.autoStartsOn, "rt auto starts on only when recommended")
+    let d = GameSettings(ini: IniFile(text: ""))
+    check(d.rayTracing == .auto && d.rayTracingQuality == .medium, "rt defaults")
+    let r = GameSettings(ini: IniFile(text: "ray_tracing=on\nray_tracing_quality=high\n"))
+    check(r.rayTracing == .on && r.rayTracingQuality == .high, "rt read")
+    check(GameSettings(ini: IniFile(text: "ray_tracing=off\nray_tracing_quality=low\n")).rayTracing == .off, "rt read off")
+    let b = GameSettings(ini: IniFile(text: "ray_tracing=maybe\nray_tracing_quality=ultra\n"))
+    check(b.rayTracing == .auto && b.rayTracingQuality == .medium, "rt unknown -> auto/medium")
+    var before = IniFile(text: "# h\nupscaler=fsr3\n")
+    let plain = GameSettings(ini: before)
+    plain.apply(to: &before)
+    var again = before
+    plain.apply(to: &again)
+    check(before["ray_tracing"] == "auto" && before["ray_tracing_quality"] == "medium" && again.text == before.text, "rt keys written")
+    var w = r
+    var f = IniFile(text: "")
+    w.rayTracing = .off
+    w.rayTracingQuality = .low
+    w.apply(to: &f)
+    check(f["ray_tracing"] == "off" && f["ray_tracing_quality"] == "low", "rt write")
+}
+
 if failures > 0 {
     print("FAIL: launcher model, \(failures) failed")
     exit(1)

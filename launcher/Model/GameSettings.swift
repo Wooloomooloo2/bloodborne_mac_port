@@ -83,6 +83,26 @@ enum LiveResolution: String, CaseIterable, Identifiable {
     }
 }
 
+/// bbport.ini ray_tracing: the state at start (F10 and the overlay toggle it in the game).
+enum RayTracing: String, CaseIterable, Identifiable {
+    case auto, on, off
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: "Auto"
+        case .on: "On"
+        case .off: "Off"
+        }
+    }
+}
+
+/// bbport.ini ray_tracing_quality (the overlay saves it too).
+enum RayTracingQuality: String, CaseIterable, Identifiable {
+    case low, medium, high
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+}
+
 struct Effect: Identifiable {
     let key: String
     let label: String
@@ -154,6 +174,8 @@ struct GameSettings: Equatable {
     var objectMotion = false
     var liveResolution = LiveResolution.off
     var metalfxWhiteSceneFix = false
+    var rayTracing = RayTracing.auto
+    var rayTracingQuality = RayTracingQuality.medium
     /// bbport.ini texture_compression, read by run.sh at start (scripts/launch_settings.sh:
     /// 0 = BB_LAZY_TEXTURE_USAGE=0).
     var textureCompression = true
@@ -207,6 +229,8 @@ struct GameSettings: Equatable {
         if let v = flag("object_motion") { objectMotion = v }
         if let v = ini["live_resolution"], let l = LiveResolution(rawValue: v) { liveResolution = l }
         metalfxWhiteSceneFix = ini["metalfx_white_scene_fix"] == "1"
+        if let v = ini["ray_tracing"], let m = RayTracing(rawValue: v) { rayTracing = m }
+        if let v = ini["ray_tracing_quality"], let q = RayTracingQuality(rawValue: v) { rayTracingQuality = q }
         if let v = flag("texture_compression") { textureCompression = v }
         cheats = Cheats.parse(ini["cheats"])
     }
@@ -249,6 +273,8 @@ struct GameSettings: Equatable {
         ini["live_resolution"] = ultrawide ? "0" : liveResolution.rawValue
         ini["metalfx_white_scene_fix"] = metalfxWhiteSceneFix ? "1" : "0"
         ini["texture_compression"] = textureCompression ? "1" : "0"
+        ini["ray_tracing"] = rayTracing.rawValue
+        ini["ray_tracing_quality"] = rayTracingQuality.rawValue
         ini["cheats"] = Cheats.format(cheats)
     }
 

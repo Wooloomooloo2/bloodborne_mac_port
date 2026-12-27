@@ -195,6 +195,20 @@ struct LauncherView: View {
                         }
                     }
                 }
+                Section("Ray tracing") {
+                    Picker("Ray tracing", selection: $model.settings.rayTracing) {
+                        Text("Auto (\(rtSupport.autoStartsOn ? "on" : "off") for this Mac)").tag(RayTracing.auto)
+                        Text("On").tag(RayTracing.on)
+                        Text("Off").tag(RayTracing.off)
+                    }
+                    Picker("Quality", selection: $model.settings.rayTracingQuality) {
+                        ForEach(RayTracingQuality.allCases) { Text($0.label).tag($0) }
+                    }
+                    Text(rtSupport == .unsupported ? "Needs an M3 or newer Mac." : "Ray-traced moon shadows. Press F10 in the game to compare.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .disabled(rtSupport == .unsupported)
             }
             .formStyle(.grouped)
             Form {
@@ -211,6 +225,8 @@ struct LauncherView: View {
             .formStyle(.grouped)
         }
     }
+
+    private let rtSupport = RtSupport.current()
 
     /// Since 0.7.0 online play is in this app: Bloodborne Beta, if still installed next to it, and
     /// the beta's own copy of the saves, if it played one.
