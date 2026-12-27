@@ -112,6 +112,8 @@ constexpr u32 ShadowedLightPs = 0xd92266b9u;
 /// The light toward which shadows are traced before the game's moon was seen (view space: above,
 /// a little right and ahead).
 constexpr std::array<float, 3> FallbackLight{0.25f, 0.9f, 0.35f};
+/// The least |cos| between the scene constants' moon and the game's cascade light (review I2).
+constexpr float MoonCascadeMin = 0.99f;
 const char* const QualityNames[] = {"low", "medium", "high"};
 
 bool IsDepthFormat(MTLPixelFormat f) {
@@ -485,6 +487,10 @@ struct RayTracing::Impl {
     u32 slot = 0;
     u32 skipped_topology = 0;
     bool built = false, light_done = false, need_capture = false, capture_frame = false;
+    u64 light_ps = 0;               ///< the pixel shader of this frame's shadowed draw
+    bool known_ps_seen = false;     ///< the game's DDirLightShadowed1 shader seen once
+    bool moon_reject_logged = false, no_moon_logged = false, several_logged = false;
+    u64 moon_reject_frame = 0;
     bool traced_debug = false;
 
     // Per draw slot (the GPU reads it until its tick): gathered records, build jobs, instances.
@@ -526,7 +532,8 @@ struct RayTracing::Impl {
                misses = 0, stale = 0, nopos = 0, built_tris = 0, builds = 0, refit_tris = 0,
                refits = 0, refreshed = 0, evicted = 0, failed = 0, positions = 0, captures = 0,
                shadow_frames = 0, game_light = 0, refit_char_tris = 0, refit_other_tris = 0,
-               staggered = 0, characters = 0, foliage = 0, variant_ids = 0, kept = 0;
+               staggered = 0, characters = 0, foliage = 0, variant_ids = 0, kept = 0,
+               moon_rejected = 0, no_moon = 0, several = 0;
     } stats;
     u64 acc_frames = 0, acc_timed = 0;
     double acc_ticks[Stages]{};
@@ -1029,7 +1036,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 s.policy.KeepMax(), s.evict_frames,
                 s.capacity, s.capacity * 36.0 / 1048576.0,
                 (unsigned long long)(s.scratch_bytes >> 20), Impl::MaxInstances, s.mode);
-    std::printf("Ray tracing: moon shadow from the game's cbLight (%.2f degree disc, %s strength "
+    std::printf("Ray tracing: moon shadow from the scene constants, checked against the game's cascade (%.2f degree disc, %s strength "
                 "%.2f, filter depth step %.3f); shadow rays %.0f units near, x%.2f of the view "
                 "depth up to %.0f far, bias %.3f\n",
                 2.0 * std::atan(s.cone) * 180.0 / 3.14159265, s.shadow_min ? "min," : "replace,",
@@ -1343,7 +1350,9 @@ void RayTracing::OnFrameStart() {
                         "refreshed, %.1f evicted, %.1f failed; positions "
                         "stored for %.1f draws, %.0f%% capture frames; BLAS+TLAS %.2f ms (BLAS "
                         "%.2f, TLAS %.2f), trace %.2f ms; moon shadow %.0f%% of frames, game light "
-                        "%.0f%%; %llu frames (%llu timed), %llu without geometry\n",
+                        "%.0f%% (moon rejected by the cascade check %.0f%%, shadowed draw without a "
+                        "moon %.0f%%, several shadowed draws %.0f%%); %llu frames (%llu timed), %llu "
+                        "without geometry\n",
                         st.instance_tris / n, st.instances / n, st.kept / n, st.draws / n,
                         st.skipped / n, st.deferred / n, st.nopos / n, s.cache.size(),
                         (unsigned long long)(s.pool_bytes >> 20),
@@ -1354,6 +1363,8 @@ void RayTracing::OnFrameStart() {
                         st.staggered / n, st.refreshed / n, st.evicted / n, st.failed / n,
                         st.positions / n, 100.0 * st.captures / n, blas + tlas, blas, tlas, trace,
                         100.0 * st.shadow_frames / n, 100.0 * st.game_light / n,
+                        100.0 * st.moon_rejected / n, 100.0 * st.no_moon / n,
+                        100.0 * st.several / n,
                         (unsigned long long)s.acc_frames, (unsigned long long)s.acc_timed,
                         (unsigned long long)s.empty_frames);
             if (s.log_refits && !s.refit_log.empty()) {
@@ -2436,16 +2447,36 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     // The moon: floats 80-82 of the scene constants, a world direction (MoonFromSceneParams).
     // Not cbLight: its 288-byte sets on the light draws are point lights (a view-space position
     // and radius), and the shadowed draw's own cbLight is zero.
+    // Checked against the game's own shadow cascade in the same buffer (floats 112-127): a unit
+    // vector in that slot that is not the light (another area's layout, a camera or fog
+    // direction) is rejected, and the game's mask stays.
     std::array<float, 3> moon{};
-    if (MoonFromSceneParams(scene, moon)) {
+    const bool moon_found = MoonFromSceneParams(scene, moon);
+    const float agreement =
+        moon_found ? MoonCascadeAgreement(scene, in.proj, in.inv_view, moon) : -1.0f;
+    if (moon_found && agreement < MoonCascadeMin) {
+        if (s.moon_reject_frame != s.frame) {
+            s.moon_reject_frame = s.frame;
+            s.stats.moon_rejected += 1;
+        }
+        if (!s.moon_reject_logged) {
+            s.moon_reject_logged = true;
+            std::printf("Ray tracing: moon rejected: floats 80-82 (%.3f %.3f %.3f) disagree with the "
+                        "game's shadow cascade (|cos| %.3f < %.2f); the game's shadow mask stays "
+                        "(logged once)\n",
+                        moon[0], moon[1], moon[2], agreement, MoonCascadeMin);
+        }
+    } else if (moon_found) {
         s.game_light = moon;
         if (s.game_light_frame != s.frame) {
             s.game_light_frame = s.frame;
             s.stats.game_light += 1;
             if (s.log_light && (s.frame % 300) == 0) {
                 const auto v = RotateToView(in.view, s.game_light);
-                std::printf("Ray tracing: moon world %.3f %.3f %.3f view %.3f %.3f %.3f\n",
-                            s.game_light[0], s.game_light[1], s.game_light[2], v[0], v[1], v[2]);
+                std::printf("Ray tracing: moon world %.3f %.3f %.3f view %.3f %.3f %.3f cascade "
+                            "|cos| %.4f\n",
+                            s.game_light[0], s.game_light[1], s.game_light[2], v[0], v[1], v[2],
+                            agreement);
             }
         }
     }
@@ -2453,11 +2484,51 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     // draw before it (3fe9e964) binds the scene constants without cbLight, and its first colour
     // texture with a blue channel is a 1x1 target: taking it for the shadowed draw wrote the
     // traced shadow into that 1x1 texture and skipped the real mask for the frame.
-    const bool shadowed = (scene_params && sets) || u32(in.ps_hash) == ShadowedLightPs;
-    if (!shadowed || s.light_done) {
+    // Once the game's DDirLightShadowed1 shader has been seen, only it qualifies: draw order
+    // alone would let a point-light or second directional draw binding both buffers come first.
+    const bool known = u32(in.ps_hash) == ShadowedLightPs;
+    s.known_ps_seen = s.known_ps_seen || known;
+    const bool shadowed = known || (scene_params && sets && !s.known_ps_seen);
+    if (!shadowed) {
+        if (scene_params && sets) { // would qualify by its buffers: another candidate
+            s.stats.several += 1;
+            if (!s.several_logged) {
+                s.several_logged = true;
+                std::printf("Ray tracing: light draw ps %08x also binds cbLight and the scene "
+                            "constants; the known shadowed shader (%08x) is used (logged once)\n",
+                            u32(in.ps_hash), ShadowedLightPs);
+            }
+        }
+        return;
+    }
+    if (s.light_done) {
+        if (in.ps_hash != s.light_ps) {
+            s.stats.several += 1;
+            if (!s.several_logged) {
+                s.several_logged = true;
+                std::printf("Ray tracing: several light draws qualify as the shadowed one this frame "
+                            "(ps %08x taken, %08x also); the first is used (logged once)\n",
+                            u32(s.light_ps), u32(in.ps_hash));
+            }
+        }
         return;
     }
     s.light_done = true;
+    s.light_ps = in.ps_hash;
+    // No moon this frame (no scene constants, or rejected): leave the game's mask, never a
+    // fixed direction.
+    if (s.game_light_frame != s.frame) {
+        s.stats.no_moon += 1;
+        if (!s.no_moon_logged) {
+            s.no_moon_logged = true;
+            std::printf("Ray tracing: shadowed light draw (ps %08x) without a moon this frame%s: the "
+                        "game's shadow mask stays (logged once)\n",
+                        u32(in.ps_hash), moon_found ? " (rejected by the cascade check)"
+                                         : scene ? " (no unit direction in floats 80-82)"
+                                                 : " (no scene constants)");
+        }
+        return;
+    }
     if (s.log_every && s.frame % s.log_every == 0) {
         const auto v = RotateToView(in.view, s.game_light);
         const auto& m = in.inv_view; // view -> world: column 2 = the camera's forward

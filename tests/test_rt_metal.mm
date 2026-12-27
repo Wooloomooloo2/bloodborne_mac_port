@@ -779,6 +779,7 @@ void TestRenderer() {
     scene_params[0] = 3000.0f, scene_params[1] = 1.0f / 3000.0f;
     scene_params[4] = float(W) * 2.0f, scene_params[5] = float(H) * 2.0f;
     scene_params[82] = -1.0f;
+    PutCascade(scene_params.data(), {0.0f, 0.0f, -1.0f}, {xs, ys, zs, zo}); // the game's cascade
     const std::array<std::pair<u32, const void*>, 2> buffers{
         {{288, light_set.data()}, {864, scene_params.data()}}};
     void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
@@ -895,6 +896,17 @@ void TestRenderer() {
           "first on: cached %u builds %llu traces %llu, want 1 1 1", c.cached,
           (unsigned long long)c.builds, (unsigned long long)c.traces);
     CHECK(mask_changed() > 0, "first on: the traced shadow reaches the mask");
+    // ... in the right place (review M2): the blocker (x, y in -1..1 at z = 5) shades the plane's
+    // centre under a moon behind the camera; a corner is lit.
+    const auto blue_at = [&](u32 x, u32 y) {
+        u8 px[4] = {};
+        [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+        return px[2];
+    };
+    CHECK(blue_at(W / 2, H / 2) < 30 && blue_at(2, 2) > 30,
+          "first on: centre blue %u (shadowed, < 30), corner %u (lit, > 30)", blue_at(W / 2, H / 2),
+          blue_at(2, 2));
+
     // Off after that: still built (a new draw too), nothing traced, the mask untouched.
     RayTracing::ToggleShadows();
     CHECK(!RayTracing::ShadowsOn() && !settings.rt_live, "ToggleShadows turns it off");
@@ -927,12 +939,75 @@ void TestRenderer() {
     CHECK(tiny_px == tiny_init, "ambient draw first: its 1x1 target untouched (%04x %04x %04x)",
           tiny_px[0], tiny_px[1], tiny_px[2]);
 
+    // A frame with a hand-made light-draw list (review I1-I3).
+    const auto light_frame = [&](std::initializer_list<RayTracing::LightDraw> lights) {
+        rt.OnFrameStart();
+        draw(a_shader, 1);
+        for (const auto& l : lights) {
+            rt.OnLightDraw(l);
+        }
+        scheduler.Finish();
+    };
+    const auto light = [&](u32 ps, const std::pair<u32, const void*>* bufs, u32 nbufs,
+                           void** texs) {
+        return RayTracing::LightDraw{.ps_hash = ps, .buffers = bufs, .num_buffers = nbufs,
+                                     .textures = texs, .num_textures = 2, .width = W,
+                                     .height = H, .proj = {xs, ys, zs, zo}, .view = identity,
+                                     .inv_view = identity, .jitter = {0.0f, 0.0f}};
+    };
+    // I1: the shadowed draw recognised by its pixel shader alone, with no scene constants this
+    // frame (no moon): the game's mask stays (no fallback direction).
+    {
+        const std::array<std::pair<u32, const void*>, 1> only_sets{{{288, light_set.data()}}};
+        const u64 traces = rt.GetCounters().traces;
+        reset_mask();
+        light_frame({light(0xd92266b9u, only_sets.data(), 1, textures)});
+        CHECK(mask_changed() == 0 && rt.GetCounters().traces == traces,
+              "no moon this frame: %u mask pixels written, %llu traces, want none",
+              mask_changed(), (unsigned long long)(rt.GetCounters().traces - traces));
+    }
+    // I2: scene constants whose floats 80-82 are a unit vector that is not the cascade's light
+    // (say a fog direction): rejected, the game's mask stays. (The check is on the axis: the
+    // cascade does not give the sign.)
+    {
+        std::vector<float> wrong = scene_params;
+        wrong[80] = 0.6f, wrong[81] = 0.8f, wrong[82] = 0.0f;
+        const std::array<std::pair<u32, const void*>, 2> bufs{
+            {{288, light_set.data()}, {864, wrong.data()}}};
+        const u64 traces = rt.GetCounters().traces;
+        reset_mask();
+        light_frame({light(0xd92266b9u, bufs.data(), 2, textures)});
+        CHECK(mask_changed() == 0 && rt.GetCounters().traces == traces,
+              "moon not the cascade's light: %u mask pixels written, %llu traces, want none",
+              mask_changed(), (unsigned long long)(rt.GetCounters().traces - traces));
+    }
+    // I3: another light draw binding cbLight and the scene constants before the known shadowed
+    // pixel shader (seen in earlier frames), with its own screen-sized blue target: the known one
+    // gets the shadow, the other target is untouched.
+    {
+        id<MTLTexture> other = texture(MTLPixelFormatRGBA8Unorm,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        std::vector<u8> init(W * H * 4, 77);
+        [other replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:init.data()
+                 bytesPerRow:W * 4];
+        void* other_textures[2] = {(__bridge void*)depth, (__bridge void*)other};
+        reset_mask();
+        light_frame({light(0x896e7242u, buffers.data(), 2, other_textures),
+                     light(0xd92266b9u, buffers.data(), 2, textures)});
+        std::vector<u8> px(W * H * 4);
+        [other getBytes:px.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H)
+            mipmapLevel:0];
+        CHECK(px == init, "another qualifying light draw first: its target untouched");
+        CHECK(mask_changed() > 0, "another qualifying light draw first: the known draw's mask "
+                                  "gets the shadow (%u px)", mask_changed());
+    }
+
     // Off again (F10): the mask stays the game's.
     RayTracing::ToggleShadows();
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    CHECK(c.traces == 3 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    CHECK(c.traces == 4 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
