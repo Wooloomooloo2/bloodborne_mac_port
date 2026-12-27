@@ -192,6 +192,149 @@ void TestMoonFromScene() {
     CHECK(!MoonFromSceneParams(nullptr, dir), "no buffer: no moon");
 }
 
+/// Shadow length follows the caster (owner's report: "the shadows are all equal length, not
+/// influenced by the object"). A ground plane (view y = -4) seen from above, two posts standing
+/// on it at z = 10 (heights 1 and 3), the moon 45 degrees up behind the camera: each post's
+/// shadow runs from its foot away from the camera for its own height. The moon mask's trace
+/// (mode 3, 1.5-degree disc, 2 rays, the renderer's ray lengths) at 512x512.
+void TestShadowLength(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                      id<MTLComputePipelineState> trace) {
+    constexpr u32 S = 512;
+    constexpr float ground = -4.0f;
+    // Posts: a 1-wide vertical quad facing the camera, x centre -2 (height 1) and +2 (height 3).
+    std::vector<float> soup;
+    const auto post = [&](float xc, float h) {
+        const float x0 = xc - 0.5f, x1 = xc + 0.5f, y0 = ground, y1 = ground + h, z = 10.0f;
+        const float v[6][3] = {{x0, y0, z}, {x1, y0, z}, {x0, y1, z},
+                               {x0, y1, z}, {x1, y0, z}, {x1, y1, z}};
+        for (const auto& p : v) {
+            soup.insert(soup.end(), {p[0], p[1], p[2]});
+        }
+    };
+    post(-2.0f, 1.0f);
+    post(2.0f, 3.0f);
+    const u32 tris = u32(soup.size() / 9);
+    id<MTLBuffer> vb = [dev newBufferWithBytes:soup.data() length:soup.size() * 4
+                                       options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureTriangleGeometryDescriptor* g =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = vb;
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = tris;
+    g.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ g ];
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> blas =
+        [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+    Tlas tlas = MakeTlas(dev, blas, InstanceTransform(Identity3x4(), Identity3x4()));
+
+    // Depth: the ground where a pixel's ray meets y = ground (rows below the horizon); the posts
+    // themselves are not in the depth (only the ground receives).
+    const auto tex = [&](MTLPixelFormat f, MTLTextureUsage u) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                    width:S
+                                                                                   height:S
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = u;
+        return [dev newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> depth = tex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> result =
+        tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    std::vector<float> dd(S * S, 1.0f);
+    for (u32 y = 0; y < S; ++y) {
+        const float ndc_y = 1.0f - (float(y) + 0.5f) / float(S) * 2.0f;
+        if (ndc_y < -1e-3f) {
+            const float z = ys * ground / ndc_y; // ndc_y = ys * y_view / z
+            for (u32 x = 0; x < S; ++x) {
+                dd[y * S + x] = zs + zo / z;
+            }
+        }
+    }
+    [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:dd.data()
+             bytesPerRow:S * 4];
+
+    TraceParams tp{};
+    tp.proj = {xs, ys, zs, zo};
+    const float k = 1.0f / std::sqrt(2.0f);
+    tp.light = {0.0f, k, -k, 150.0f}; // toward the moon: up, behind the camera
+    tp.size = {float(S), float(S)};
+    tp.trace_size = {S, S};
+    tp.mode = 3;
+    tp.scale = 1;
+    tp.bias = 0.02f;
+    tp.frame = 1;
+    tp.rays = 2;
+    tp.cone = std::tan(0.75f * 3.14159265f / 180.0f);
+    tp.depth_tol = 0.02f;
+    tp.mask_size = {float(S), float(S)};
+    tp.ray_far = 400.0f;
+    tp.ray_per_depth = 1.0f;
+    tp.strength = 1.0f;
+    id<MTLCommandBuffer> c = [queue commandBuffer];
+    id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+    [a buildAccelerationStructure:blas descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+    [a endEncoding];
+    a = [c accelerationStructureCommandEncoder];
+    [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+              scratchBufferOffset:0];
+    [a endEncoding];
+    id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+    [t useResource:blas usage:MTLResourceUsageRead];
+    [t setComputePipelineState:trace];
+    [t setBytes:&tp length:sizeof(tp) atIndex:0];
+    [t setAccelerationStructure:tlas.as atBufferIndex:1];
+    [t setTexture:depth atIndex:0];
+    [t setTexture:result atIndex:1];
+    [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [t endEncoding];
+    [c commit];
+    [c waitUntilCompleted];
+    CHECK(c.status == MTLCommandBufferStatusCompleted, "shadow length: status %ld",
+          (long)c.status);
+
+    // The far end of each post's shadow on the ground (view z of the farthest shadowed ground
+    // pixel within the post's width), and nothing shadowed beside the posts.
+    std::vector<__fp16> px(S * S * 2);
+    [result getBytes:px.data() bytesPerRow:S * 4 fromRegion:MTLRegionMake2D(0, 0, S, S)
+         mipmapLevel:0];
+    float far_end[2] = {0.0f, 0.0f};
+    u32 stray = 0;
+    for (u32 y = 0; y < S; ++y) {
+        const float ndc_y = 1.0f - (float(y) + 0.5f) / float(S) * 2.0f;
+        if (ndc_y >= -1e-3f) {
+            continue;
+        }
+        const float z = ys * ground / ndc_y;
+        for (u32 x = 0; x < S; ++x) {
+            const float ndc_x = (float(x) + 0.5f) / float(S) * 2.0f - 1.0f;
+            const float vx = ndc_x * z / xs;
+            if (float(px[(y * S + x) * 2]) >= 0.5f) {
+                continue; // lit
+            }
+            if (std::fabs(vx + 2.0f) < 0.4f) {
+                far_end[0] = std::max(far_end[0], z);
+            } else if (std::fabs(vx - 2.0f) < 0.4f) {
+                far_end[1] = std::max(far_end[1], z);
+            } else if (std::fabs(vx + 2.0f) > 0.6f && std::fabs(vx - 2.0f) > 0.6f) {
+                ++stray;
+            }
+        }
+    }
+    const float len_short = far_end[0] - 10.0f, len_tall = far_end[1] - 10.0f;
+    CHECK(std::fabs(len_short - 1.0f) < 0.2f, "1-unit post: shadow %g units long, want 1",
+          len_short);
+    CHECK(std::fabs(len_tall - 3.0f) < 0.3f, "3-unit post: shadow %g units long, want 3",
+          len_tall);
+    CHECK(stray == 0, "%u shadowed ground pixels beside the posts", stray);
+}
+
 /// The quality table (bbport.ini ray_tracing_quality): shadow trace scale, rays, build budget.
 void TestQuality() {
     const auto low = Vulkan::QualityFor(BbSettings::RtLow);
@@ -1066,6 +1209,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         TestInstanceTransform();
+        TestShadowLength(dev, [dev newCommandQueue], trace);
         // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
         MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
         rpd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
