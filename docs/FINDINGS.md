@@ -2991,3 +2991,50 @@ Results on the benchmark harness (RT on, Medium, `BB_RT_LOG_LIGHT=1`):
 | Owner's spot | – | – | – | – | – | (0.696, 0.616, -0.370) | 1.0000 |
 
 The Dream has a valid moon. With RT on, its foliage and ground are darker than with RT off (out/rt-owner-spot/round3/).
+
+**Round 4: shadows pop when the camera turns (owner's report 2026-12-27; 9e6eaee, fdddc21).**
+
+The owner saw shadows and moonlight at his spot change with small turns of the camera. To test it, I turned the camera a full 360° in 20 steps at his spot (out/rt-owner-spot/round4/), once with RT off, once with RT on, and once with RT on plus the persistent scene.
+
+Two separate causes:
+- **Ray tracing (fixed when kept).** With the persistent scene off, the casters behind the camera leave the TLAS when the camera turns. Up to 826 entries (5.1M triangles) whose shadow can reach the view were missing, including parts of the tower `7620368b` behind the courtyard. The result: the leaning door and the sandbags switch between shadowed and moonlit. With RT off or with the casters kept, they stay shadowed.
+- **The game, also with RT off.** The light shafts and bright patches that appear when facing the moon are the game's own screen-space light shafts. The fog differs between runs too.
+
+What made keeping correct:
+- **Receivers bound.** A candidate is swept away from the moon only as far as a shadow ray from a visible point can reach. Visible points are bounded by the union of this frame's drawn boxes. When a drawn entry has no box yet, the plain sweep is used instead (28% of frames on the route).
+- **Duplicates.** Only an old occurrence of the same draw counts as a duplicate. A box-overlap test dropped distinct parts of the tower: the tower's three meshes overlap at IoU 0.53, and the door was lit again.
+
+Cost on the traversal route at Medium (radius 200, 1024 nearest kept, alternating):
+
+| Pass | Frames > 30 ms | GPU p95 (ms) | Trace avg / p95 (ms) |
+|---|---|---|---|
+| RT off | 9 / 7 | 13.4 / 13.5 | – |
+| Round 3 behaviour (keep off) | 54 / 32 | 19.5 / 23.8 | 1.5 / 3.2, 1.4 / 2.5 |
+| Keep 200 + 1024 nearest | 1214 / 1055 | 31.8 / 29.1 | 5.1 / 17.2, 5.3 / 14.2 |
+
+Not shippable, so the default stayed at 0.
+
+**Round 5: what the cost was, and a coverage cap (86be701, 68b78aa).**
+
+Evidence on the route with keep 200 and 1024 nearest:
+- The kept set sits at the cap of 1024: 5.3M triangles on average, 8.1M at most.
+- Frames with trace > 8 ms (2206 of 8093) had 1010 kept entries with 6.7M triangles. Frames under 3 ms had 622 kept with 3.9M.
+- The slow segments are in the streets around (-220…-236, -38, 13…68).
+- About half of the kept entries overlap another TLAS instance at IoU ≥ 0.5. But a safe LOD test (same shader, same vertex buffer) would remove only 0.4M of the 5.1M kept triangles at IoU 0.9, or 1.0M at IoU 0.5. Overlap of any draw would remove 3.1M, but that drops real parts, such as the tower meshes.
+- So most of the kept geometry is distinct, and the size of the cap sets the cost.
+
+The fix keeps the 256 candidates whose shadow region covers the most of the screen. The shadow region is the sweep clipped to the receivers (`ShadowSweep`); its screen share is `ScreenCoverage`.
+
+Trade-off curve. Route at Medium with keep 200; omitted = casters that could reach the view but are not in the TLAS, at the owner's 360° turn:
+
+| Keep max | Frames > 30 ms | GPU p95 (ms) | Trace avg / p95 (ms) | Omitted at the owner's turn, mean / max | Door and sandbags |
+|---|---|---|---|---|---|
+| 0 (round 3) | 23–54 | 17.8–23.8 | 1.3–1.6 / 2.4–3.2 | 491 / 897 | pop |
+| 128 | 44 | 21.6 | 1.87 / 4.6 | 397 / 760 | – |
+| 256 | 16 / 34 (A/B pair) | 18.2 / 18.5 | 2.05 / 3.9, 1.56 / 3.2 | 290 / 638 | stay shadowed |
+| 512 | 84 | 24.7 | 2.06 / 5.3 | 108 / 384 | stay shadowed |
+| 1024 (nearest, round 4) | 1055–1214 | 29–32 | 5.1–5.3 / 14–17 | 0 / 0 (527 kept) | stay shadowed |
+
+The 256 row is the alternating A/B (RT off 8 / 10 frames > 30 ms, round 3 behaviour 23 / 54; GPU p95 18.4 vs 17.9 ms; `blas_ms` below 5 on every row). It meets the cost limits. "Omitted near zero" is met only at 1024.
+
+The coverage measure is coarse: any sweep that passes the camera scores 1, so the ranking among those is arbitrary. `DefaultKeepRadius` stays 0 until the owner chooses.
