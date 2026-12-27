@@ -42,7 +42,8 @@ bool OwnedKey(const std::string& key) {
         "model_lod", "output_res",
         "live_resolution", "metalfx_white_scene_fix", "shader_compile", "renderer", "fps_cap",
         "game_timing", "fullscreen", "metal_hud", "texture_compression",
-        "mouse_look", "mouse_sensitivity", "mouse_vertical", "mouse_invert_y", "pad_menu_combo"};
+        "mouse_look", "mouse_sensitivity", "mouse_vertical", "mouse_invert_y", "pad_menu_combo",
+        "ray_tracing", "ray_tracing_quality"};
     for (const char* k : owned) {
         if (key == k) {
             return true;
@@ -119,6 +120,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.metalfx_white_scene_fix = Trim(value) == "1";
     } else if (key == "live_resolution") {
         v.live_resolution = value == "auto" ? -1 : std::clamp(i, 0, 1);
+    } else if (key == "ray_tracing") {
+        v.ray_tracing = (value == "on" || value == "1")    ? RtOn
+                        : (value == "off" || value == "0") ? RtOff
+                                                           : RtAuto;
+    } else if (key == "ray_tracing_quality") {
+        v.rt_quality = value == "high" ? RtHigh : value == "low" ? RtLow : RtMedium;
     } else if (key == "shader_compile") {
         v.shader_compile = value == "skip"       ? BbSettings::ShaderSkip
                            : value == "balanced" ? BbSettings::ShaderBalanced
@@ -190,7 +197,7 @@ void Load() {
         {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
         {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
-        {"BB_SHADER_COMPILE", "shader_compile"},
+        {"BB_SHADER_COMPILE", "shader_compile"},  {"BB_RT", "ray_tracing"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -364,6 +371,10 @@ void Save() {
     static constexpr const char* compile_modes[] = {"wait", "skip", "balanced"};
     std::fprintf(file, "shader_compile=%s\n",
                  compile_modes[std::clamp(v.shader_compile.load(), 0, 2)]);
+    static constexpr const char* rt_qualities[] = {"low", "medium", "high"};
+    std::fprintf(file, "ray_tracing=%s\nray_tracing_quality=%s\n",
+                 v.ray_tracing == RtOn ? "on" : v.ray_tracing == RtOff ? "off" : "auto",
+                 rt_qualities[std::clamp(v.rt_quality.load(), 0, 2)]);
     std::fprintf(file, "fps_cap=%d\ngame_timing=%s\nfullscreen=%d\nmetal_hud=%d\n"
                        "texture_compression=%d\n",
                  v.fps_cap.load(), v.game_timing ? "variable" : "fixed",

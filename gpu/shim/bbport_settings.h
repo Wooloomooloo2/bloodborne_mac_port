@@ -9,6 +9,8 @@
 #include <atomic>
 #include <array>
 
+#include "bbport_rt_support.h"
+
 /// Keyboard shortcut that opens the in-game menu (log lines and the ini header; ASCII).
 /// Mac keyboards have no Insert key, so macOS uses the Settings convention Cmd+,.
 #ifdef __APPLE__
@@ -104,6 +106,14 @@ struct Values {
     /// missing for a few frames), Balanced waits within a small time budget and skips past it.
     /// bbport.ini shader_compile=wait|skip|balanced; live.
     std::atomic<int> shader_compile{ShaderBalanced};
+    /// Ray tracing (bbport_rt_support.h): the startup choice (ini ray_tracing=auto|on|off, BB_RT),
+    /// the quality, the state the renderer obeys this frame (resolved at device creation, flipped
+    /// by F10/the overlay) and the chip's support level (RtSupport, set once by the renderer).
+    /// rt_live and rt_support are runtime state, never written to the ini.
+    std::atomic<int> ray_tracing{RtAuto};
+    std::atomic<int> rt_quality{RtMedium};
+    std::atomic<bool> rt_live{false};
+    std::atomic<int> rt_support{int(RtSupport::Unsupported)};
     /// Launcher options, read from the same ini and changed by native Mac Settings. The
     /// launcher consumes them on the next start; no running renderer state is changed here.
     std::atomic<int> fps_cap{60};
