@@ -945,3 +945,26 @@ the ones shadow rays never reached anyway, and the cost is in the kept ones that
 paths. Misses rose (the nearest-point distance retains more entries, so the pool sits at its cap
 with more of them); >20 ms frames and GPU avg moved the wrong way in this single run, which looks
 like route noise as much as the change. Needs alternating A/Bs (Task 8).
+
+**Duplicates, a cap, and the verdict (same day).** Coordinator A/Bs at 682bc42 (radius 0 vs 200,
+two pairs) showed +4 ms GPU p95 and 10+ extra frames over 30 ms with persistence on. Two more
+filters: a kept candidate that duplicates a drawn entry (world-box IoU >= 0.5: another LOD or an
+old occurrence at the same place; `RtCachePolicy::OverlapsDrawn`, found through a 16-unit grid of
+the drawn boxes, since IoU >= 0.5 needs the candidate's centre inside the drawn box) is dropped
+(CSV `kept_overlap`), and at most `BB_RT_KEEP_MAX` (128) of the nearest are kept. Alternating
+A/Bs, off = `BB_RT_KEEP_RADIUS=0`, on = 200:
+
+| pass | >30 ms | >20 ms | GPU avg / p95 | trace avg / p95 | TLAS | kept avg / max | overlap avg / max | misses | miss_evicted |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| off1 | 15 | 17 | 10.20 / 12.83 | 0.65 / 1.41 | 0.54 | 18 / 84 | 1 / 30 | 5.15 | 3.02 |
+| on1 | 28 | 32 | 10.76 / 13.32 | 0.87 / 2.04 | 0.57 | 121 / 128 | 83 / 203 | 5.11 | 1.92 |
+| off2 | 31 | 31 | 12.84 / 15.60 | 0.70 / 1.51 | 0.52 | 26 / 86 | 3 / 31 | 6.43 | 3.72 |
+| on2 | 54 | 54 | 12.43 / 16.11 | 0.79 / 2.06 | 0.51 | 108 / 128 | 53 / 194 | 3.29 | 1.28 |
+
+About 40% of the candidates duplicated a drawn entry (the coordinator's guess was right). GPU p95
+on - off: +0.49 and +0.51 ms (within the +1 ms acceptance); frames over 30 ms: +13 and +23 (average
++18, acceptance +5): not met. The spikes are GPU frames of 20-70 ms whose RT stages (BLAS + TLAS +
+trace) are only ~2.6 ms, so their cause is not clear from these CSVs. "off" still kept ~20
+entries: with the distance to the nearest point of the box, radius 0 kept boxes the camera stood
+inside. Fixed: radius 0 now keeps nothing. **Persistence is off by default** (`DefaultKeepRadius`
+0); `BB_RT_KEEP_RADIUS=200` turns it on. The code stays.

@@ -59,14 +59,73 @@ inline constexpr u64 RtPoolCap(u64 physical_bytes) noexcept {
 
 class RtCachePolicy {
 public:
-    static constexpr float DefaultKeepRadius = 200.0f; ///< world units
+    /// World units; 0 = persistence off. Off by default: alternating A/Bs on the traversal route
+    /// (2026-12-27, docs/spikes/RT_METAL_SPIKE.md) gave +0.5 ms GPU p95 but ~+18 frames over
+    /// 30 ms with it on. BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
+    static constexpr float DefaultKeepRadius = 0.0f;
+    static constexpr float TunedKeepRadius = 200.0f;
     static constexpr u32 DefaultIdleFrames = 1800;     ///< 30 s at 60 FPS
+    static constexpr size_t DefaultKeepMax = 128;      ///< kept (undrawn) TLAS instances
+    static constexpr float OverlapIoU = 0.5f;          ///< a duplicate of a drawn entry
 
     /// `idle_frames`: how long an undrawn static entry stays in the TLAS; `evict_frames`: how
     /// long an entry that is not kept stays in the cache (BB_RT_EVICT_FRAMES).
-    RtCachePolicy(u64 pool_cap_, float keep_radius_, u32 idle_frames_, u32 evict_frames_ = 120)
+    /// `keep_max`: at most this many undrawn entries in the TLAS (the nearest; BB_RT_KEEP_MAX).
+    RtCachePolicy(u64 pool_cap_, float keep_radius_, u32 idle_frames_, u32 evict_frames_ = 120,
+                  size_t keep_max_ = DefaultKeepMax)
         : pool_cap{pool_cap_}, keep_radius{keep_radius_}, idle_frames{idle_frames_},
-          evict_frames{evict_frames_} {}
+          evict_frames{evict_frames_}, keep_max{keep_max_} {}
+    [[nodiscard]] size_t KeepMax() const noexcept {
+        return keep_max;
+    }
+
+    /// Intersection over union of two world boxes; each is grown by 0.01 units per side first so
+    /// flat boxes (a floor quad) have a volume.
+    [[nodiscard]] static float BoxIoU(const RtShaders::RtBounds& a,
+                                      const RtShaders::RtBounds& b) noexcept {
+        if (!a.Valid() || !b.Valid()) {
+            return 0.0f;
+        }
+        constexpr float grow = 0.01f;
+        const auto alo = a.Min(), ahi = a.Max(), blo = b.Min(), bhi = b.Max();
+        float va = 1.0f, vb = 1.0f, vi = 1.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float a0 = alo[c] - grow, a1 = ahi[c] + grow;
+            const float b0 = blo[c] - grow, b1 = bhi[c] + grow;
+            va *= a1 - a0;
+            vb *= b1 - b0;
+            vi *= std::max(0.0f, std::min(a1, b1) - std::max(a0, b0));
+        }
+        const float u = va + vb - vi;
+        return u > 0.0f && std::isfinite(u) ? vi / u : 0.0f;
+    }
+
+    /// The kept candidate duplicates one of this frame's drawn entries (IoU >= OverlapIoU): another
+    /// LOD or an old occurrence of an object drawn at the same place. Not kept.
+    [[nodiscard]] static bool OverlapsDrawn(const RtShaders::RtBounds& box,
+                                            std::span<const RtShaders::RtBounds> drawn) noexcept {
+        for (const auto& d : drawn) {
+            if (BoxIoU(box, d) >= OverlapIoU) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Of the kept candidates (their distances), the indices of the keep_max nearest (all when
+    /// there are not more; unordered).
+    [[nodiscard]] std::vector<size_t> NearestKept(std::span<const float> distances) const {
+        std::vector<size_t> idx(distances.size());
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = i;
+        }
+        if (idx.size() > keep_max) {
+            std::nth_element(idx.begin(), idx.begin() + keep_max, idx.end(),
+                             [&](size_t a, size_t b) { return distances[a] < distances[b]; });
+            idx.resize(keep_max);
+        }
+        return idx;
+    }
 
     /// The frame the following calls are about (the ray tracer's frame counter).
     void BeginFrame(u64 frame_) noexcept {
@@ -185,7 +244,8 @@ private:
     /// Near, static, recent, of this area: kept in the TLAS when its shadow reaches the view,
     /// kept in the cache either way.
     [[nodiscard]] bool Retained(const RtCacheEntryInfo& e) const noexcept {
-        return !OldArea(e) && !e.skinned && e.distance <= keep_radius && Idle(e) <= idle_frames;
+        return keep_radius > 0.0f && !OldArea(e) && !e.skinned && e.distance <= keep_radius &&
+               Idle(e) <= idle_frames;
     }
     [[nodiscard]] bool OldArea(const RtCacheEntryInfo& e) const noexcept {
         return area_set && !e.drawn_this_frame && e.last_used_frame < area_frame;
@@ -195,6 +255,7 @@ private:
     float keep_radius;
     u32 idle_frames;
     u32 evict_frames;
+    size_t keep_max;
     u64 frame = 0;
     u64 area_frame = 0;
     bool area_set = false;

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -187,9 +188,22 @@ void TestCachePolicy() {
           (unsigned long long)(Vulkan::RtPoolCap(48ull << 30) / MiB));
     CHECK(Vulkan::RtPoolCap(16ull << 30) == (16ull << 30) / 25, "16 GB: cap 4%%");
     CHECK(Vulkan::RtPoolCap(8ull << 30) == (8ull << 30) / 25, "8 GB: cap 4%%");
-    CHECK(RtCachePolicy::DefaultKeepRadius == 200.0f && RtCachePolicy::DefaultIdleFrames == 1800,
-          "defaults: radius %g, idle %u", double(RtCachePolicy::DefaultKeepRadius),
-          RtCachePolicy::DefaultIdleFrames);
+    // Persistence is off by default (A/Bs 2026-12-27: +18 frames over 30 ms on the route);
+    // BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
+    CHECK(RtCachePolicy::DefaultKeepRadius == 0.0f && RtCachePolicy::TunedKeepRadius == 200.0f &&
+              RtCachePolicy::DefaultIdleFrames == 1800,
+          "defaults: radius %g (tuned %g), idle %u", double(RtCachePolicy::DefaultKeepRadius),
+          double(RtCachePolicy::TunedKeepRadius), RtCachePolicy::DefaultIdleFrames);
+    {
+        // Radius 0 is off: not even an entry the camera stands inside (distance 0) is kept,
+        // and undrawn entries expire after 120 frames as before.
+        RtCachePolicy off(100 * MiB, 0.0f, 1800);
+        off.BeginFrame(1000);
+        const RtCacheEntryInfo inside{MiB, 990, 0.0f, false, false, true};
+        const RtCacheEntryInfo old_inside{MiB, 870, 0.0f, false, false, true};
+        CHECK(!off.KeepInTlas(inside), "radius 0: nothing undrawn kept");
+        CHECK(off.Expired(old_inside), "radius 0: undrawn entries expire after 120 frames");
+    }
 
     RtCachePolicy p(100 * MiB, 200.0f, 1800);
     p.BeginFrame(1000);
@@ -310,6 +324,40 @@ void TestCachePolicy() {
         CHECK(!RtCachePolicy::CanShadowView(back, moon_minus_z, 400.0f, planes),
               "turned camera: shadow away from the view");
     }
+
+    // Kept entries that duplicate a drawn one (another LOD or an old occurrence at the same
+    // place: world-box IoU >= 0.5) are dropped.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        const RtBounds a = RtBounds::FromBox({0, 0, 0}, {10, 10, 10});
+        const RtBounds same = RtBounds::FromBox({0.5f, 0, 0}, {10.5f, 10, 10}); // IoU ~0.9
+        const RtBounds half = RtBounds::FromBox({5, 0, 0}, {15, 10, 10});      // IoU 1/3
+        const RtBounds apart = RtBounds::FromBox({20, 0, 0}, {30, 10, 10});
+        const RtBounds flat = RtBounds::FromBox({0, 0, 0}, {10, 0, 10});       // a floor quad
+        const RtBounds flat2 = RtBounds::FromBox({0, 0, 0}, {10, 0, 9.5f});
+        CHECK(std::fabs(RtCachePolicy::BoxIoU(a, a) - 1.0f) < 1e-4f, "IoU self %g",
+              double(RtCachePolicy::BoxIoU(a, a)));
+        CHECK(std::fabs(RtCachePolicy::BoxIoU(a, half) - 1.0f / 3.0f) < 1e-3f, "IoU half %g",
+              double(RtCachePolicy::BoxIoU(a, half)));
+        CHECK(RtCachePolicy::BoxIoU(a, apart) == 0.0f, "IoU apart");
+        CHECK(RtCachePolicy::BoxIoU(flat, flat2) > 0.9f, "flat boxes: IoU %g",
+              double(RtCachePolicy::BoxIoU(flat, flat2)));
+        const std::vector<RtBounds> drawn{apart, a};
+        CHECK(RtCachePolicy::OverlapsDrawn(same, drawn), "LOD at the same place overlaps");
+        CHECK(!RtCachePolicy::OverlapsDrawn(half, drawn), "half overlap (IoU 1/3) is kept");
+        CHECK(!RtCachePolicy::OverlapsDrawn(a, {}), "nothing drawn: no overlap");
+    }
+    // At most keep_max kept entries, the nearest.
+    {
+        RtCachePolicy q(100 * MiB, 200.0f, 1800, 120, 3);
+        CHECK(q.KeepMax() == 3, "keep max %zu", q.KeepMax());
+        CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 128, "default keep max 128");
+        const std::vector<float> dist{50.0f, 5.0f, 120.0f, 1.0f, 30.0f};
+        auto nearest = q.NearestKept(dist);
+        std::sort(nearest.begin(), nearest.end());
+        CHECK((nearest == std::vector<size_t>{1, 3, 4}), "the 3 nearest (%zu)", nearest.size());
+        CHECK(q.NearestKept(std::vector<float>{7.0f, 2.0f}).size() == 2, "under the cap: all");
+    }
 }
 
 #ifdef BB_RT_RENDERER_TEST
@@ -320,6 +368,8 @@ void TestRenderer() {
     using Vulkan::RayTracing;
     auto& settings = BbSettings::Get();
     settings.ray_tracing = BbSettings::RtOff; // start off: the scene must still be built
+    // The persistent scene is off by default; these cases turn it on as BB_RT_KEEP_RADIUS=200.
+    setenv("BB_RT_KEEP_RADIUS", "200", 1);
     settings.rt_quality = BbSettings::RtMedium;
     Metal::Device device;
     Vulkan::Scheduler scheduler(device, false);
@@ -417,7 +467,7 @@ void TestRenderer() {
     /// (world units); `with_c`: a character (skinned) draw too; `draws` false: none (a loading
     /// screen).
     const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
-                           bool draws = true) {
+                           bool draws = true, bool with_d = false) {
         std::array<float, 12> view = identity, inv_view = identity;
         view[11] = -cam_z;
         inv_view[11] = cam_z;
@@ -430,6 +480,9 @@ void TestRenderer() {
         }
         if (draws && with_c) {
             draw(0xc0c, 20, true);
+        }
+        if (draws && with_d) {
+            draw(0xd0d, 1); // another LOD of A, at A's place
         }
         rt.OnLightDraw({
             .ps_hash = 0xd92266b9u,
@@ -507,20 +560,22 @@ void TestRenderer() {
     CHECK(RayTracing::LastCostMs() > 0.0f, "cost %g ms, want a measurement",
           double(RayTracing::LastCostMs()));
 
-    // Persistent scene: B and a character C drawn, then off screen (only A drawn). B (static,
-    // near the camera) stays in the TLAS; C (a stale pose) does not.
+    // Persistent scene: B, a character C and D (another LOD of A, same place) drawn, then off
+    // screen (only A drawn). B (static, near the camera) stays in the TLAS; C (a stale pose) does
+    // not, nor D (a duplicate of the drawn A).
     RayTracing::SetShadows(true);
     for (int i = 0; i < 10; ++i) {
-        frame(true, 0.0f, true); // builds C; every entry's bounds read back
+        frame(true, 0.0f, true, true, true); // builds C and D; every entry's bounds read back
     }
     c = rt.GetCounters();
-    CHECK(c.cached == 3 && c.instances == 3 && c.kept == 0,
-          "all drawn: cached %u, instances %u, kept %u, want 3 3 0", c.cached, c.instances, c.kept);
+    CHECK(c.cached == 4 && c.instances == 4 && c.kept == 0,
+          "all drawn: cached %u, instances %u, kept %u, want 4 4 0", c.cached, c.instances, c.kept);
     frame(false);
     c = rt.GetCounters();
-    CHECK(c.instances == 2 && c.kept == 1,
-          "B off screen: instances %u, kept %u, want 2 1 (B kept, character C not)", c.instances,
-          c.kept);
+    CHECK(c.instances == 2 && c.kept == 1 && c.kept_overlap == 1,
+          "B off screen: instances %u, kept %u, overlap %u, want 2 1 1 (B kept; character C and "
+          "duplicate D not)",
+          c.instances, c.kept, c.kept_overlap);
     // The camera 500 units away: B is outside the keep radius (A stays: drawn).
     frame(false, -500.0f);
     c = rt.GetCounters();
@@ -538,8 +593,8 @@ void TestRenderer() {
     c = rt.GetCounters();
     CHECK(c.area_changes == changes + 1, "loading screen: %llu area changes, want %llu",
           (unsigned long long)c.area_changes, (unsigned long long)(changes + 1));
-    CHECK(c.instances == 1 && c.kept == 0 && c.cached == 3,
-          "after the area change: instances %u, kept %u, cached %u, want 1 0 3", c.instances,
+    CHECK(c.instances == 1 && c.kept == 0 && c.cached == 4,
+          "after the area change: instances %u, kept %u, cached %u, want 1 0 4", c.instances,
           c.kept, c.cached);
     for (int i = 0; i < 125; ++i) {
         frame(false);

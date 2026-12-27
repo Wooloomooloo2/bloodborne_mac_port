@@ -132,6 +132,7 @@ public:
         u64 pool_cap{};        ///< BLAS pool cap (RtPoolCap, or BB_RT_BLAS_MB)
         u32 instances{};       ///< TLAS instances of the last built frame
         u32 kept{};            ///< of those, entries not drawn that frame (persistent scene)
+        u32 kept_overlap{};    ///< kept candidates dropped as duplicates of drawn entries
         u64 area_changes{};    ///< area changes seen (RtCachePolicy::OnAreaChange)
     };
     [[nodiscard]] Counters GetCounters() const noexcept;

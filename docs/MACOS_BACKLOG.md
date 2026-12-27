@@ -881,7 +881,10 @@ Each item: what was done for now, what the refinement is, and where it lives.
   instances on average on the traversal route (1,460 in the TLAS against 430 before), TLAS build
   0.49 → 0.76 ms, trace 0.63 → 0.94 ms (p95 1.40 → 2.38), GPU p95 12.0 → 14.0 ms (spike doc
   "Persistent scene"). Keeping only entries whose shadow can reach the view (done, t5b) cut the
-  kept instances ~40% but not the trace cost. Ideas: merge kept statics into fewer instances (one BLAS per area
+  kept instances ~40% but not the trace cost; dropping duplicates of drawn entries and a cap of
+  128 (done) brought GPU p95 within +0.5 ms, but frames over 30 ms stayed ~+18 per route, so the
+  persistent scene is **off by default** (`BB_RT_KEEP_RADIUS=200` turns it on). Next: find what the
+  extra 20-70 ms GPU frames are (Metal System Trace on an on/off pair). Ideas: merge kept statics into fewer instances (one BLAS per area
   chunk), refit the TLAS instead of rebuilding it, or tune `BB_RT_KEEP_RADIUS` /
   `BB_RT_KEEP_FRAMES` with alternating A/Bs.
 
