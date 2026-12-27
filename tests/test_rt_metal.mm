@@ -170,6 +170,18 @@ void TestInstanceTransform() {
 /// cbLight buffers the tracer read before are point lights (a view-space position and a radius in
 /// float4 [0]; the shadowed directional draw's own cbLight is all zero), so the "moon" swung with
 /// the camera and with whichever point light was drawn last.
+/// Alpha-tested casters: the recompiler's discard flag, or the game's DB_SHADER_CONTROL with
+/// KILL_ENABLE (bit 6). At the owner's spot the ground clutter (ps 1c3953c6) and a ground
+/// layer (dbeccd9c) kill pixels with has_discard false (DB_SHADER_CONTROL 0x60); as opaque
+/// cards they shadowed most of the ground.
+void TestAlphaTestedCaster() {
+    CHECK(!Vulkan::RtAlphaTested(false, 0x10u), "opaque (DB_SHADER_CONTROL 0x10, no discard)");
+    CHECK(Vulkan::RtAlphaTested(false, 0x60u), "KILL_ENABLE set, no discard flag: alpha-tested");
+    CHECK(Vulkan::RtAlphaTested(false, 0x40u), "KILL_ENABLE alone: alpha-tested");
+    CHECK(Vulkan::RtAlphaTested(true, 0x10u), "discard flag: alpha-tested");
+    CHECK(!Vulkan::RtAlphaTested(false, 0xffffffbfu), "every other DB_SHADER_CONTROL bit: opaque");
+}
+
 void TestMoonFromScene() {
     std::vector<float> scene(216, 0.0f);
     scene[0] = 3000.0f, scene[1] = 1.0f / 3000.0f, scene[4] = 1708.0f, scene[5] = 960.0f;
@@ -1179,6 +1191,7 @@ int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     TestQuality();
     TestMoonFromScene();
+    TestAlphaTestedCaster();
     TestCachePolicy();
     TestLateSkip();
     @autoreleasepool {

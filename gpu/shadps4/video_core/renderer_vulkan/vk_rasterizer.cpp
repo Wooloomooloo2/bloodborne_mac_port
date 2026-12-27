@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <bit>
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "bbport_toggles.h"
@@ -20,6 +21,7 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_depth_attachment.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -1247,7 +1249,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                     ? camera_motion->CurrentInvView().data() : nullptr,
                     .alpha_tested = [&] {
                         const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-                        return fs && fs->has_discard;
+                        return RtAlphaTested(fs && fs->has_discard,
+                                             std::bit_cast<u32>(regs.depth_shader_control));
                     }(),
                 });
             }

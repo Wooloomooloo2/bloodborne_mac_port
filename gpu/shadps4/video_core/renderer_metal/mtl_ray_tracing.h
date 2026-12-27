@@ -162,7 +162,9 @@ public:
         u32 bones{};                ///< bones in its palette(s) (48 bytes each), for the refit log
         const float* model{};       ///< 3x4 rows of the 416-byte model constants or null
         const float* inv_view{};    ///< the camera's view-to-world 3x4 rows or null
-        /// Its pixel shader discards (alpha-tested foliage, cards, dithered fades): in the TLAS
+        /// Its pixel shader can kill pixels (RtAlphaTested: the discard flag or the game's
+        /// DB_SHADER_CONTROL.KILL_ENABLE; alpha-tested foliage, cards, ground clutter, dithered
+        /// fades): in the TLAS
         /// under RtMaskAlpha; where only such geometry is in a shadow ray's way the pixel keeps
         /// the game's cascade shadow (made with the alpha test). The tracer tests no alpha.
         bool alpha_tested{};

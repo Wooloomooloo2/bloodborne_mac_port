@@ -35,6 +35,14 @@ inline constexpr RtQuality QualityFor(int rt_quality) noexcept {
     }
 }
 
+/// A G-buffer draw whose pixel shader can cut holes goes into the TLAS as alpha-tested (it
+/// defers to the game's cascade instead of casting a solid card): the recompiler's discard flag,
+/// or DB_SHADER_CONTROL.KILL_ENABLE (bit 6), which the game sets for shaders that kill pixels in
+/// ways the discard flag misses (ground clutter, ground layers).
+inline constexpr bool RtAlphaTested(bool has_discard, u32 db_shader_control) noexcept {
+    return has_discard || (db_shader_control & (1u << 6)) != 0;
+}
+
 } // namespace Vulkan
 
 namespace Vulkan::RtShaders {
