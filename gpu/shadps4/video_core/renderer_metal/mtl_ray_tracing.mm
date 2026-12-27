@@ -9,8 +9,8 @@
 //    stores (rt/rt_geometry.h GatherTriangle, host_shaders/rt_gather.comp);
 //  - the BLAS cache design: draws keyed by object motion's identity, eviction of unused entries
 //    (rt/rt_blas_cache.h);
-//  - the light data: cbLight's 288-byte LightSetParam sets, float4 [0] the world-space light
-//    direction, and the shadowed directional draw's screen-space mask (rt_lights.h).
+//  - the light draws and the shadowed directional draw's screen-space mask (rt_lights.h). (Their
+//    cbLight float4 [0] is not the moon here: the moon is in the scene constants, floats 80-82.)
 // The Metal plumbing, world-space structures, refits, capture on demand, the time budget, the
 // fade, the quality levels and the live on/off are our own.
 
@@ -303,6 +303,7 @@ struct RayTracing::Impl {
     // Moon shadow. Quality (QualityFor(rt_quality), read each frame) unless overridden by
     // BB_RT_SHADOW_SCALE / BB_RT_SHADOW_RAYS / BB_RT_BUDGET_MS (0 in env_*: not set).
     bool shadow_min = false, log_light = false;
+    u32 log_every = 0; ///< BB_RT_LOG_EVERY: the shadowed draw's light and camera every N frames
     u32 rays = 2, scale_shadow = 2;
     u32 env_scale = 0, env_rays = 0;
     float env_budget = -1.0f;
@@ -945,6 +946,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
     s.mask_override = Env("BB_RT_SHADOW_MASK") ? s32(EnvU32("BB_RT_SHADOW_MASK", 0)) : -1;
     s.log_light = EnvOn("BB_RT_LOG_LIGHT");
+    s.log_every = EnvU32("BB_RT_LOG_EVERY", 0);
 
     @autoreleasepool {
         MTLCompileOptions* options = [MTLCompileOptions new];
@@ -2346,10 +2348,12 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     // bound only by the shadowed variant.
     const void* sets = nullptr;
     bool scene_params = false;
+    const float* scene = nullptr; ///< cbSceneParam (IsSceneParams)
     for (u32 i = 0; i < in.num_buffers; ++i) {
         const u32 size = in.buffers[i].first;
-        if (size == 864) {
+        if (size == 864 && IsSceneParams(static_cast<const float*>(in.buffers[i].second))) {
             scene_params = true;
+            scene = static_cast<const float*>(in.buffers[i].second);
             // BB_RT_LOG_LIGHT: once, the cascade block (floats 112-179) to find the game's
             // shadow range (each cascade's ortho scale: extent = 2 / |row 0|, |row 1|).
             static bool cascades_logged = false;
@@ -2401,24 +2405,19 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
                     sizes.c_str(), textures.c_str(),
                     sets ? (scene_params ? " (directional, shadowed)" : " (directional)") : "");
     }
-    if (!sets) {
-        return;
-    }
-    const u32 set = 0; // the first LightSetParam: the moon
-    const float* f = static_cast<const float*>(sets) + set * 72;
-    const std::array<float, 3> dir{f[0], f[1], f[2]};
-    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
-    if (std::isfinite(len) && len > 1e-6f) {
-        s.game_light = {dir[0] / len, dir[1] / len, dir[2] / len};
+    // The moon: floats 80-82 of the scene constants, a world direction (MoonFromSceneParams).
+    // Not cbLight: its 288-byte sets on the light draws are point lights (a view-space position
+    // and radius), and the shadowed draw's own cbLight is zero.
+    std::array<float, 3> moon{};
+    if (MoonFromSceneParams(scene, moon)) {
+        s.game_light = moon;
         if (s.game_light_frame != s.frame) {
             s.game_light_frame = s.frame;
             s.stats.game_light += 1;
             if (s.log_light && (s.frame % 300) == 0) {
                 const auto v = RotateToView(in.view, s.game_light);
-                std::printf("Ray tracing: moon (set %u) world %.3f %.3f %.3f view %.3f %.3f %.3f "
-                            "colour %.3f %.3f %.3f\n",
-                            set, s.game_light[0], s.game_light[1], s.game_light[2], v[0], v[1],
-                            v[2], f[4], f[5], f[6]);
+                std::printf("Ray tracing: moon world %.3f %.3f %.3f view %.3f %.3f %.3f\n",
+                            s.game_light[0], s.game_light[1], s.game_light[2], v[0], v[1], v[2]);
             }
         }
     }
@@ -2427,6 +2426,15 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         return;
     }
     s.light_done = true;
+    if (s.log_every && s.frame % s.log_every == 0) {
+        const auto v = RotateToView(in.view, s.game_light);
+        const auto& m = in.inv_view; // view -> world: column 2 = the camera's forward
+        std::printf("Ray tracing: light f%llu world %.3f %.3f %.3f view %.3f %.3f %.3f cam %.1f %.1f "
+                    "%.1f fwd %.3f %.3f %.3f instances %u jitter %.2f %.2f\n",
+                    (unsigned long long)s.frame, s.game_light[0], s.game_light[1],
+                    s.game_light[2], v[0], v[1], v[2], m[3], m[7], m[11], m[2], m[6], m[10],
+                    s.last_instances, in.jitter[0], in.jitter[1]);
+    }
 
     // The depth and the shadow mask among the draw's textures: the mask is the colour render
     // target with a blue channel that no G-buffer pass of this frame wrote.

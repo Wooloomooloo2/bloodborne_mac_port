@@ -164,6 +164,34 @@ void TestInstanceTransform() {
     }
 }
 
+/// The moon direction: floats 80-82 of the game's scene constants (cbSceneParam, 864 bytes: far
+/// plane 3000, 1 / far, render size; the view at 8-19) hold the world direction toward the moon.
+/// Logged in play at the owner's spot: constant while the camera turns and moves. The 288-byte
+/// cbLight buffers the tracer read before are point lights (a view-space position and a radius in
+/// float4 [0]; the shadowed directional draw's own cbLight is all zero), so the "moon" swung with
+/// the camera and with whichever point light was drawn last.
+void TestMoonFromScene() {
+    std::vector<float> scene(216, 0.0f);
+    scene[0] = 3000.0f, scene[1] = 1.0f / 3000.0f, scene[4] = 1708.0f, scene[5] = 960.0f;
+    scene[80] = 0.6958f, scene[81] = 0.6157f, scene[82] = -0.3699f;
+    std::array<float, 3> dir{};
+    CHECK(MoonFromSceneParams(scene.data(), dir), "scene constants: a moon");
+    const float n = std::sqrt(0.6958f * 0.6958f + 0.6157f * 0.6157f + 0.3699f * 0.3699f);
+    CHECK(std::fabs(dir[0] - 0.6958f / n) < 1e-5f && std::fabs(dir[1] - 0.6157f / n) < 1e-5f &&
+              std::fabs(dir[2] + 0.3699f / n) < 1e-5f,
+          "moon %g %g %g", dir[0], dir[1], dir[2]);
+    // A point-light batch of the same size (07d07cf3: position, radius, colour): not the scene.
+    std::vector<float> batch(216, 0.0f);
+    batch[1] = 0.33f, batch[2] = 4.2f, batch[3] = 0.08163f, batch[4] = 0.4671f;
+    CHECK(!MoonFromSceneParams(batch.data(), dir), "point-light batch: no moon");
+    // Scene constants without a unit direction there: no moon (never a position or garbage).
+    scene[80] = -33.4f, scene[81] = 14.2f, scene[82] = 31.6f;
+    CHECK(!MoonFromSceneParams(scene.data(), dir), "not a unit vector: no moon");
+    scene[80] = scene[81] = scene[82] = 0.0f;
+    CHECK(!MoonFromSceneParams(scene.data(), dir), "zero: no moon");
+    CHECK(!MoonFromSceneParams(nullptr, dir), "no buffer: no moon");
+}
+
 /// The quality table (bbport.ini ray_tracing_quality): shadow trace scale, rays, build budget.
 void TestQuality() {
     const auto low = Vulkan::QualityFor(BbSettings::RtLow);
@@ -525,10 +553,14 @@ void TestRenderer() {
     };
     reset_mask();
 
-    // cbLight: one 288-byte LightSetParam set, float4 [0] the world direction to the moon (toward
-    // the camera: the blocker shades the plane's centre); cbSceneParam: 864 bytes.
+    // cbSceneParam (864 bytes): the scene constants, floats 80-82 the world direction to the moon
+    // (toward the camera: the blocker shades the plane's centre). cbLight (288 bytes): a point
+    // light (view-space position and radius), which must not steer the shadows.
     std::vector<float> light_set(72, 0.0f), scene_params(216, 0.0f);
-    light_set[2] = -1.0f;
+    light_set[0] = 30.0f, light_set[1] = -20.0f, light_set[2] = 9.0f, light_set[3] = 60.0f;
+    scene_params[0] = 3000.0f, scene_params[1] = 1.0f / 3000.0f;
+    scene_params[4] = float(W) * 2.0f, scene_params[5] = float(H) * 2.0f;
+    scene_params[82] = -1.0f;
     const std::array<std::pair<u32, const void*>, 2> buffers{
         {{288, light_set.data()}, {864, scene_params.data()}}};
     void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
@@ -956,6 +988,7 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     TestQuality();
+    TestMoonFromScene();
     TestCachePolicy();
     TestLateSkip();
     @autoreleasepool {

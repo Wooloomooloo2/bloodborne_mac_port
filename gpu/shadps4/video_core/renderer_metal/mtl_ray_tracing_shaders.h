@@ -10,6 +10,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include "bbport_rt_support.h"
 #include "common/types.h"
 
@@ -431,6 +432,28 @@ fragment float4 rt_mask(FsOut in [[stage_in]], constant TraceParams& p [[buffer(
     return float4(v, v, v, p.strength * share);
 }
 )MSL";
+
+/// The game's scene constants (cbSceneParam, 864 bytes; CameraMotion::OnConstants reads the
+/// camera from the same buffer): far plane 3000, 1 / far, the render size.
+inline bool IsSceneParams(const float* data) {
+    return data && data[0] == 3000.0f && data[4] >= 64.0f && data[5] >= 64.0f &&
+           std::abs(data[1] * data[0] - 1.0f) <= 1e-3f;
+}
+/// The world direction toward the moon: floats 80-82 of the scene constants (a unit vector,
+/// constant while the camera turns and moves; FINDINGS 2026-12-27 "owner's spot"). False when
+/// `data` is not the scene constants or holds no unit vector there.
+inline bool MoonFromSceneParams(const float* data, std::array<float, 3>& out) {
+    if (!IsSceneParams(data)) {
+        return false;
+    }
+    const float x = data[80], y = data[81], z = data[82];
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (!std::isfinite(len) || std::abs(len - 1.0f) > 0.05f) {
+        return false;
+    }
+    out = {x / len, y / len, z / len};
+    return true;
+}
 
 /// a * b for 3x4 affine matrices (rows [R | t]), as CameraMotion's Multiply.
 inline std::array<float, 12> Multiply3x4(const std::array<float, 12>& a,
