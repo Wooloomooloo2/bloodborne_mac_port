@@ -378,21 +378,26 @@ int main(int argc, char** argv) {
                                                 options:MTLResourceStorageModeShared];
         id<MTLBuffer> soup = [dev newBufferWithLength:triangles * 36
                                               options:MTLResourceStorageModeShared];
-        const GatherParams gp{pos_buf.gpuAddress, 2, triangles, xs, ys, 1.0f, 0};
-
         id<MTLCommandQueue> queue = [dev newCommandQueue];
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> g = [cb computeCommandEncoder];
-        [g useResource:pos_buf usage:MTLResourceUsageRead];
-        [g useResource:idx_buf usage:MTLResourceUsageRead];
-        [g setComputePipelineState:gather];
-        [g setBytes:&gp length:sizeof(gp) atIndex:0];
-        [g setBuffer:rec_buf offset:0 atIndex:1];
-        [g setBuffer:soup offset:0 atIndex:2];
-        [g dispatchThreads:MTLSizeMake(triangles, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [g endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        // The gather into the soup, moved by `to_world` (view -> the structures' space).
+        const auto do_gather = [&](const std::array<float, 12>& to_world) {
+            GatherParams gp{pos_buf.gpuAddress, 2, triangles, xs, ys, 1.0f, 0};
+            gp.to_world = to_world;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> g = [cb computeCommandEncoder];
+            [g useResource:pos_buf usage:MTLResourceUsageRead];
+            [g useResource:idx_buf usage:MTLResourceUsageRead];
+            [g setComputePipelineState:gather];
+            [g setBytes:&gp length:sizeof(gp) atIndex:0];
+            [g setBuffer:rec_buf offset:0 atIndex:1];
+            [g setBuffer:soup offset:0 atIndex:2];
+            [g dispatchThreads:MTLSizeMake(triangles, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [g endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        do_gather(Identity3x4());
 
         // Expected soup: view positions; triangle 2 (restart marker) all NaN.
         const float* out = static_cast<const float*>(soup.contents);
@@ -476,7 +481,7 @@ int main(int argc, char** argv) {
 
         const auto run = [&](u32 mode, bool do_blend,
                              std::array<float, 12> view_now = Identity3x4(), float cone = 0.0f,
-                             u32 rays = 1) {
+                             u32 rays = 1, std::array<float, 12> to_world = Identity3x4()) {
             Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()));
             TraceParams tp{};
             tp.cone = cone;
@@ -493,6 +498,7 @@ int main(int argc, char** argv) {
             tp.scale = 1;
             tp.range = 50.0f;
             tp.bias = 0.02f;
+            tp.to_world = to_world;
             id<MTLCommandBuffer> c = [queue commandBuffer];
             id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
             [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch
@@ -557,6 +563,28 @@ int main(int argc, char** argv) {
               px[0], px[3]);
         [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
         CHECK(px[0] == 255, "composite corner %u, want 255", px[0]);
+
+        // World space (the renderer's default): the soup gathered through a camera-to-world
+        // transform, identity instances, rays moved by the same transform: the same shadow.
+        {
+            const auto to_world = Rigid({0.6f, 0.8f, 0.0f}, 0.7f, {12.0f, -4.0f, 250.0f});
+            do_gather(to_world);
+            const float* ws = static_cast<const float*>(soup.contents);
+            const auto moved = Apply(to_world, {quad[0][0], quad[0][1], quad[0][2]});
+            CHECK(std::fabs(ws[0] - moved[0]) < 1e-3f && std::fabs(ws[1] - moved[1]) < 1e-3f &&
+                      std::fabs(ws[2] - moved[2]) < 1e-3f,
+                  "world gather %g %g %g, want %g %g %g", ws[0], ws[1], ws[2], moved[0], moved[1],
+                  moved[2]);
+            run(2, false, Identity3x4(), 0.0f, 1, to_world);
+            CHECK(ResultAt(result, 32, 32) == 0.0f, "world mode 2 centre %g, want shadowed",
+                  ResultAt(result, 32, 32));
+            CHECK(ResultAt(result, 2, 2) == 1.0f, "world mode 2 corner %g, want lit",
+                  ResultAt(result, 2, 2));
+            run(1, false, Identity3x4(), 0.0f, 1, to_world);
+            const float wc = ResultAt(result, 32, 32);
+            CHECK(std::fabs(wc - std::exp(-5.0f / 50.0f)) < 0.01f, "world mode 1 centre %g", wc);
+            do_gather(Identity3x4());
+        }
 
         // Mode 3 (moon shadow): with no disc it is the hard shadow; with a wide disc and 8 rays
         // the shadow's edge gets a penumbra (values between 0 and 1), the centre stays dark and

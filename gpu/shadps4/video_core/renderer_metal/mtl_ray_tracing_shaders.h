@@ -32,8 +32,11 @@ struct GatherParams {
     u32 triangles;
     float xs, ys, flip_y;
     u32 pad;
+    /// View -> the acceleration structures' space (3x4 rows): the building frame's inverse view
+    /// (world-space BLASes), identity for view-space ones.
+    std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 };
-static_assert(sizeof(GatherParams) == 32);
+static_assert(sizeof(GatherParams) == 80);
 
 struct alignas(16) TraceParams {
     std::array<float, 4> proj;  ///< x scale, y scale, z scale, z offset
@@ -47,8 +50,11 @@ struct alignas(16) TraceParams {
     float cone;       ///< soft shadow: tan of the light disc's angular radius
     float depth_tol;  ///< mask filter: relative view-depth step that ends a surface
     std::array<float, 2> mask_size; ///< mask target pixels (the filter maps them to the scene)
+    /// This frame's view -> the acceleration structures' space (3x4 rows; rays are made in view
+    /// space and moved there): the inverse view for world-space BLASes, identity otherwise.
+    std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 };
-static_assert(sizeof(TraceParams) == 96);
+static_assert(sizeof(TraceParams) == 144);
 
 inline constexpr const char* kSource = R"MSL(
 #include <metal_stdlib>
@@ -67,7 +73,14 @@ struct GatherParams {
     uint draws, triangles;
     float xs, ys, flip_y;
     uint pad;
+    float4 to_world[3];
 };
+static float3 ToWorld(constant float4* m, float3 v) {
+    return float3(dot(m[0].xyz, v) + m[0].w, dot(m[1].xyz, v) + m[1].w, dot(m[2].xyz, v) + m[2].w);
+}
+static float3 DirToWorld(constant float4* m, float3 v) {
+    return float3(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
+}
 struct TraceParams {
     float4 proj;
     float4 light;
@@ -79,6 +92,7 @@ struct TraceParams {
     uint frame, rays;
     float cone, depth_tol;
     float2 mask_size;
+    float4 to_world[3];
 };
 
 // Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
@@ -125,7 +139,7 @@ kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
             if (ok) {
                 const float4 c = p.positions[d.store + inst * d.vertices + uint(slot)];
                 // Clip -> view without the perspective divide: x = xs * vx, y = ys * vy, w = vz.
-                v[k] = float3(c.x / p.xs, p.flip_y * c.y / p.ys, c.w);
+                v[k] = ToWorld(p.to_world, float3(c.x / p.xs, p.flip_y * c.y / p.ys, c.w));
                 ok = all(isfinite(v[k]));
             }
         }
@@ -168,7 +182,9 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
         // Primary ray: grey = exp(-distance / range), -1 = miss.
         const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
         const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        ray r(float3(0.0), normalize(float3(ndc.x / p.proj.x, ndc.y / p.proj.y, 1.0)), 0.0, 1e7);
+        ray r(ToWorld(p.to_world, float3(0.0)),
+              DirToWorld(p.to_world, normalize(float3(ndc.x / p.proj.x, ndc.y / p.proj.y, 1.0))),
+              0.0, 1e7);
         auto hit = isect.intersect(r, accel, 0xffu);
         value = hit.type == intersection_type::triangle ? exp(-hit.distance / p.range) : -1.0;
     } else {
@@ -196,7 +212,8 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
             if (dot(n, L) <= 0.0) {
                 value = 0.0; // facing away from the light
             } else {
-                const float3 origin = pos + n * (p.bias * (1.0 + 0.01 * pos.z));
+                const float3 origin =
+                    ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
                 isect.accept_any_intersection(true);
                 if (p.mode == 3u && p.cone > 0.0) {
                     // Soft: rays spread over the light's disc (Vogel spiral, rotated per pixel
@@ -212,12 +229,12 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                         const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
                         const float angle = (noise + float(i) * 0.381966) * 6.2831853;
                         const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
-                        ray r(origin, dir, 0.0, p.light.w);
+                        ray r(origin, DirToWorld(p.to_world, dir), 0.0, p.light.w);
                         lit += isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
                     }
                     value = lit / float(count);
                 } else {
-                    ray r(origin, L, 0.0, p.light.w);
+                    ray r(origin, DirToWorld(p.to_world, L), 0.0, p.light.w);
                     value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
                 }
             }
@@ -297,6 +314,10 @@ inline std::array<float, 12> Multiply3x4(const std::array<float, 12>& a,
 /// A TLAS instance's transform (BLAS space = the view of the frame that built it, TLAS space =
 /// the current view): view_now * inverse(view_built), as MTLPackedFloat4x3 (four columns of
 /// three floats: the 3x3 part's columns, then the translation).
+inline constexpr std::array<float, 12> IdentityRows() {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+}
+
 inline std::array<float, 12> InstanceTransform(const std::array<float, 12>& view_now,
                                                const std::array<float, 12>& inv_view_built) {
     const auto m = Multiply3x4(view_now, inv_view_built);

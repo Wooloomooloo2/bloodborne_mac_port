@@ -231,7 +231,8 @@ struct RayTracing::Impl {
     struct FrameCounters {
         double built_tris = 0, refit_tris = 0, char_refit_tris = 0, builds = 0, refits = 0,
                misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
-               load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0;
+               load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
+               oversize = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -251,12 +252,13 @@ struct RayTracing::Impl {
                 const auto& c = r.c;
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
                              c.load_frame, c.instances, c.want, c.switches, r.events[0],
-                             r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6);
+                             r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
+                             c.oversize);
             }
             rows.pop_front();
         }
@@ -266,7 +268,12 @@ struct RayTracing::Impl {
     }
     bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
     u64 scratch_bytes = 0, pool_cap = 0;
-    float range = 50.0f, bias = 0.02f, max_dist = 500.0f, flip_y = 1.0f;
+    float range = 50.0f, bias = 0.02f, max_dist = 150.0f, flip_y = 1.0f;
+    /// BB_RT_SPACE: BLASes in world space (default; every instance has the identity transform
+    /// and rays move to world space) or the view space of the frame that built them ("view").
+    bool world = true;
+    u32 oversize_every = 8;  ///< BB_RT_OVERSIZE_EVERY: one build over the budget per N frames
+    u64 last_oversize = 0;
     std::array<float, 3> light{};
     bool light_world = false, light_env = false;
     // Moon shadow (BB_RT_SHADOWS).
@@ -647,7 +654,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "rt_frame,unix_ms,blas_ms,tlas_ms,trace_ms,built_tris,refit_tris,"
                          "char_refit_tris,builds,refits,misses,deferred,nopos,staggered,stale,"
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
-                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit\n");
+                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -684,7 +691,9 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.scale_shadow = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 1), 1u, 4u);
     s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
     s.bias = EnvFloat("BB_RT_BIAS", 0.02f);
-    s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_MAX", 500.0f), 1e-3f);
+    s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
+    s.world = !(Env("BB_RT_SPACE") && std::strcmp(Env("BB_RT_SPACE"), "view") == 0);
+    s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
     s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
     s.rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
     // The moon's disc: 1.5 degrees across by default (angular radius 0.75 degrees).
@@ -841,8 +850,11 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     if (s.budget_ms > 0.0) {
         std::printf("Ray tracing: build/refit budget %.2f ms per frame (characters first; cost = "
                     "k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; "
-                    "BB_RT_BUDGET_MS=0: triangle budgets); motion variants %s\n",
-                    s.budget_ms, s.build_weight,
+                    "BB_RT_BUDGET_MS=0: triangle budgets; one oversized build per %u frames); "
+                    "acceleration structures in %s space, shadow rays %.0f units; motion "
+                    "variants %s\n",
+                    s.budget_ms, s.build_weight, s.oversize_every,
+                    s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
                     std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
                         ? "compiled on first want (BB_RT_WARM=0)"
                         : "warmed in the background, used once ready");
@@ -1260,8 +1272,15 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     const bool timed_budget = s.budget_ms > 0.0;
     const double budget_units = timed_budget ? s.budget_ms / s.k_ms : 0.0;
     double used_units = 0.0;
-    const auto afford = [&](double units) {
+    const auto afford = [&](double units, bool can_oversize = false) {
         if (!timed_budget || load_frame || used_units + units <= budget_units) {
+            return true;
+        }
+        // A build that can never fit (bigger than what is left of any frame's budget) would
+        // never be built: one such build is allowed every oversize_every frames.
+        if (can_oversize && s.oversize_every && s.frame - s.last_oversize >= s.oversize_every) {
+            s.last_oversize = s.frame;
+            s.fc.oversize += 1;
             return true;
         }
         s.fc.over_budget += 1;
@@ -1288,7 +1307,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     };
     // A full build into a new BLAS (replacing the entry's). False: no room, entry unchanged.
     const auto build = [&](Impl::FrameDraw& fd, Impl::Entry& e, bool refittable) {
-        if (!room(fd) || !afford(fd.tris * s.build_weight)) {
+        if (!room(fd) || !afford(fd.tris * s.build_weight, true)) {
             return false;
         }
         MTLPrimitiveAccelerationStructureDescriptor* desc =
@@ -1445,7 +1464,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         if (!e || !e->blas) {
             continue;
         }
-        const auto m = InstanceTransform(view, e->inv_view_built);
+        const auto m = s.world ? InstanceTransform(IdentityRows(), IdentityRows())
+                               : InstanceTransform(view, e->inv_view_built);
         MTLAccelerationStructureInstanceDescriptor d{};
         std::memcpy(&d.transformationMatrix, m.data(), sizeof(m));
         d.options = MTLAccelerationStructureInstanceOptionOpaque;
@@ -1532,6 +1552,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 .ys = s.build_proj[1],
                 .flip_y = s.flip_y,
                 .pad = 0,
+                .to_world = s.world ? inv_view : IdentityRows(),
             },
     };
     scheduler.EndRendering();
@@ -1744,6 +1765,33 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         const u32 size = in.buffers[i].first;
         if (size == 864) {
             scene_params = true;
+            // BB_RT_LOG_LIGHT: once, the cascade block (floats 112-179) to find the game's
+            // shadow range (each cascade's ortho scale: extent = 2 / |row 0|, |row 1|).
+            static bool cascades_logged = false;
+            if (s.log_light && !cascades_logged && in.buffers[i].second) {
+                cascades_logged = true;
+                const float* c = static_cast<const float*>(in.buffers[i].second);
+                std::string line;
+                for (u32 k = 0; k < 4; ++k) {
+                    const float* m = c + 112 + k * 16;
+                    const auto len = [](const float* r) {
+                        return std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                    };
+                    char item[96];
+                    std::snprintf(item, sizeof(item), " [%u] extent %.1f x %.1f (rows) / %.1f x %.1f (cols);",
+                                  k, 2.0f / std::max(len(m), 1e-9f), 2.0f / std::max(len(m + 4), 1e-9f),
+                                  2.0f / std::max(std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]), 1e-9f),
+                                  2.0f / std::max(std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]), 1e-9f));
+                    line += item;
+                }
+                std::string raw;
+                for (u32 k = 112; k < 180; ++k) {
+                    char v[24];
+                    std::snprintf(v, sizeof(v), "%s%g", k == 112 ? "" : ",", c[k]);
+                    raw += v;
+                }
+                std::printf("Ray tracing: cascades:%s raw 112-179: %s\n", line.c_str(), raw.c_str());
+            }
         } else if (size >= 288 && size % 288 == 0 && !sets) {
             sets = in.buffers[i].second;
             sets_size = size;
@@ -1883,6 +1931,7 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         .cone = s.cone,
         .depth_tol = s.depth_tol,
         .mask_size = {float(mw), float(mh)},
+        .to_world = s.world ? in.inv_view : IdentityRows(),
     };
     s.stats.shadow_frames += 1;
     RecordTrace(params, (__bridge void*)depth, (__bridge void*)result, (__bridge void*)mask,
@@ -1940,6 +1989,7 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
         .cone = 0.0f,
         .depth_tol = s.depth_tol,
         .mask_size = {float(width), float(height)},
+        .to_world = s.world ? inv_view : IdentityRows(),
     };
     RecordTrace(params, depth_ptr, (__bridge void*)result, color_ptr, (__bridge void*)composite,
                 false);

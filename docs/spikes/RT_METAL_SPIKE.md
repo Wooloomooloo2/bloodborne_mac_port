@@ -10,7 +10,75 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 6 (current): per-frame CSV, time budget, no RT-triggered compile stalls
+## Iteration 7 (current): world-space structures, shorter shadow rays, oversized builds
+
+**Live result of iteration 6** (traversal, 60 FPS fixed, 1440p MetalFX): frames over 20 ms 202 ->
+176 (baseline 14), compile wait 216 -> 7 ms, `variant_compiles` 0; RT CSV: BLAS avg 0.59 (p95
+1.24), TLAS 0.47, **trace avg 2.09, p95 5.98, max 9.2 ms** (0.5 ms standing). With
+`BB_RT_SHADOW_SCALE=2`: 70 frames over 20 ms, p99 16.81, trace p95 2.09. So while moving the
+trace is the cost.
+
+### 1. World space (`BB_RT_SPACE`, default `world`)
+
+Until now each BLAS was in the view space of the frame that built it and instanced with
+`view_now * inv_view_built`. Standing still those are identities; moving, every instance
+is rotated, so its TLAS box is the rotated BLAS box, loose and overlapping ~300-450 others,
+and the trace walks many of them per ray. That fits "0.5 ms standing, 2-9 ms moving" and trace
+time rising with instance count in the iteration-6 CSV.
+
+Now the gather moves each vertex to world space with the inverse view of the frame whose
+positions it reads (`GatherParams::to_world`); every TLAS instance has the identity transform,
+and the trace makes its rays in view space as before (depth, normal, light) and moves origin and
+direction to world space (`TraceParams::to_world` = this frame's inverse view; the camera check
+measured view * inv_view = I to 1.8e-5). A cached static BLAS stays valid for any camera. Tested:
+`rt-metal-test` gathers through a rotation + translation of 250 units and traces with the same
+transform, and gets the view-space results (hard shadow centre/corner, primary distance).
+`BB_RT_SPACE=view` = the old way, for A/B. Float precision at Bloodborne's world coordinates
+(hundreds of units) is ~1e-4 units, far under the 0.02 ray bias.
+
+### 2. Fewer, shorter rays
+
+- Already skipped without a ray: sky (depth at the far plane) and pixels whose
+  depth-derived normal faces away from the moon (N·L <= 0, written as shadowed).
+- Ray length: new `BB_RT_SHADOW_RAY`, default **150** units (was 500; `BB_RT_SHADOW_MAX` still
+  read). The game's cascade range is not known yet: `BB_RT_LOG_LIGHT=1` now prints once the
+  cbSceneParam cascade block (floats 112-179, four matrices plus floats 176-179, which read "2,
+  8, 15, 0" in the upscaler notes: maybe splits) with each cascade's ortho extent. If the last
+  cascade covers e.g. 100 units, set the ray to about that.
+
+### 3. Merging small static BLASes (not done)
+
+Only if (1)+(2) leave trace p95 above ~1.5 ms. Plan: static entries (hits, no palette) that have
+gone unchanged for N frames (e.g. 120) are grouped by world-space cell (e.g. 32-unit grid on
+their bounds' centres); a cell with more than ~8 small entries gets one BLAS built from their
+soups (one gather pass of the member draws, budgeted like a build); members drop out of the TLAS
+while the chunk is valid; any member rebuilt, evicted or missing invalidates the chunk (members
+return until it is rebuilt). With world space and identity transforms, a chunk needs no transform
+either. Expected effect: instances ~400 -> ~100, tighter top-level tree; cost: memory for
+duplicated geometry while chunks rebuild.
+
+### 4. Budget: big draws never got in
+
+From the iteration-6 traversal CSV (`t6-rt.csv`, split into tenths): `misses` stay at 9-48 a
+frame and `deferred` 4-44 through the whole route, while only 55-75 % of the budget is used. The
+learned `k` is 2.6-4.0 ns per unit (the bench's 1.4 was optimistic), so 1 ms is ~250-290k units =
+~40k built triangles: a bigger draw can never fit and stayed missing (no shadow, positions
+stored every frame for nothing). Now one build over the budget is allowed every
+`BB_RT_OVERSIZE_EVERY` frames (default 8; `0` = never), counted in the new CSV column
+`oversize`. The budget stays 1.0 ms (characters and refits fit in it); an oversized build of a
+100k-triangle draw costs ~2-2.5 ms in its frame, at most every 8 frames.
+
+### Commands
+
+```bash
+P="BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 BB_UPSCALER=metalfx BB_FRAME_STATS=1"
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_LOG_LIGHT=1 BB_RT_CSV=$PWD/out/rt7.csv bash run.sh   # traversal
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt7-view.csv BB_RT_SPACE=view bash run.sh # old space
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt7-500.csv BB_RT_SHADOW_RAY=500 bash run.sh
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt7-noover.csv BB_RT_OVERSIZE_EVERY=0 bash run.sh
+```
+
+## Iteration 6: per-frame CSV, time budget, no RT-triggered compile stalls
 
 **Live result of iteration 5** (1440p MetalFX quality, GPU ms): Central stand baseline 10.68 /
 10.66, `STAGES=0` 11.42 / 11.30 (+0.7), shadows 13.03 / 12.88 (+2.3); Dream stand baseline 10.94 /
@@ -538,12 +606,15 @@ Per frame, only while `BB_RT=1` and the device can trace:
 | `BB_RT_LIGHT_WORLD` | unset | Direction to the light in **world space**; rotated by the game's view matrix each frame (`CameraMotion::CurrentView`). Overrides `BB_RT_LIGHT_DIR`. Axis convention of the game's world unverified (try `0,1,0` first). |
 | `BB_RT_RANGE` | `50` | Distance scale of view 1 (view-space units). |
 | `BB_RT_BIAS` | `0.02` | Shadow-ray origin offset along the estimated normal (grows 1 % per unit of depth). |
-| `BB_RT_SHADOW_MAX` | `500` | Shadow-ray length. |
+| `BB_RT_SHADOW_MAX` | `150` | Shadow-ray length (see `BB_RT_SHADOW_RAY`). |
 | `BB_RT_FLIP_Y` | unset | `1` mirrors the gathered geometry vertically (if view 1 is upside down). |
 | `BB_RT_CSV` | unset | Path: one CSV row per frame (GPU ms per stage, triangles, budget, variant events). |
 | `BB_RT_BUDGET_MS` | `1.0` | Build + refit time budget per frame (`0`: triangle budgets). |
 | `BB_RT_BUILD_WEIGHT` | `6.5` | Cost of a built triangle in refit triangles. |
 | `BB_RT_WARM` | on | `0`: no background compile of motion variants (compiled on first want). |
+| `BB_RT_SPACE` | `world` | `view`: BLASes in the building frame's view space, instanced with view_now * inv_view_built. |
+| `BB_RT_SHADOW_RAY` | `150` | Shadow-ray length (world units; `BB_RT_SHADOW_MAX` is the old name). |
+| `BB_RT_OVERSIZE_EVERY` | `8` | One build over the time budget per N frames (`0`: never). |
 | `BB_RT_PERDRAW` | on | `0`: iteration 4's selection (motion variant on every bone-palette draw, capture frames). |
 | `BB_RT_FOLIAGE_EVERY` | `4` | Refit cadence of non-character changing draws (staggered). |
 | `BB_RT_CLASSIFY` | on | `0`: every single-instance skeleton draw is a character. |
