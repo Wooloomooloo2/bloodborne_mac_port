@@ -256,7 +256,7 @@ struct RayTracing::Impl {
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
                pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0,
                skipped_late = 0, omitted = 0, omitted_tris = 0, watch_tris = 0, unbounded = 0,
-               kept_tris = 0, kept_box_dup = 0, kept_box_dup_tris = 0, cam[3]{}, omitted_cover = 0;
+               kept_tris = 0, kept_box_dup = 0, kept_box_dup_tris = 0, cam[3]{}, omitted_cover = 0, kept_churn = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -284,7 +284,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -294,7 +294,7 @@ struct RayTracing::Impl {
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
                              c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
                              c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded,
-                             c.kept_tris, c.kept_box_dup, c.kept_box_dup_tris, c.cam[0], c.cam[1], c.cam[2], c.omitted_cover);
+                             c.kept_tris, c.kept_box_dup, c.kept_box_dup_tris, c.cam[0], c.cam[1], c.cam[2], c.omitted_cover, c.kept_churn);
             }
             rows.pop_front();
         }
@@ -355,6 +355,7 @@ struct RayTracing::Impl {
         u32 tris = 0;
         bool refittable = false;
         u64 tlas_frame = ~0ull;       ///< the last frame it was a TLAS instance (the cap, CSV)
+        u64 kept_frame = ~0ull;       ///< the last frame it was kept while undrawn (CSV churn)
         u64 distinct_frame = ~0ull;   ///< the persistent scene's last duplicate test of it
         bool distinct = true;         ///< that test's verdict (DistinctKept)
         bool character = false;       ///< drawn last as a character: not kept while off screen
@@ -936,7 +937,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
                          "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late,"
-                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover\n");
+                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover,kept_churn\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -2147,6 +2148,9 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             inst[count++] = d;
             [slot.instanced addObject:e->blas];
             instance_tris += e->tris;
+            // Churn (CSV): kept now but not kept last frame.
+            s.fc.kept_churn += e->kept_frame + 1 != s.frame ? 1 : 0;
+            e->kept_frame = s.frame;
             e->tlas_frame = s.frame;
             ++kept;
         }

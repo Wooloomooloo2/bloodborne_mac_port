@@ -335,9 +335,11 @@ public:
     }
 
     /// The cap's order, a total one: coverage descending, then in the TLAS last frame (stays
-    /// kept while it ties: no churn on a still camera), then nearer, then the draw group. Indices
-    /// of the first `n` (all when there are not more), in that order. The cache's iteration
-    /// order no longer matters when coverages tie (every sweep that passes the camera scores 1).
+    /// kept while it ties: no churn on a still camera), then the draw group, then nearer.
+    /// Indices of the first `n` (all when there are not more), in that order. The cache's
+    /// iteration order no longer matters when coverages tie (every sweep that passes the camera
+    /// scores 1). The group (a hash) comes before the distance: nearest first among the ties kept
+    /// the heaviest buildings and tripled the trace time on the route (fix round 1).
     [[nodiscard]] static std::vector<size_t> ChooseKept(std::span<const RtKeepRank> ranks,
                                                         size_t n) {
         std::vector<size_t> idx(ranks.size());
@@ -353,11 +355,11 @@ public:
             if (x.in_tlas != y.in_tlas) {
                 return x.in_tlas;
             }
-            if (x.distance != y.distance) {
-                return x.distance < y.distance;
-            }
             if (x.group != y.group) {
                 return x.group < y.group;
+            }
+            if (x.distance != y.distance) {
+                return x.distance < y.distance;
             }
             return a < b;
         };

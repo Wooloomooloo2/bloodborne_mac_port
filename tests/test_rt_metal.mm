@@ -847,7 +847,7 @@ void TestCachePolicy() {
         }
     }
     // The cap: at most keep_max kept entries, in a total order (coverage descending, then in the
-    // TLAS last frame, then nearer, then the draw group), so the choice does not depend on the
+    // TLAS last frame, then the draw group, then nearer), so the choice does not depend on the
     // cache's iteration order when coverages tie (many sweeps pass the camera: coverage 1).
     {
         using Vulkan::RtKeepRank;
@@ -871,9 +871,10 @@ void TestCachePolicy() {
             std::sort(g.begin(), g.end());
             return g;
         };
-        // Coverage 1 ties: in the TLAS last frame (3) first, then nearer (5), then group (2 < 4).
-        CHECK((groups_of(ranks, 3) == std::vector<u64>{2, 3, 5}),
-              "ties broken by in-TLAS, distance, group");
+        // Coverage 1 ties: in the TLAS last frame (3) first, then the group (2 < 4 < 5), not the
+        // distance (nearest first kept the heaviest buildings: trace 3x on the route).
+        CHECK((groups_of(ranks, 3) == std::vector<u64>{2, 3, 4}),
+              "ties broken by in-TLAS, then group");
         bool same = true;
         std::vector<RtKeepRank> shuffled = ranks;
         for (int perm = 0; perm < 120; ++perm) {
