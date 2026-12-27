@@ -478,7 +478,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
-            if (per_draw && prepared->key.motion_vectors == 0 && !RayTracing::Unavailable() &&
+            if (per_draw && prepared->key.motion_vectors == 0 && RayTracing::Capturing() &&
                 Shader::MotionVectors::positions_address != 0 &&
                 MotionCapable(liverpool->regs)) {
                 sel.draw_indirect_params = params;
@@ -509,8 +509,8 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return Drawable(EmplaceGraphicsPipeline(sel));
         }
         GraphicsPipeline* baseline = EmplaceGraphicsPipeline(sel);
-        if (!RayTracing::Unavailable()) {
-            WarmVariant(sel.graphics_key); // no variants wanted after a failure
+        if (RayTracing::Capturing()) {
+            WarmVariant(sel.graphics_key); // none before the first turn-on or after a failure
         }
         return Drawable(baseline);
     }

@@ -11,8 +11,9 @@
 // vk_object_motion.h) each get a BLAS in world space, cached by object motion's draw identity
 // and gathered on the GPU from the positions; skinned draws are refit, new ones built within a
 // per-frame GPU time budget (QualityFor). Only draws that need it store positions (a miss, a
-// skinned or changed palette, a refresh). The scene is built and kept current while ray tracing
-// is off, so turning it on is instant (the traced shadow fades in).
+// skinned or changed palette, a refresh). Nothing is captured, allocated or built until the
+// shadows are first turned on this session (Capturing); from then on the scene is built and kept
+// current while they are off, so turning them on again is instant (the traced shadow fades in).
 //
 // While on, at the game's shadowed directional light draw (DDirLightShadowed1, found by its
 // constant buffers) the TLAS is built and the moon's visibility, traced toward the game's own
@@ -55,6 +56,10 @@ public:
     /// Disable ran (or creation failed on a supported GPU): off for the rest of the session and
     /// turning it on is refused; F10 and the overlay show "unavailable".
     [[nodiscard]] static bool Unavailable() noexcept;
+    /// Active() and the shadows were on once this session: the scene is captured and built
+    /// (also while off). Before that nothing is captured, allocated or built, and the pipeline
+    /// cache warms no motion variants.
+    [[nodiscard]] static bool Capturing() noexcept;
     /// The instance while Active(), for the upscaler's hook; else null.
     static RayTracing* Instance() noexcept;
 
@@ -119,6 +124,8 @@ public:
         u64 refits{};  ///< BLAS refits recorded
         u64 traces{};  ///< trace dispatches (moon shadow or debug view)
         u32 cached{};  ///< BLAS cache entries now
+        u64 pool_bytes{};      ///< BLAS pool bytes now
+        u64 allocated_bytes{}; ///< soup, scratch, records, instances and TLAS (0 until first on)
     };
     [[nodiscard]] Counters GetCounters() const noexcept;
 
@@ -180,6 +187,8 @@ public:
                const std::array<float, 2>& jitter);
 
 private:
+    /// The buffers and the TLAS, at the first turn-on. Null, or the failure (for Disable).
+    const char* Allocate();
     /// This frame's cache decisions, BLAS builds/refits and TLAS (once a frame). True when the
     /// TLAS has instances.
     bool Build(const std::array<float, 12>& view, const std::array<float, 12>& inv_view);

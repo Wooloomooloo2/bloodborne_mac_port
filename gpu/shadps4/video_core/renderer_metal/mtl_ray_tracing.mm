@@ -49,6 +49,8 @@ namespace {
 
 std::atomic<bool> g_created{false};     ///< created this session (pipeline-side flags)
 std::atomic<bool> g_unavailable{false}; ///< Disable ran: off for the rest of the session
+std::atomic<bool> g_warm{false};        ///< the shadows were on once: the scene is captured
+std::atomic<bool> g_raised{false};      ///< object motion's raised capacities (started on)
 std::atomic<RayTracing*> g_instance{nullptr};
 std::atomic<bool> g_capture_all{false};
 std::atomic<float> g_cost_ms{0.0f};     ///< RayTracing::LastCostMs
@@ -309,7 +311,11 @@ struct RayTracing::Impl {
     u64 total_builds = 0, total_refits = 0, total_traces = 0;
     std::array<float, 30> cost{};
     u32 cost_count = 0, cost_next = 0;
-    bool shadows_logged = false, live_seen = false;
+    bool shadows_logged = false;
+    /// The shadows were on once this session: buffers allocated (Allocate), the scene captured
+    /// and built from then on, also while off. Before that nothing is captured or allocated.
+    bool warm = false;
+    u64 allocated_bytes = 0; ///< soup, scratch, records, instances, TLAS (Allocate)
 
     // The cache.
     struct Entry {
@@ -646,6 +652,10 @@ bool RayTracing::WantsVariant(u64 vs, u64 index_base, u32 index_count, u32 insta
     return set && set->contains(VariantId(vs, index_base, index_count, instances));
 }
 
+bool RayTracing::Capturing() noexcept {
+    return Active() && g_warm.load(std::memory_order_relaxed);
+}
+
 bool RayTracing::CaptureAll() noexcept {
     return Active() && g_capture_all.load(std::memory_order_relaxed);
 }
@@ -676,7 +686,9 @@ RayTracing::Counters RayTracing::GetCounters() const noexcept {
     return {.builds = impl->total_builds,
             .refits = impl->total_refits,
             .traces = impl->total_traces,
-            .cached = u32(impl->cache.size())};
+            .cached = u32(impl->cache.size()),
+            .pool_bytes = impl->pool_bytes,
+            .allocated_bytes = impl->allocated_bytes};
 }
 
 static bool DefaultCapacities() {
@@ -685,12 +697,14 @@ static bool DefaultCapacities() {
 }
 
 u32 RayTracing::PositionsPerFrame(u32 normal) {
-    return Active() && !DefaultCapacities() ? std::max(normal, EnvU32("BB_RT_POSITIONS", 8u << 20))
-                                            : normal;
+    return Active() && g_raised.load() && !DefaultCapacities()
+               ? std::max(normal, EnvU32("BB_RT_POSITIONS", 8u << 20))
+               : normal;
 }
 
 u32 RayTracing::ParamsPerFrame(u32 normal) {
-    return Active() && !DefaultCapacities() ? std::max(normal, 32768u) : normal;
+    return Active() && g_raised.load() && !DefaultCapacities() ? std::max(normal, 32768u)
+                                                               : normal;
 }
 
 RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
@@ -810,8 +824,6 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.mask_override = Env("BB_RT_SHADOW_MASK") ? s32(EnvU32("BB_RT_SHADOW_MASK", 0)) : -1;
     s.log_light = EnvOn("BB_RT_LOG_LIGHT");
 
-    MTLInstanceAccelerationStructureDescriptor* tdesc = nil;
-    MTLAccelerationStructureSizes tsizes{};
     @autoreleasepool {
         MTLCompileOptions* options = [MTLCompileOptions new];
         options.languageVersion = MTLLanguageVersion3_1;
@@ -842,70 +854,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
             return;
         }
 
-        const MTLResourceOptions private_tracked =
-            MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
-        const MTLResourceOptions shared_wc = MTLResourceStorageModeShared |
-                                             MTLResourceCPUCacheModeWriteCombined |
-                                             MTLResourceHazardTrackingModeTracked;
-        s.soup = [s.dev newBufferWithLength:u64(s.capacity) * 36 options:private_tracked];
-        s.scratch = [s.dev newBufferWithLength:s.scratch_bytes options:private_tracked];
-        s.records = [s.dev newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxDraws * sizeof(RtDraw)
-                                       options:shared_wc];
-        s.instances = [s.dev
-            newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxInstances *
-                                sizeof(MTLAccelerationStructureInstanceDescriptor)
-                        options:shared_wc];
-        s.fence = [s.dev newFence];
-        if (!s.soup || !s.scratch || !s.records || !s.instances || !s.fence) {
-            fail("buffer allocation failed");
-            return;
-        }
-        s.soup.label = @"RtSoup";
-        s.scratch.label = @"RtBlasScratch";
-        s.records.label = @"RtDraws";
-        s.instances.label = @"RtInstances";
-        s.records_mapped = static_cast<RtDraw*>(s.records.contents);
-        s.instances_mapped =
-            static_cast<MTLAccelerationStructureInstanceDescriptor*>(s.instances.contents);
-        for (auto& slot : s.slots) {
-            slot.instanced = [NSMutableArray array];
-        }
-
-        // The TLAS, sized once for MaxInstances, rebuilt every frame.
-        tdesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
-        tdesc.instanceCount = Impl::MaxInstances;
-        tdesc.instancedAccelerationStructures = @[];
-        tdesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
-        tdesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-        tsizes = [s.dev accelerationStructureSizesWithDescriptor:tdesc];
-        s.tlas = [s.dev newAccelerationStructureWithSize:tsizes.accelerationStructureSize];
-        s.tlas_scratch = [s.dev newBufferWithLength:std::max<u64>(tsizes.buildScratchBufferSize, 16)
-                                            options:private_tracked];
-        if (!s.tlas || !s.tlas_scratch) {
-            fail("TLAS allocation failed");
-            return;
-        }
-        s.tlas.label = @"RtTLAS";
-
-        if (!EnvOff("BB_RT_TIMING")) {
-            s.timestamps = std::make_unique<Metal::TimestampBuffer>(
-                device, std::max<u32>(512, Impl::TimingSlots * Impl::SamplesPerFrame));
-            if (!s.timestamps->Valid() ||
-                s.timestamps->Count() < Impl::TimingSlots * Impl::SamplesPerFrame) {
-                std::printf("Ray tracing: GPU timestamps unavailable, no timings\n");
-                s.timestamps.reset();
-            }
-        }
-        Metal::TimestampBuffer::Correlate(device, s.corr_cpu, s.corr_gpu);
-        s.last_log = std::chrono::steady_clock::now();
     }
     enabled = true;
-    g_capture_all.store(s.capture < 2);
     g_instance.store(this);
     g_created.store(true);
+    g_raised.store(start); // object motion's raised capacities only when starting on
     settings.rt_live = start;
     s.shadows_logged = start;
-    s.live_seen = start;
 
     static constexpr const char* support_names[] = {"unsupported", "offered", "recommended"};
     std::printf("Ray tracing: %s (%s%s): shadows %s at start (ray_tracing=%s), quality %s; "
@@ -916,16 +871,15 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 : start_choice == BbSettings::RtOff ? "off"
                                                     : "auto",
                 QualityNames[s.quality]);
-    std::printf("Ray tracing: capture %s%s; timing %s; BLAS cache: pool %llu MB, eviction after "
-                "%u frames; soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (%.1f MB); "
-                "debug view %u\n",
+    std::printf("Ray tracing: capture %s%s; BLAS cache: pool %llu MB, eviction after %u frames; "
+                "soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (allocated, and the "
+                "scene captured, from the first time the shadows are on); debug view %u\n",
                 s.capture == 0   ? "every draw every frame"
                 : s.capture == 1 ? "on demand, motion variants always"
                                  : "on demand",
-                s.capture_every ? " + periodic" : "", s.timestamps ? "on" : "off",
-                (unsigned long long)(s.pool_cap >> 20), s.evict_frames, s.capacity,
-                s.capacity * 36.0 / 1048576.0, (unsigned long long)(s.scratch_bytes >> 20),
-                Impl::MaxInstances, tsizes.accelerationStructureSize / 1048576.0, s.mode);
+                s.capture_every ? " + periodic" : "", (unsigned long long)(s.pool_cap >> 20),
+                s.evict_frames, s.capacity, s.capacity * 36.0 / 1048576.0,
+                (unsigned long long)(s.scratch_bytes >> 20), Impl::MaxInstances, s.mode);
     std::printf("Ray tracing: moon shadow from the game's cbLight (%.2f degree disc, %s strength "
                 "%.2f, filter depth step %.3f); shadow rays %.0f units near, x%.2f of the view "
                 "depth up to %.0f far, bias %.3f\n",
@@ -1005,7 +959,77 @@ void RayTracing::Disable(const char* reason) {
         s.tlas_scratch = nil;
         s.shadow_result = {};
         s.debug_result = {};
+        s.allocated_bytes = 0;
     }
+}
+
+const char* RayTracing::Allocate() {
+    Impl& s = *impl;
+    @autoreleasepool {
+        const MTLResourceOptions private_tracked =
+            MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+        const MTLResourceOptions shared_wc = MTLResourceStorageModeShared |
+                                             MTLResourceCPUCacheModeWriteCombined |
+                                             MTLResourceHazardTrackingModeTracked;
+        s.soup = [s.dev newBufferWithLength:u64(s.capacity) * 36 options:private_tracked];
+        s.scratch = [s.dev newBufferWithLength:s.scratch_bytes options:private_tracked];
+        s.records = [s.dev newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxDraws * sizeof(RtDraw)
+                                       options:shared_wc];
+        s.instances = [s.dev
+            newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxInstances *
+                                sizeof(MTLAccelerationStructureInstanceDescriptor)
+                        options:shared_wc];
+        s.fence = [s.dev newFence];
+        if (!s.soup || !s.scratch || !s.records || !s.instances || !s.fence) {
+            return "buffer allocation failed";
+        }
+        s.soup.label = @"RtSoup";
+        s.scratch.label = @"RtBlasScratch";
+        s.records.label = @"RtDraws";
+        s.instances.label = @"RtInstances";
+        s.records_mapped = static_cast<RtDraw*>(s.records.contents);
+        s.instances_mapped =
+            static_cast<MTLAccelerationStructureInstanceDescriptor*>(s.instances.contents);
+        for (auto& slot : s.slots) {
+            slot.instanced = [NSMutableArray array];
+        }
+
+        // The TLAS, sized once for MaxInstances, rebuilt every frame.
+        MTLInstanceAccelerationStructureDescriptor* tdesc =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        tdesc.instanceCount = Impl::MaxInstances;
+        tdesc.instancedAccelerationStructures = @[];
+        tdesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        tdesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+        const MTLAccelerationStructureSizes tsizes =
+            [s.dev accelerationStructureSizesWithDescriptor:tdesc];
+        s.tlas = [s.dev newAccelerationStructureWithSize:tsizes.accelerationStructureSize];
+        s.tlas_scratch = [s.dev newBufferWithLength:std::max<u64>(tsizes.buildScratchBufferSize, 16)
+                                            options:private_tracked];
+        if (!s.tlas || !s.tlas_scratch) {
+            return "TLAS allocation failed";
+        }
+        s.tlas.label = @"RtTLAS";
+
+        if (!EnvOff("BB_RT_TIMING")) {
+            s.timestamps = std::make_unique<Metal::TimestampBuffer>(
+                device, std::max<u32>(512, Impl::TimingSlots * Impl::SamplesPerFrame));
+            if (!s.timestamps->Valid() ||
+                s.timestamps->Count() < Impl::TimingSlots * Impl::SamplesPerFrame) {
+                std::printf("Ray tracing: GPU timestamps unavailable, no timings\n");
+                s.timestamps.reset();
+            }
+        }
+        Metal::TimestampBuffer::Correlate(device, s.corr_cpu, s.corr_gpu);
+        s.last_log = std::chrono::steady_clock::now();
+        s.allocated_bytes = u64(s.soup.length) + s.scratch.length + s.records.length +
+                            s.instances.length + s.tlas.size + s.tlas_scratch.length;
+        std::printf("Ray tracing: first on: %.0f MB allocated (TLAS %.1f MB), capturing the scene; "
+                    "timing %s\n",
+                    s.allocated_bytes / 1048576.0, tsizes.accelerationStructureSize / 1048576.0,
+                    s.timestamps ? "on" : "off");
+    }
+    return nullptr;
 }
 
 void RayTracing::OnFrameStart() {
@@ -1013,6 +1037,20 @@ void RayTracing::OnFrameStart() {
         return;
     }
     Impl& s = *impl;
+    if (!s.warm) {
+        // Nothing is captured, allocated or built until the shadows are first turned on
+        // (ray_tracing=off, or auto on a smaller chip, costs nothing until F10).
+        if (!ShadowsOn()) {
+            return;
+        }
+        if (const char* reason = Allocate()) {
+            Disable(reason);
+            return;
+        }
+        s.warm = true;
+        g_warm.store(true);
+        g_capture_all.store(s.capture < 2);
+    }
     // The finished frame's CSV row (GPU times filled when its timestamps resolve).
     {
         Impl::Row row{};
@@ -1222,7 +1260,7 @@ void RayTracing::OnFrameStart() {
 }
 
 bool RayTracing::AddDraw(const DrawInput& in) {
-    if (!enabled) {
+    if (!enabled || !impl->warm) {
         return false;
     }
     Impl& s = *impl;
@@ -1331,7 +1369,7 @@ bool RayTracing::AddDraw(const DrawInput& in) {
 }
 
 void RayTracing::SetPositions(const u32* p) {
-    if (!enabled || impl->draws.empty() || impl->built) {
+    if (!enabled || !impl->warm || impl->draws.empty() || impl->built) {
         return;
     }
     Impl::FrameDraw& fd = impl->draws.back();
@@ -1348,7 +1386,7 @@ void RayTracing::SetPositions(const u32* p) {
 }
 
 void RayTracing::NoteGBufferTarget(void* texture) {
-    if (!enabled || !texture) {
+    if (!enabled || !impl->warm || !texture) {
         return;
     }
     auto& t = impl->gbuffer_targets;
@@ -1919,7 +1957,7 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
 }
 
 void RayTracing::OnLightDraw(const LightDraw& in) {
-    if (!enabled) {
+    if (!enabled || !impl->warm) {
         return;
     }
     Impl& s = *impl;
@@ -2114,7 +2152,7 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
 void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
                        const std::array<float, 4>& proj, const std::array<float, 12>& view,
                        const std::array<float, 12>& inv_view, const std::array<float, 2>& jitter) {
-    if (!enabled || impl->traced_debug || !depth_ptr || !width || !height) {
+    if (!enabled || !impl->warm || impl->traced_debug || !depth_ptr || !width || !height) {
         return;
     }
     Impl& s = *impl;

@@ -12,8 +12,9 @@
 //       -framework Metal -framework Foundation -o out/rt-metal-test && out/rt-metal-test
 //
 // Built with BB_RT_RENDERER_TEST (CMake target rt-renderer-test, linked with libbbgpu) it also
-// drives the renderer's Vulkan::RayTracing through a Metal::Device and Scheduler: the live
-// on/off (rt_live) keeps the scene built while off, writes nothing into the mask while off,
+// drives the renderer's Vulkan::RayTracing through a Metal::Device and Scheduler: nothing is
+// captured or allocated before the first turn-on; after it the live on/off (rt_live) keeps the
+// scene built while off, writes nothing into the mask while off,
 // traces again without a rebuild when turned back on, and Disable blocks it for the session.
 
 #import <Metal/Metal.h>
@@ -296,36 +297,57 @@ void TestRenderer() {
         scheduler.Finish();
     };
 
-    // Off: the scene is built (the new draw too), nothing traced, the mask untouched.
-    frame(false);
-    auto c = rt.GetCounters();
-    CHECK(c.cached == 1 && c.builds == 1, "off, frame 1: cached %u builds %llu, want 1 1",
-          c.cached, (unsigned long long)c.builds);
-    CHECK(c.traces == 0, "off: %llu traces, want none", (unsigned long long)c.traces);
+    // Never on yet: nothing captured, allocated or built (ray_tracing=off costs nothing).
     frame(true);
-    c = rt.GetCounters();
-    CHECK(c.cached == 2 && c.builds == 2, "off, frame 2 (new draw): cached %u builds %llu, want 2 2",
-          c.cached, (unsigned long long)c.builds);
-    CHECK(c.traces == 0, "off: %llu traces, want none", (unsigned long long)c.traces);
-    CHECK(mask_changed() == 0, "off: %u mask pixels written, want none", mask_changed());
+    frame(true);
+    auto c = rt.GetCounters();
+    CHECK(c.builds == 0 && c.cached == 0 && c.traces == 0,
+          "never on: builds %llu cached %u traces %llu, want 0 0 0", (unsigned long long)c.builds,
+          c.cached, (unsigned long long)c.traces);
+    CHECK(c.pool_bytes == 0 && c.allocated_bytes == 0, "never on: pool %llu, buffers %llu bytes",
+          (unsigned long long)c.pool_bytes, (unsigned long long)c.allocated_bytes);
+    CHECK(!RayTracing::Capturing(), "never on: not capturing");
+    CHECK(mask_changed() == 0, "never on: %u mask pixels written", mask_changed());
 
-    // On: traced on the next frame, from the cached scene (no build).
+    // First on: buffers allocated, the draw built and traced in the same frame.
     RayTracing::SetShadows(true);
     CHECK(RayTracing::ShadowsOn() && settings.rt_live, "SetShadows(true) sets rt_live");
-    frame(true);
+    frame(false);
     c = rt.GetCounters();
-    CHECK(c.traces == 1, "on: %llu traces, want 1", (unsigned long long)c.traces);
-    CHECK(c.cached == 2 && c.builds == 2, "on: cached %u builds %llu, want 2 2 (no rebuild)",
-          c.cached, (unsigned long long)c.builds);
-    CHECK(mask_changed() > 0, "on: the traced shadow reaches the mask");
+    CHECK(RayTracing::Capturing() && c.allocated_bytes > 0 && c.pool_bytes > 0,
+          "first on: capturing, buffers %llu, pool %llu", (unsigned long long)c.allocated_bytes,
+          (unsigned long long)c.pool_bytes);
+    CHECK(c.cached == 1 && c.builds == 1 && c.traces == 1,
+          "first on: cached %u builds %llu traces %llu, want 1 1 1", c.cached,
+          (unsigned long long)c.builds, (unsigned long long)c.traces);
+    CHECK(mask_changed() > 0, "first on: the traced shadow reaches the mask");
 
-    // Off again (F10): the mask stays the game's.
+    // Off after that: still built (a new draw too), nothing traced, the mask untouched.
     RayTracing::ToggleShadows();
     CHECK(!RayTracing::ShadowsOn() && !settings.rt_live, "ToggleShadows turns it off");
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    CHECK(c.traces == 1 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    CHECK(c.cached == 2 && c.builds == 2, "off (new draw): cached %u builds %llu, want 2 2",
+          c.cached, (unsigned long long)c.builds);
+    CHECK(c.traces == 1, "off: %llu traces, want 1", (unsigned long long)c.traces);
+    CHECK(mask_changed() == 0, "off: %u mask pixels written, want none", mask_changed());
+
+    // On again: traced on the next frame from the cached scene (no rebuild).
+    RayTracing::SetShadows(true);
+    frame(true);
+    c = rt.GetCounters();
+    CHECK(c.traces == 2, "on again: %llu traces, want 2", (unsigned long long)c.traces);
+    CHECK(c.cached == 2 && c.builds == 2, "on again: cached %u builds %llu, want 2 2 (no rebuild)",
+          c.cached, (unsigned long long)c.builds);
+    CHECK(mask_changed() > 0, "on again: the traced shadow reaches the mask");
+
+    // Off again (F10): the mask stays the game's.
+    RayTracing::ToggleShadows();
+    reset_mask();
+    frame(true);
+    c = rt.GetCounters();
+    CHECK(c.traces == 2 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
@@ -347,7 +369,7 @@ void TestRenderer() {
     RayTracing::ToggleShadows();
     CHECK(!settings.rt_live, "unavailable: SetShadows/ToggleShadows refused");
     frame(true);
-    CHECK(rt.GetCounters().traces == 1, "unavailable: no trace");
+    CHECK(rt.GetCounters().traces == 2, "unavailable: no trace");
     std::printf("rt-renderer-test: renderer cases done\n");
 }
 #endif
