@@ -71,6 +71,14 @@ struct RtBounds {
     static constexpr RtBounds Empty() noexcept {
         return {{~0u, ~0u, ~0u}, {0u, 0u, 0u}};
     }
+    static u32 Encode(float f) noexcept {
+        const u32 u = std::bit_cast<u32>(f);
+        return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    }
+    static RtBounds FromBox(const std::array<float, 3>& min, const std::array<float, 3>& max) noexcept {
+        return {{Encode(min[0]), Encode(min[1]), Encode(min[2])},
+                {Encode(max[0]), Encode(max[1]), Encode(max[2])}};
+    }
     static float Decode(u32 k) noexcept {
         return std::bit_cast<float>((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
     }

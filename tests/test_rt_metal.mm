@@ -193,9 +193,15 @@ void TestCachePolicy() {
 
     RtCachePolicy p(100 * MiB, 200.0f, 1800);
     p.BeginFrame(1000);
-    const auto entry = [](u64 last, float dist, bool skinned = false, u64 bytes = MiB) {
-        return RtCacheEntryInfo{bytes, last, dist, skinned, last == 1000};
+    const auto entry = [](u64 last, float dist, bool skinned = false, u64 bytes = MiB,
+                          bool shadows_view = true) {
+        return RtCacheEntryInfo{bytes, last, dist, skinned, last == 1000, shadows_view};
     };
+    // Kept only when its shadow can reach the view; still cached (it may cast into the view
+    // again after a turn).
+    CHECK(!p.KeepInTlas(entry(400, 150.0f, false, MiB, false)) &&
+              !p.Expired(entry(400, 150.0f, false, MiB, false)),
+          "static at 150 whose shadow misses the view: not kept, not expired");
     // A static entry 150 units away, not drawn for 600 frames: kept. 250 away: not.
     CHECK(p.KeepInTlas(entry(400, 150.0f)), "static at 150, idle 600: kept");
     CHECK(!p.KeepInTlas(entry(400, 250.0f)), "static at 250: not kept");
@@ -205,8 +211,8 @@ void TestCachePolicy() {
     {
         RtCachePolicy q(100 * MiB, 200.0f, 1800);
         q.BeginFrame(5000);
-        const RtCacheEntryInfo idle{MiB, 5000 - 1801, 10.0f, false, false};
-        const RtCacheEntryInfo held{MiB, 5000 - 1800, 10.0f, false, false};
+        const RtCacheEntryInfo idle{MiB, 5000 - 1801, 10.0f, false, false, true};
+        const RtCacheEntryInfo held{MiB, 5000 - 1800, 10.0f, false, false, true};
         CHECK(!q.KeepInTlas(idle) && q.Expired(idle), "idle past 1800 frames: not kept, expired");
         CHECK(q.KeepInTlas(held), "idle 1800 frames: still kept");
     }
@@ -252,8 +258,8 @@ void TestCachePolicy() {
         }
     }
     p.BeginFrame(1001);
-    const RtCacheEntryInfo fresh{MiB, 1001, 30.0f, false, true};
-    const RtCacheEntryInfo new_area_undrawn{MiB, 1000, 30.0f, false, false}; // drawn at the change
+    const RtCacheEntryInfo fresh{MiB, 1001, 30.0f, false, true, true};
+    const RtCacheEntryInfo new_area_undrawn{MiB, 1000, 30.0f, false, false, true}; // drawn at the change
     std::vector<RtCacheEntryInfo> after{fresh, new_area_undrawn};
     for (auto e : pool) {
         e.drawn_this_frame = false;
@@ -268,6 +274,41 @@ void TestCachePolicy() {
         CHECK(!p.KeepInTlas(after[i]), "old-area entry %zu not kept", i);
         CHECK(p.Expired(after[i]) == (1001 - after[i].last_used_frame > 120),
               "old-area entry %zu expires after 120 idle frames", i);
+    }
+
+    // Can its shadow reach the view? Camera at the origin looking down +z (90 degrees: xs = ys =
+    // 1); the box swept away from the moon by 400 units against the 6 frustum planes.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        float planes[6][4];
+        const std::array<float, 12> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        Vulkan::RtFrustumPlanes(view, 1.0f, 1.0f, planes);
+        const RtBounds behind = RtBounds::FromBox({-1, -1, -20}, {1, 1, -10});
+        const float moon_behind[3] = {0, 0, -1}, moon_ahead[3] = {0, 0, 1};
+        CHECK(RtCachePolicy::CanShadowView(behind, moon_behind, 400.0f, planes),
+              "box behind the camera, moon behind it: its shadow falls forward into the view");
+        CHECK(!RtCachePolicy::CanShadowView(behind, moon_ahead, 400.0f, planes),
+              "box behind the camera, moon ahead: its shadow falls behind the camera");
+        const RtBounds side = RtBounds::FromBox({1000, -1, 50}, {1010, 1, 60});
+        CHECK(!RtCachePolicy::CanShadowView(side, moon_behind, 400.0f, planes),
+              "box far to the side: the swept volume misses the frustum");
+        const RtBounds ahead = RtBounds::FromBox({-1, -1, 10}, {1, 1, 12});
+        CHECK(RtCachePolicy::CanShadowView(ahead, moon_ahead, 400.0f, planes),
+              "box in view: kept whatever the sweep");
+        const float no_moon[3] = {0, 0, 0};
+        CHECK(!RtCachePolicy::CanShadowView(behind, no_moon, 400.0f, planes),
+              "no moon direction: not kept");
+        // The planes are in world space: camera moved to z = 100 and turned around (looking
+        // down -z). The box at z 110..120 is behind it; the moon at +z (toward the box's back)
+        // casts its shadow toward -z, into the view.
+        const std::array<float, 12> turned{-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 100};
+        Vulkan::RtFrustumPlanes(turned, 1.0f, 1.0f, planes);
+        const RtBounds back = RtBounds::FromBox({-1, -1, 110}, {1, 1, 120});
+        const float moon_plus_z[3] = {0, 0, 1}, moon_minus_z[3] = {0, 0, -1};
+        CHECK(RtCachePolicy::CanShadowView(back, moon_plus_z, 400.0f, planes),
+              "turned camera: shadow forward into the view");
+        CHECK(!RtCachePolicy::CanShadowView(back, moon_minus_z, 400.0f, planes),
+              "turned camera: shadow away from the view");
     }
 }
 

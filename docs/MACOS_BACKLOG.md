@@ -880,8 +880,8 @@ Each item: what was done for now, what the refinement is, and where it lives.
   static entries within 200 units for 30 s stay in the TLAS (`mtl_rt_cache_policy.h`): ~1,040 kept
   instances on average on the traversal route (1,460 in the TLAS against 430 before), TLAS build
   0.49 → 0.76 ms, trace 0.63 → 0.94 ms (p95 1.40 → 2.38), GPU p95 12.0 → 14.0 ms (spike doc
-  "Persistent scene"). Ideas: keep only entries whose shadow can reach the view (the moon
-  direction from the view frustum), merge kept statics into fewer instances (one BLAS per area
+  "Persistent scene"). Keeping only entries whose shadow can reach the view (done, t5b) cut the
+  kept instances ~40% but not the trace cost. Ideas: merge kept statics into fewer instances (one BLAS per area
   chunk), refit the TLAS instead of rebuilding it, or tune `BB_RT_KEEP_RADIUS` /
   `BB_RT_KEEP_FRAMES` with alternating A/Bs.
 

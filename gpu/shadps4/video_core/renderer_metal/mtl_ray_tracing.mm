@@ -331,15 +331,21 @@ struct RayTracing::Impl {
         u32 tris = 0;
         bool refittable = false;
         bool character = false;       ///< drawn last as a character: not kept while off screen
-        bool has_bounds = false;      ///< centre read back from a gather
-        u64 bounds_frame = 0;         ///< the frame of the gather that gave the centre
-        std::array<float, 3> centre{}; ///< world-space bounds centre
+        bool has_bounds = false;      ///< box read back from a gather
+        u64 bounds_frame = 0;         ///< the frame of the gather that gave the box
+        RtBounds box = RtBounds::Empty(); ///< world-space bounds
     };
     std::unordered_map<DrawKey, Entry, DrawKeyHash> cache;
     // The persistent scene (mtl_rt_cache_policy.h): undrawn static entries near the camera stay
     // in the TLAS; eviction by area, distance and age.
     RtCachePolicy policy{0, RtCachePolicy::DefaultKeepRadius, RtCachePolicy::DefaultIdleFrames};
+    float policy_radius = RtCachePolicy::DefaultKeepRadius; ///< skip the frustum test beyond it
     std::array<float, 3> cam_pos{}; ///< the camera in world space (the last Build's inv_view)
+    // CanShadowView inputs of the last Build: frustum planes, direction toward the moon (zero:
+    // no moon seen lately, nothing off screen is kept), sweep length.
+    float planes[6][4]{};
+    float shadow_light[3]{};
+    float shadow_len = 400.0f;
     u64 phys_bytes = 0;
     bool cap_from_env = false;
     u32 no_draw_frames = 0;         ///< consecutive frames without G-buffer draws
@@ -349,12 +355,20 @@ struct RayTracing::Impl {
     u32 last_instances = 0, last_kept = 0;
     RtCacheEntryInfo Info(const Entry& e) const {
         float distance = INFINITY;
+        bool shadows_view = false;
         if (e.has_bounds) {
-            const float dx = e.centre[0] - cam_pos[0], dy = e.centre[1] - cam_pos[1],
-                        dz = e.centre[2] - cam_pos[2];
-            distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            // To the nearest point of the box (0 inside it).
+            const auto lo = e.box.Min(), hi = e.box.Max();
+            float d2 = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float d = std::max({lo[c] - cam_pos[c], 0.0f, cam_pos[c] - hi[c]});
+                d2 += d * d;
+            }
+            distance = std::sqrt(d2);
+            shadows_view = e.last_used < frame && distance <= policy_radius &&
+                           RtCachePolicy::CanShadowView(e.box, shadow_light, shadow_len, planes);
         }
-        return {e.bytes, e.last_used, distance, e.character, e.last_used == frame};
+        return {e.bytes, e.last_used, distance, e.character, e.last_used == frame, shadows_view};
     }
     void AreaChange() {
         policy.OnAreaChange();
@@ -551,9 +565,10 @@ struct RayTracing::Impl {
             if (it == cache.end() || !b.Valid() || it->second.bounds_frame > slot.frame) {
                 continue;
             }
-            const auto c = b.Centre();
-            if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
-                it->second.centre = c;
+            const auto lo = b.Min(), hi = b.Max();
+            if (std::isfinite(lo[0]) && std::isfinite(lo[1]) && std::isfinite(lo[2]) &&
+                std::isfinite(hi[0]) && std::isfinite(hi[1]) && std::isfinite(hi[2])) {
+                it->second.box = b;
                 it->second.has_bounds = true;
                 it->second.bounds_frame = slot.frame;
             }
@@ -826,9 +841,10 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.cap_from_env = Env("BB_RT_BLAS_MB") != nullptr;
     s.pool_cap = s.cap_from_env ? u64(std::max(EnvU32("BB_RT_BLAS_MB", 768), 64u)) << 20
                                 : RtPoolCap(s.phys_bytes);
-    s.policy = RtCachePolicy(
-        s.pool_cap, std::max(EnvFloat("BB_RT_KEEP_RADIUS", RtCachePolicy::DefaultKeepRadius), 0.0f),
-        EnvU32("BB_RT_KEEP_FRAMES", RtCachePolicy::DefaultIdleFrames), s.evict_frames);
+    s.policy_radius = std::max(EnvFloat("BB_RT_KEEP_RADIUS", RtCachePolicy::DefaultKeepRadius), 0.0f);
+    s.policy = RtCachePolicy(s.pool_cap, s.policy_radius,
+                             EnvU32("BB_RT_KEEP_FRAMES", RtCachePolicy::DefaultIdleFrames),
+                             s.evict_frames);
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
     s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
     s.classify = !EnvOff("BB_RT_CLASSIFY");
@@ -953,7 +969,8 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                                                     : "auto",
                 QualityNames[s.quality]);
     std::printf("Ray tracing: capture %s%s; BLAS cache: pool cap %llu MB (%s), undrawn static "
-                "entries kept in the TLAS within %.0f units for %u frames, others evicted after "
+                "entries kept in the TLAS within %.0f units for %u frames when their shadow can "
+                "reach the view, others evicted after "
                 "%u frames; soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (allocated, "
                 "and the scene captured, from the first time the shadows are on); debug view %u\n",
                 s.capture == 0   ? "every draw every frame"
@@ -1550,6 +1567,14 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     auto& st = s.stats;
     const auto st0 = st;
     s.cam_pos = {inv_view[3], inv_view[7], inv_view[11]};
+    RtFrustumPlanes(view, s.build_proj[0], s.build_proj[1], s.planes);
+    {
+        const bool moon = s.game_light_frame && s.game_light_frame + 2 >= s.frame;
+        for (int c = 0; c < 3; ++c) {
+            s.shadow_light[c] = moon ? s.game_light[c] : 0.0f;
+        }
+        s.shadow_len = std::max(s.ray_far, s.max_dist);
+    }
     // An area change without a loading screen: most of this frame's draws never seen before
     // (not within 60 frames of the last one: a loading screen and its first frame are one).
     if (!s.cache.empty() && s.draws.size() >= 32 && s.new_keys * 10 > s.draws.size() * 6 &&

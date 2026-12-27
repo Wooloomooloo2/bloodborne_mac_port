@@ -927,3 +927,21 @@ Kept off screen: 1,038 average, 1,538 max (by fifth of the route 527 / 960 / 1,2
 before the save is in; the route itself has no loading screen and the 60% rule never fired on
 it). The cost: TLAS +0.27 ms and trace +0.31 ms on average from ~3.4x the instances (backlog,
 Performance). Single runs; Task 8 does alternating A/Bs.
+
+**Shadow-reach test (fix, same day).** An undrawn entry is now kept in the TLAS only if its shadow
+can reach the view: its world box swept away from the moon by `BB_RT_SHADOW_RAY_FAR` (400) must not
+lie wholly outside any of the 6 frustum planes (`RtCachePolicy::CanShadowView`, conservative
+AABB-vs-plane; far plane 4000 view units; no moon seen lately: nothing off screen kept). Near
+entries failing it stay cached (not evicted early) for when the camera turns. The distance is now to
+the nearest point of the box, not its centre.
+
+| run | >20 ms | >30 ms | GPU avg | GPU p95 | TLAS ms | trace ms avg/p95 | kept avg/max | misses | miss_evicted |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| t5 | 18 | 18 | 10.08 | 14.01 | 0.76 | 0.94 / 2.38 | 1,038 / 1,538 | 24,645 | 10,571 |
+| t5b (shadow test) | 39 | 36 | 10.40 | 13.76 | 0.70 | 1.01 / 2.41 | 634 / 1,382 | 36,879 | 16,239 |
+
+The test drops ~40% of the kept instances, but the trace cost does not fall: the dropped entries are
+the ones shadow rays never reached anyway, and the cost is in the kept ones that do lie on the shadow
+paths. Misses rose (the nearest-point distance retains more entries, so the pool sits at its cap
+with more of them); >20 ms frames and GPU avg moved the wrong way in this single run, which looks
+like route noise as much as the change. Needs alternating A/Bs (Task 8).
