@@ -10,7 +10,80 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 7 (current): world-space structures, shorter shadow rays, oversized builds
+## Iteration 8 (current): bounded fill budget, stable keys, fade-in, half-res default
+
+**Live result of iteration 7** (traversal, 60 FPS fixed, 1440p MetalFX): full res 108 frames over
+20 ms (baseline 14), GPU p95 20.92, trace avg 1.76 / p95 3.69; **half res** 38 frames over 20 ms,
+p99 16.78, GPU p95 16.24, trace p95 0.96. The remaining long frames (150, 69-83 ms) are
+build-heavy (BLAS max 22 ms) on "load frames" that ignored the budget. Misses per frame by fifth of
+the route: 35, 50, 15, 63, 43. Cascades: `[0] 28.7 x 38.5; [1] 110.9 x 152.4; [2] 195.3 x 280.5;
+[3] 401.0 x 656.1`.
+
+Reading the iteration-7 CSV (`t7-rt.csv`): misses are almost all `deferred` for budget
+(`over_budget` ~ `deferred`, `nopos` 2-3, fallbacks 0): about 2.4 builds (~11k tris) a frame fit
+after the character/foliage refits (~100-130k tris), while 30-60 draws wait. Whether those are
+the same objects under new keys was not measurable then; it is now (below).
+
+### 1. No unbounded frames; fade instead of pop
+
+- The "load frame" bypass is gone. While the cache fills (more than `BB_RT_FILL_MISSES` = 8
+  misses in the previous frame) the budget is `BB_RT_FILL_MS` (4.0 ms) instead of
+  `BB_RT_BUDGET_MS` (1.0); otherwise 1.0. CSV `load_frame` = 1 on fill frames.
+- Oversized builds (one every `BB_RT_OVERSIZE_EVERY` = 8 frames) are capped at
+  `BB_RT_OVERSIZE_MS` (6 ms estimated); bigger draws are never built (`too_large` column), so
+  no single frame pays more than ~6 ms + the budget for builds.
+- Fade: each frame the triangles of draws still without a BLAS are summed (`missing_tris`); the
+  traced shadow's weight in the mask (`blend`, the replace blend colour) moves toward
+  `1 - missing_tris / BB_RT_MISS_TRIS` (300k) by at most 1/15 per frame. 0 = the game's own
+  cascade shadow, 1 = fully traced. So while an area streams in, the game's shadow shows and the
+  traced one fades in over ~0.25 s instead of popping. (`BB_RT_SHADOW_MIN=1` mode is not faded.)
+
+### 2. Why misses do not settle: reasons, and keys by place
+
+New CSV columns, per frame, for each miss: `miss_new` (key never seen), `miss_waiting` (seen in an
+earlier frame and still not built: budget backlog), `miss_evicted` (was cached, evicted),
+`miss_moved` (the same mesh, i.e. the same `Motion::Draw`, is cached under another key: order or
+place changed). Plus `too_large`.
+
+Fix for the most likely key problem: the key's occurrence number (the n-th draw of the same mesh
+in the frame) shifts when other copies are culled, so a static copy got a new key and was built
+again. Static draws (no character skeleton) with model constants are now keyed by their **place**:
+the model translation (rows 0-2 `.w` of the 416-byte constants, world space as read; the
+classifier's vote found it static for static draws), quantised to 1/64 unit, plus a counter only
+among copies at the same place. Skeleton draws keep the order. `BB_RT_KEY=order` = the old keys.
+A prop moved by its model matrix (door, lift) gets a new key per position (built again, the old
+one evicted after 120 frames): acceptable for the spike, visible as `miss_new` while it moves.
+
+### 3. `BB_RT_SHADOW_SCALE` default 2
+
+Half-resolution trace by default; `BB_RT_SHADOW_SCALE=1` for full res.
+
+### 4. Ray length by distance
+
+The cascades reach ~400 units (cascade 3, 401 x 656). Chosen: `BB_RT_SHADOW_RAY` 150 units near,
+growing with view depth (`BB_RT_SHADOW_RAY_PER_DEPTH` = 1.0: a pixel 300 units away gets 300-unit
+rays) up to `BB_RT_SHADOW_RAY_FAR` = 400 (cascade 3's short side). Far pixels are few, so the long
+rays cost little; near pixels keep short rays. `BB_RT_SHADOW_RAY_FAR=0` = 150 everywhere.
+
+### 5. Chunk merging
+
+Skipped for now, as asked: decide after the full-res trace p95 with (1)-(2).
+
+### Commands and CSV columns
+
+```bash
+P="BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 BB_UPSCALER=metalfx BB_FRAME_STATS=1"
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt8.csv bash run.sh                       # half res (default)
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt8-full.csv BB_RT_SHADOW_SCALE=1 bash run.sh
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt8-order.csv BB_RT_KEY=order bash run.sh  # old keys
+```
+
+Check: `miss_moved` + `miss_new` against `BB_RT_KEY=order` (if keys were the cause, they drop);
+`miss_waiting` (budget backlog: should clear on fill frames); `blas_ms` max at most ~4 ms + one
+oversized build (~6 ms); `too_large`; `blend` (near 1 in a settled area, dips while streaming);
+`missing_tris`.
+
+## Iteration 7: world-space structures, shorter shadow rays, oversized builds
 
 **Live result of iteration 6** (traversal, 60 FPS fixed, 1440p MetalFX): frames over 20 ms 202 ->
 176 (baseline 14), compile wait 216 -> 7 ms, `variant_compiles` 0; RT CSV: BLAS avg 0.59 (p95
@@ -615,6 +688,12 @@ Per frame, only while `BB_RT=1` and the device can trace:
 | `BB_RT_SPACE` | `world` | `view`: BLASes in the building frame's view space, instanced with view_now * inv_view_built. |
 | `BB_RT_SHADOW_RAY` | `150` | Shadow-ray length (world units; `BB_RT_SHADOW_MAX` is the old name). |
 | `BB_RT_OVERSIZE_EVERY` | `8` | One build over the time budget per N frames (`0`: never). |
+| `BB_RT_FILL_MS` / `BB_RT_FILL_MISSES` | `4.0` / `8` | Budget while more than N misses were outstanding last frame. |
+| `BB_RT_OVERSIZE_MS` | `6.0` | Largest estimated single build; bigger draws are never built. |
+| `BB_RT_MISS_TRIS` | `300000` | Missing triangles at which the traced shadow is faded out to the game's mask. |
+| `BB_RT_SHADOW_RAY_FAR` / `_PER_DEPTH` | `400` / `1.0` | Ray length grows with view depth up to this (0: fixed). |
+| `BB_RT_KEY` | place | `order`: cache keys by order in the frame (iteration 7). |
+| `BB_RT_SHADOW_SCALE` | `2` | Moon-shadow trace at 1/N resolution (`1`: full). |
 | `BB_RT_PERDRAW` | on | `0`: iteration 4's selection (motion variant on every bone-palette draw, capture frames). |
 | `BB_RT_FOLIAGE_EVERY` | `4` | Refit cadence of non-character changing draws (staggered). |
 | `BB_RT_CLASSIFY` | on | `0`: every single-instance skeleton draw is a character. |

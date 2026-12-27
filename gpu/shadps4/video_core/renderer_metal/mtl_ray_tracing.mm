@@ -232,7 +232,8 @@ struct RayTracing::Impl {
         double built_tris = 0, refit_tris = 0, char_refit_tris = 0, builds = 0, refits = 0,
                misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
-               oversize = 0;
+               oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
+               too_large = 0, missing_tris = 0, blend = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -252,13 +253,15 @@ struct RayTracing::Impl {
                 const auto& c = r.c;
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
                              c.load_frame, c.instances, c.want, c.switches, r.events[0],
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
-                             c.oversize);
+                             c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
+                             c.too_large, c.missing_tris, c.blend);
             }
             rows.pop_front();
         }
@@ -274,6 +277,21 @@ struct RayTracing::Impl {
     bool world = true;
     u32 oversize_every = 8;  ///< BB_RT_OVERSIZE_EVERY: one build over the budget per N frames
     u64 last_oversize = 0;
+    // While the cache fills (more than fill_misses misses last frame): fill_ms instead of
+    // budget_ms; an oversized build may cost up to oversize_ms.
+    double fill_ms = 4.0, oversize_ms = 6.0;
+    u32 fill_misses = 8;
+    double prev_misses = 0;
+    // Fade toward the game's own mask while geometry is missing (BB_RT_MISS_TRIS: missing
+    // triangles at which the traced shadow is fully faded out), so nothing pops in.
+    double miss_tris = 300000.0, blend = 0.0;
+    float ray_far = 400.0f, ray_per_depth = 1.0f; ///< BB_RT_SHADOW_RAY_FAR / _PER_DEPTH
+    bool key_by_place = true; ///< BB_RT_KEY: static draws keyed by model translation, not order
+    // Miss reasons.
+    std::unordered_map<DrawKey, u64, DrawKeyHash> seen;      ///< last frame each key was drawn
+    std::unordered_set<DrawKey, DrawKeyHash> evicted_keys;
+    std::unordered_map<u64, u32> cached_base;                ///< cache entries per draw (no place)
+    static u64 BaseHash(const DrawKey& key) { return DrawKeyHash{}(DrawKey{key.draw, 0}); }
     std::array<float, 3> light{};
     bool light_world = false, light_env = false;
     // Moon shadow (BB_RT_SHADOWS).
@@ -442,6 +460,10 @@ struct RayTracing::Impl {
     void Evict(std::unordered_map<DrawKey, Entry, DrawKeyHash>::iterator it) {
         pool_bytes -= it->second.bytes;
         Retire(it->second.blas);
+        evicted_keys.insert(it->first);
+        if (auto b = cached_base.find(BaseHash(it->first)); b != cached_base.end() && --b->second == 0) {
+            cached_base.erase(b);
+        }
         cache.erase(it);
         stats.evicted += 1;
     }
@@ -654,7 +676,9 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "rt_frame,unix_ms,blas_ms,tlas_ms,trace_ms,built_tris,refit_tris,"
                          "char_refit_tris,builds,refits,misses,deferred,nopos,staggered,stale,"
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
-                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize\n");
+                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
+                         "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
+                         "blend\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -688,12 +712,19 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.shadows_env = EnvOn("BB_RT_SHADOWS");
     s.mode = std::min(EnvU32("BB_RT_DEBUG", s.shadows_env ? 0 : 2), 2u);
     s.scale = std::clamp(EnvU32("BB_RT_SCALE", 1), 1u, 4u);
-    s.scale_shadow = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 1), 1u, 4u);
+    s.scale_shadow = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 2), 1u, 4u);
     s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
     s.bias = EnvFloat("BB_RT_BIAS", 0.02f);
     s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
     s.world = !(Env("BB_RT_SPACE") && std::strcmp(Env("BB_RT_SPACE"), "view") == 0);
     s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
+    s.fill_ms = std::max(0.0f, EnvFloat("BB_RT_FILL_MS", 4.0f));
+    s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
+    s.fill_misses = EnvU32("BB_RT_FILL_MISSES", 8);
+    s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
+    s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
+    s.ray_per_depth = EnvFloat("BB_RT_SHADOW_RAY_PER_DEPTH", 1.0f);
+    s.key_by_place = !(Env("BB_RT_KEY") && std::strcmp(Env("BB_RT_KEY"), "order") == 0);
     s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
     s.rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
     // The moon's disc: 1.5 degrees across by default (angular radius 0.75 degrees).
@@ -851,10 +882,15 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         std::printf("Ray tracing: build/refit budget %.2f ms per frame (characters first; cost = "
                     "k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; "
                     "BB_RT_BUDGET_MS=0: triangle budgets; one oversized build per %u frames); "
-                    "acceleration structures in %s space, shadow rays %.0f units; motion "
+                    "fill budget %.1f ms while more than %u misses, oversized builds up to %.1f ms; "
+                    "acceleration structures in %s space, shadow rays %.0f units near, x%.2f of "
+                    "the view depth up to %.0f far; keys %s; fade over %.0f missing tris; motion "
                     "variants %s\n",
-                    s.budget_ms, s.build_weight, s.oversize_every,
-                    s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
+                    s.budget_ms, s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses,
+                    s.oversize_ms, s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
+                    s.ray_per_depth, s.ray_far,
+                    s.key_by_place ? "by place for static draws" : "by order (BB_RT_KEY=order)",
+                    s.miss_tris,
                     std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
                         ? "compiled on first want (BB_RT_WARM=0)"
                         : "warmed in the background, used once ready");
@@ -1096,6 +1132,8 @@ void RayTracing::OnFrameStart() {
     s.WriteRows(false);
     if (s.frame % 600 == 0) {
         std::erase_if(s.tracks, [&](const auto& t) { return s.frame - t.second.seen > 300; });
+        std::erase_if(s.seen, [&](const auto& k) { return s.frame - k.second > 3600; });
+        std::erase_if(s.evicted_keys, [&](const DrawKey& k) { return !s.seen.contains(k); });
     }
     s.draws.clear();
     s.occurrences.clear();
@@ -1135,7 +1173,20 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         return false;
     }
     DrawKey key{in.key, 0};
-    key.occurrence = s.occurrences[key]++;
+    if (s.key_by_place && !in.skinned && in.model) {
+        // Static draws: the place (model translation, world space as read) instead of the order
+        // in the frame, which shifts as other draws are culled; the order only among draws of
+        // the same mesh at the same place.
+        u64 h = 0;
+        for (const int c : {3, 7, 11}) {
+            h = h * 0x100000001b3ULL ^ u64(s64(std::llround(double(in.model[c]) * 64.0)));
+        }
+        key.occurrence = u32(h ^ (h >> 32)) | 0x80000000u;
+        DrawKey dup = key;
+        key.occurrence = (key.occurrence & ~0xffu) | (s.occurrences[dup]++ & 0xffu);
+    } else {
+        key.occurrence = s.occurrences[key]++ & 0x7fffffffu;
+    }
     if (in.inv_view && s.cam_frame != s.frame) {
         s.cam_frame = s.frame;
         s.cam_prev = s.cam_cur;
@@ -1185,7 +1236,23 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         return true;
     }
     const auto it = s.cache.find(key);
+    const auto seen = s.seen.find(key);
+    const bool seen_before = seen != s.seen.end() && seen->second < s.frame;
+    if (seen != s.seen.end()) {
+        seen->second = s.frame;
+    } else {
+        s.seen.emplace(key, s.frame);
+    }
     if (it == s.cache.end()) {
+        if (s.evicted_keys.contains(key)) {
+            s.fc.miss_evicted += 1;
+        } else if (seen_before) {
+            s.fc.miss_waiting += 1;
+        } else if (s.cached_base.contains(Impl::BaseHash(key))) {
+            s.fc.miss_moved += 1; // the same mesh cached under another order/place
+        } else {
+            s.fc.miss_new += 1;
+        }
         return (s.stages & 1u) != 0; // a miss: build it
     }
     const auto& e = it->second;
@@ -1267,17 +1334,23 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         }
     }
     std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return prio[a] < prio[b]; });
-    // A load (empty cache or mostly misses) builds without the time budget once.
-    const bool load_frame = s.cache.empty() || u64(pre_misses) * 2 > s.draws.size();
+    // While the cache fills (misses outstanding last frame) a larger but bounded budget.
+    const bool load_frame = s.prev_misses > s.fill_misses;
+    s.prev_misses = pre_misses;
     const bool timed_budget = s.budget_ms > 0.0;
-    const double budget_units = timed_budget ? s.budget_ms / s.k_ms : 0.0;
+    const double budget_units =
+        timed_budget ? std::max(s.budget_ms, load_frame ? s.fill_ms : 0.0) / s.k_ms : 0.0;
     double used_units = 0.0;
     const auto afford = [&](double units, bool can_oversize = false) {
-        if (!timed_budget || load_frame || used_units + units <= budget_units) {
+        if (!timed_budget || used_units + units <= budget_units) {
             return true;
         }
-        // A build that can never fit (bigger than what is left of any frame's budget) would
-        // never be built: one such build is allowed every oversize_every frames.
+        // A build that does not fit what is left would wait for ever behind the refits: one
+        // such build every oversize_every frames, up to oversize_ms on its own.
+        if (can_oversize && units * s.k_ms > s.oversize_ms) {
+            s.fc.too_large += 1;
+            return false;
+        }
         if (can_oversize && s.oversize_every && s.frame - s.last_oversize >= s.oversize_every) {
             s.last_oversize = s.frame;
             s.fc.oversize += 1;
@@ -1435,6 +1508,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             continue;
         }
         entry_of[i] = &s.cache.emplace(fd.key, std::move(fresh)).first->second;
+        s.evicted_keys.erase(fd.key);
+        ++s.cached_base[Impl::BaseHash(fd.key)];
     }
     // Refresh: the oldest cached BLASes are rebuilt with the budget left (moving props that no
     // palette reports: doors, lifts). Off with BB_RT_REFRESH=0.
@@ -1452,6 +1527,18 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 st.refreshed += 1;
             }
         }
+    }
+
+    // Geometry still missing: fade the traced shadow toward the game's mask (no pop-in).
+    {
+        double missing = 0.0;
+        for (size_t i = 0; i < s.draws.size(); ++i) {
+            missing += entry_of[i] ? 0.0 : double(s.draws[i].tris);
+        }
+        const double target = 1.0 - std::min(1.0, missing / s.miss_tris);
+        s.blend += std::clamp(target - s.blend, -1.0 / 15.0, 1.0 / 15.0);
+        s.fc.missing_tris = missing;
+        s.fc.blend = s.blend;
     }
 
     // ---- TLAS instances: one per draw with a BLAS.
@@ -1690,7 +1777,7 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         .target = target,
         .pipeline = pipeline,
         .mask = mask,
-        .strength = s.strength,
+        .strength = float(s.strength * (mask && !s.shadow_min ? s.blend : 1.0)),
         .params = params,
     };
     scheduler.EndRendering();
@@ -1932,6 +2019,8 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         .depth_tol = s.depth_tol,
         .mask_size = {float(mw), float(mh)},
         .to_world = s.world ? in.inv_view : IdentityRows(),
+        .ray_far = s.ray_far,
+        .ray_per_depth = s.ray_per_depth,
     };
     s.stats.shadow_frames += 1;
     RecordTrace(params, (__bridge void*)depth, (__bridge void*)result, (__bridge void*)mask,

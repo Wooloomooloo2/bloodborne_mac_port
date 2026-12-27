@@ -121,7 +121,7 @@ public:
         Metal::BufferRef indices{}; ///< at the first index (indexed draws)
         u64 index_base{};           ///< the index base register (WantsVariant's identity)
         u32 bones{};                ///< bones in its palette(s) (48 bytes each), for the refit log
-        const float* model{};       ///< 3x4 rows of the 416-byte model constants (skeletons) or null
+        const float* model{};       ///< 3x4 rows of the 416-byte model constants or null
         const float* inv_view{};    ///< the camera's view-to-world 3x4 rows or null
     };
     /// Registers the draw; true when its positions are wanted this frame (a miss, an update or a

@@ -53,8 +53,12 @@ struct alignas(16) TraceParams {
     /// This frame's view -> the acceleration structures' space (3x4 rows; rays are made in view
     /// space and moved there): the inverse view for world-space BLASes, identity otherwise.
     std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    /// Shadow-ray length by distance: light.w near, growing with view depth (ray_per_depth units
+    /// per unit) up to ray_far; ray_far <= light.w: light.w everywhere.
+    float ray_far = 0.0f, ray_per_depth = 0.0f;
+    std::array<float, 2> pad2{};
 };
-static_assert(sizeof(TraceParams) == 144);
+static_assert(sizeof(TraceParams) == 160);
 
 inline constexpr const char* kSource = R"MSL(
 #include <metal_stdlib>
@@ -93,6 +97,8 @@ struct TraceParams {
     float cone, depth_tol;
     float2 mask_size;
     float4 to_world[3];
+    float ray_far, ray_per_depth;
+    float2 pad2;
 };
 
 // Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
@@ -214,6 +220,8 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
             } else {
                 const float3 origin =
                     ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
+                const float ray_len = p.ray_far > p.light.w
+                    ? clamp(pos.z * p.ray_per_depth, p.light.w, p.ray_far) : p.light.w;
                 isect.accept_any_intersection(true);
                 if (p.mode == 3u && p.cone > 0.0) {
                     // Soft: rays spread over the light's disc (Vogel spiral, rotated per pixel
@@ -229,12 +237,12 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                         const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
                         const float angle = (noise + float(i) * 0.381966) * 6.2831853;
                         const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
-                        ray r(origin, DirToWorld(p.to_world, dir), 0.0, p.light.w);
+                        ray r(origin, DirToWorld(p.to_world, dir), 0.0, ray_len);
                         lit += isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
                     }
                     value = lit / float(count);
                 } else {
-                    ray r(origin, DirToWorld(p.to_world, L), 0.0, p.light.w);
+                    ray r(origin, DirToWorld(p.to_world, L), 0.0, ray_len);
                     value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
                 }
             }

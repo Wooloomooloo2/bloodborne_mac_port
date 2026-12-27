@@ -1242,7 +1242,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .indices = index_bind.buffer,
                     .index_base = regs.index_base_address.Address<VAddr>(),
                     .bones = bones,
-                    .model = skinned && has_model ? model.data() : nullptr,
+                    .model = has_model ? model.data() : nullptr,
                     .inv_view = camera_motion->HasCamera()
                                     ? camera_motion->CurrentInvView().data() : nullptr,
                 });
