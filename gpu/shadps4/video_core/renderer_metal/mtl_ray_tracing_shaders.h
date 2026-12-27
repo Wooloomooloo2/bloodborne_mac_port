@@ -106,7 +106,8 @@ struct alignas(16) TraceParams {
     std::array<float, 2> size;  ///< scene pixels
     std::array<float, 2> jitter;
     std::array<u32, 2> trace_size;
-    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask)
+    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask);
+                      ///< debug views (BB_RT_DEBUG) 4 mask, 5 occluder distance, 7 TLAS vs depth
     float range, bias;
     u32 frame, rays;  ///< soft shadow: noise frame, rays per pixel
     float cone;       ///< soft shadow: tan of the light disc's angular radius
@@ -309,6 +310,17 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
               0.0, 1e7);
         auto hit = isect.intersect(r, accel, 0xffu);
         value = hit.type == intersection_type::triangle ? exp(-hit.distance / p.range) : -1.0;
+    } else if (p.mode == 7u) {
+        // Debug: the primary ray's hit against the depth (relative distance error; -1 miss,
+        // -2 sky).
+        float d;
+        const float3 pos = ViewAt(depth, px, p, d);
+        const float3 dir = normalize(pos);
+        ray r(ToWorld(p.to_world, float3(0.0)), DirToWorld(p.to_world, dir), 0.0, 1e7);
+        auto hit = isect.intersect(r, accel, 0xffu);
+        value = d >= 1.0 ? -2.0
+              : hit.type == intersection_type::triangle ? (hit.distance - length(pos)) / length(pos)
+                                                        : -1.0;
     } else {
         // Shadow ray from the depth's surface toward the light: 1 lit, 0 shadowed.
         float d, dl, dr, du, dd;
@@ -341,8 +353,13 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                     ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
                 const float ray_len = p.ray_far > p.light.w
                     ? clamp(pos.z * p.ray_per_depth, p.light.w, p.ray_far) : p.light.w;
-                isect.accept_any_intersection(true);
-                if (p.mode == 3u && p.cone > 0.0) {
+                isect.accept_any_intersection(p.mode != 5u);
+                if (p.mode == 5u) {
+                    // Debug: the distance to the nearest opaque occluder toward the light (-1 none).
+                    ray r(origin, DirToWorld(p.to_world, L), 0.0, ray_len);
+                    auto hit = isect.intersect(r, accel, RT_MASK_OPAQUE);
+                    value = hit.type == intersection_type::triangle ? hit.distance : -1.0;
+                } else if (p.mode == 3u && p.cone > 0.0) {
                     // Soft: rays spread over the light's disc (Vogel spiral, rotated per pixel
                     // and frame by interleaved gradient noise).
                     const float3 t = normalize(abs(L.y) < 0.99 ? cross(L, float3(0.0, 1.0, 0.0))
@@ -387,12 +404,37 @@ vertex FsOut rt_fs_vertex(uint vid [[vertex_id]]) {
     return o;
 }
 fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
-                             texture2d<float, access::read> result [[texture(0)]]) {
+                             texture2d<float, access::read> result [[texture(0)]],
+                             texture2d<float, access::read> show [[texture(2)]]) {
     const uint2 px = uint2(in.pos.xy);
     const uint2 rp = min(px / p.scale, p.trace_size - 1u);
     const float v = result.read(rp).r;
     if (p.mode == 1u) {
         return float4(v < 0.0 ? float3(0.0, 0.0, 0.3) : float3(v), 0.5);
+    }
+    if (p.mode == 3u) { // debug: the raw moon visibility, opaque (red: deferred to the game)
+        const float d = result.read(rp).g;
+        return float4(v, v * (1.0 - d), v * (1.0 - d), 1.0);
+    }
+    if (p.mode == 7u) { // debug: TLAS vs depth (grey sky, blue miss, green within 2 %, red
+                        // the hit nearer, yellow farther)
+        if (v == -2.0) return float4(0.3, 0.3, 0.3, 1.0);
+        if (v == -1.0) return float4(0.0, 0.0, 1.0, 1.0);
+        if (abs(v) < 0.02) return float4(0.0, 1.0, 0.0, 1.0);
+        return v < 0.0 ? float4(1.0, 0.0, 0.0, 1.0) : float4(1.0, 1.0, 0.0, 1.0);
+    }
+    if (p.mode == 5u) { // debug: occluder distance (red < 1, yellow < 10, green < 50, blue
+                        // beyond; white lit, black facing away)
+        if (v < 0.0) return float4(1.0, 1.0, 1.0, 1.0);
+        if (v == 0.0) return float4(0.0, 0.0, 0.0, 1.0);
+        return v < 1.0 ? float4(1, 0, 0, 1) : v < 10.0 ? float4(1, 1, 0, 1)
+             : v < 50.0 ? float4(0, 1, 0, 1) : float4(0, 0, 1, 1);
+    }
+    if (p.mode == 4u) { // debug: the mask's blue channel (what the light pass reads), opaque
+        const uint2 q = min(uint2(in.pos.xy * p.mask_size / p.size),
+                            uint2(show.get_width(), show.get_height()) - 1u);
+        const float m = show.read(q).z;
+        return float4(m, m, m, 1.0);
     }
     const float shade = mix(0.35, 1.0, v);
     return float4(shade, shade, shade, 1.0);

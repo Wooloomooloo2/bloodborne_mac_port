@@ -216,7 +216,7 @@ private:
     /// A trace dispatch into `result`, then (with `pipeline`) a fullscreen pass into `target`:
     /// the debug composite, or with `mask` the moon shadow into the mask's blue channel.
     void RecordTrace(const RtShaders::TraceParams& params, void* depth, void* result, void* target,
-                     void* pipeline, bool mask);
+                     void* pipeline, bool mask, void* show = nullptr);
 
     struct Impl;
     Metal::Device& device;

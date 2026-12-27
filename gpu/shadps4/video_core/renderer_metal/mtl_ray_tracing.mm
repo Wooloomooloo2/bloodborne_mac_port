@@ -207,6 +207,9 @@ struct RayTracing::Impl {
         u32 width = 0, height = 0;
     };
     Target debug_result, shadow_result;
+    id<MTLTexture> last_mask = nil;      ///< debug view 4: a copy of the mask as the light pass read it
+    Target mask_copy;
+    std::array<float, 2> last_mask_size{}; ///< its scene region in mask pixels
     RtDraw* records_mapped = nullptr;
     RtBounds* bounds_mapped = nullptr;
     MTLAccelerationStructureInstanceDescriptor* instances_mapped = nullptr;
@@ -922,8 +925,19 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.capture_every = EnvU32("BB_RT_CAPTURE_EVERY", 0);
     s.per_draw = s.capture == 2 && g_positions_only.load() && !EnvOff("BB_RT_PERDRAW");
     g_per_draw.store(s.per_draw);
-    // BB_RT_DEBUG=1: the primary-ray distance view over the scene while the shadows are on.
-    s.mode = std::min(EnvU32("BB_RT_DEBUG", 0), 1u);
+    // BB_RT_DEBUG=1: the primary-ray distance view over the scene while the shadows are on;
+    // instead of the scene (before the upscaler and the post, so colours are approximate):
+    // 3: the moon trace's raw visibility (trace resolution, no filter; red: deferred to the game);
+    // 4: the shadow mask's blue channel as the light pass read it (the game's cascade value
+    // where nothing was traced: BB_RT_SHADOW_STRENGTH=0 shows the game's alone);
+    // 5: the nearest opaque occluder toward the moon (red < 1, yellow < 10, green < 50, blue
+    // farther; white lit, black facing away);
+    // 7: the TLAS against the depth: primary ray hit vs the depth's distance (green within 2 %,
+    // red nearer, yellow farther, blue miss, grey sky).
+    s.mode = EnvU32("BB_RT_DEBUG", 0);
+    if (s.mode != 1 && s.mode != 3 && s.mode != 4 && s.mode != 5 && s.mode != 7) {
+        s.mode = 0;
+    }
     s.scale = std::clamp(EnvU32("BB_RT_SCALE", 1), 1u, 4u);
     s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
     s.bias = EnvFloat("BB_RT_BIAS", 0.02f);
@@ -2241,7 +2255,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
 }
 
 void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* result, void* target,
-                             void* pipeline, bool mask) {
+                             void* pipeline, bool mask, void* show) {
     Impl& s = *impl;
     Impl::Slot& slot = s.slots[s.slot];
     ++s.total_traces;
@@ -2264,6 +2278,8 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         bool mask;
         float strength;
         TraceParams params;
+        void* show; ///< debug view 4: the mask texture (else the result again)
+        void* mask_copy; ///< debug view 4, mask pass: copy the mask here after it
     };
     TraceCmd f{
         .s = &s,
@@ -2278,6 +2294,8 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         .mask = mask,
         .strength = float(s.strength * (mask && !s.shadow_min ? s.blend : 1.0)),
         .params = params,
+        .show = show ? show : result,
+        .mask_copy = mask && s.mode == 4 ? (__bridge void*)s.last_mask : nullptr,
     };
     // The mask pass replaces by strength x the share of rays not deferred (rt_mask's alpha).
     f.params.strength = f.strength;
@@ -2326,8 +2344,17 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
                 [r setFragmentBytes:&f.params length:sizeof(f.params) atIndex:0];
                 [r setFragmentTexture:(__bridge id<MTLTexture>)f.result atIndex:0];
                 [r setFragmentTexture:(__bridge id<MTLTexture>)f.depth atIndex:1];
+                if (!f.mask) {
+                    [r setFragmentTexture:(__bridge id<MTLTexture>)f.show atIndex:2];
+                }
                 [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [r endEncoding];
+            }
+            if (f.mask_copy) {
+                id<MTLTexture> src = (__bridge id<MTLTexture>)f.target;
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                [b copyFromTexture:src toTexture:(__bridge id<MTLTexture>)f.mask_copy];
+                [b endEncoding];
             }
             if (f.timing) {
                 Impl::TimingSlot* timing = f.timing;
@@ -2511,6 +2538,23 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     const u32 mh = std::max(1u, std::min<u32>(u32(h * ratio + 0.5f), u32(mask.height)));
     const u32 tw = (w + s.scale_shadow - 1) / s.scale_shadow;
     const u32 th = (h + s.scale_shadow - 1) / s.scale_shadow;
+    s.last_mask_size = {float(mw), float(mh)};
+    if (s.mode == 4) {
+        // The mask texture is reused later in the frame: keep a copy for the debug view.
+        Impl::Target& t = s.mask_copy;
+        if (!t.texture || t.width != mask.width || t.height != mask.height) {
+            MTLTextureDescriptor* d =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mask.pixelFormat
+                                                                   width:mask.width
+                                                                  height:mask.height
+                                                               mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageShaderRead;
+            t.texture = [s.dev newTextureWithDescriptor:d];
+            t.width = u32(mask.width), t.height = u32(mask.height);
+        }
+        s.last_mask = t.texture;
+    }
     id<MTLTexture> result = s.EnsureTarget(s.shadow_result, tw, th, "RtMoonShadow", scheduler);
     if (!result) {
         Disable("shadow target allocation failed");
@@ -2566,6 +2610,9 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
     if (!Build(view, inv_view) || !enabled || s.mode == 0 || !ShadowsOn()) {
         return;
     }
+    if (s.mode == 3 || s.mode == 5) {
+        s.scale = s.scale_shadow; // the moon trace's resolution
+    }
     const u32 tw = (width + s.scale - 1) / s.scale, th = (height + s.scale - 1) / s.scale;
     id<MTLTexture> result = s.EnsureTarget(s.debug_result, tw, th, "RtDebug", scheduler);
     if (!result) {
@@ -2590,6 +2637,7 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
                     color ? (unsigned long)color.usage : 0ul);
     }
     const auto light = s.ViewLight(view);
+    const bool moon = s.mode != 1; // 3, 4: the moon trace's parameters
     const TraceParams params{
         .proj = proj,
         .light = {light[0], light[1], light[2], s.max_dist},
@@ -2601,14 +2649,17 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
         .range = s.range,
         .bias = s.bias,
         .frame = u32(s.frame),
-        .rays = 1,
-        .cone = 0.0f,
+        .rays = moon ? s.rays : 1,
+        .cone = moon ? s.cone : 0.0f,
         .depth_tol = s.depth_tol,
-        .mask_size = {float(width), float(height)},
+        .mask_size = s.mode == 4 && s.last_mask ? s.last_mask_size
+                                                : std::array<float, 2>{float(width), float(height)},
         .to_world = inv_view,
+        .ray_far = moon ? s.ray_far : 0.0f,
+        .ray_per_depth = moon ? s.ray_per_depth : 0.0f,
     };
     RecordTrace(params, depth_ptr, (__bridge void*)result, color_ptr, (__bridge void*)composite,
-                false);
+                false, s.mode == 4 ? (__bridge void*)s.last_mask : nullptr);
 }
 
 } // namespace Vulkan

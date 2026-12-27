@@ -1318,6 +1318,7 @@ int main(int argc, char** argv) {
                 [r setFragmentBytes:&tp length:sizeof(tp) atIndex:0];
                 [r setFragmentTexture:result atIndex:0];
                 [r setFragmentTexture:depth atIndex:1];
+                [r setFragmentTexture:result atIndex:2];
                 [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [r endEncoding];
             }
