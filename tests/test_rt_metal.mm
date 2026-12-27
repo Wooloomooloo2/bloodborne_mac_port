@@ -685,6 +685,54 @@ void TestCachePolicy() {
               "no receivers known: the plain sweep");
     }
 
+    // Shadow coverage: the screen share of a candidate's swept box (ShadowSweep, the box
+    // CanShadowView tests), so a cap keeps the casters whose shadows cover the most of the view.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        const std::array<float, 12> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        float planes[6][4];
+        Vulkan::RtFrustumPlanes(view, 1.0f, 1.0f, planes);
+        const RtBounds ground = RtBounds::FromBox({-30, -2, 5}, {30, 0, 60});
+        const float moon[3] = {0, 0.8f, -0.6f};
+        // The sweep: the tower's box grown toward +z by 52.5 * 0.6 = 31.5 and down by 42, then
+        // clipped to the receivers (y -2..0, z 5..60).
+        const RtBounds tower = RtBounds::FromBox({-3, 0, -8}, {3, 40, -2});
+        const auto sw = RtCachePolicy::ShadowSweep(tower, moon, 400.0f, &ground);
+        CHECK(sw.Valid() && std::fabs(sw.Max()[2] - 29.5f) < 0.05f &&
+                  std::fabs(sw.Min()[1] + 2.0f) < 0.05f,
+              "sweep of the tower: z max %g, y min %g (want 29.5, -2)", double(sw.Max()[2]),
+              double(sw.Min()[1]));
+        CHECK(!RtCachePolicy::ShadowSweep(RtBounds::FromBox({-3, -50, 10}, {3, -40, 20}), moon,
+                                          400.0f, &ground)
+                   .Valid(),
+              "sweep below the receivers: none");
+        // Coverage: a wall filling the view at z 10 covers it all; a crate far away little;
+        // a box behind the camera none; the tower's shadow its slab of the ground; a box that
+        // passes beside the camera (some corners behind it, some in front) all of it.
+        const RtBounds wall = RtBounds::FromBox({-20, -20, 10}, {20, 20, 11});
+        const RtBounds crate = RtBounds::FromBox({-0.5f, -0.5f, 50}, {0.5f, 0.5f, 51});
+        const RtBounds behind = RtBounds::FromBox({-1, -1, -20}, {1, 1, -10});
+        const float c_wall = RtCachePolicy::ScreenCoverage(wall, view, 1.0f, 1.0f);
+        const float c_crate = RtCachePolicy::ScreenCoverage(crate, view, 1.0f, 1.0f);
+        const float c_behind = RtCachePolicy::ScreenCoverage(behind, view, 1.0f, 1.0f);
+        const float c_sweep = RtCachePolicy::ScreenCoverage(sw, view, 1.0f, 1.0f);
+        CHECK(std::fabs(c_wall - 1.0f) < 1e-3f, "wall coverage %g", double(c_wall));
+        CHECK(c_crate > 0.0f && c_crate < 0.001f, "crate coverage %g", double(c_crate));
+        CHECK(c_behind == 0.0f, "behind coverage %g", double(c_behind));
+        CHECK(std::fabs(c_sweep - 0.12f) < 1e-3f,
+              "tower's shadow on the ground (x -3..3, y -2..0, z 5..29.5): coverage %g, want 0.12",
+              double(c_sweep));
+        const RtBounds across = RtBounds::FromBox({-3, -2, -8}, {3, 0, 29.5f});
+        CHECK(RtCachePolicy::ScreenCoverage(across, view, 1.0f, 1.0f) == 1.0f,
+              "a box from behind the camera into view: all of it");
+        // The cap: the n largest coverages.
+        auto top = RtCachePolicy::LargestCoverage(std::vector<float>{0.1f, 0.9f, 0.0f, 0.5f}, 2);
+        std::sort(top.begin(), top.end());
+        CHECK((top == std::vector<size_t>{1, 3}), "the 2 largest coverages (%zu)", top.size());
+        CHECK(RtCachePolicy::LargestCoverage(std::vector<float>{0.2f}, 5).size() == 1,
+              "under the cap: all");
+    }
+
     // Kept candidates that duplicate each other (old occurrences of one draw at the same place:
     // same draw identity, IoU >= 0.5): the most recently drawn stays, the others go. Boxes that
     // overlap but belong to different draws (parts of one building, another LOD) all stay: a
@@ -789,7 +837,7 @@ void TestCachePolicy() {
     {
         RtCachePolicy q(100 * MiB, 200.0f, 1800, 120, 3);
         CHECK(q.KeepMax() == 3, "keep max %zu", q.KeepMax());
-        CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 1024, "default keep max 1024");
+        CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 256, "default keep max 256");
         const std::vector<float> dist{50.0f, 5.0f, 120.0f, 1.0f, 30.0f};
         auto nearest = q.NearestKept(dist);
         std::sort(nearest.begin(), nearest.end());

@@ -67,7 +67,9 @@ public:
     static constexpr float DefaultKeepRadius = 0.0f;
     static constexpr float TunedKeepRadius = 200.0f;
     static constexpr u32 DefaultIdleFrames = 1800;     ///< 30 s at 60 FPS
-    static constexpr size_t DefaultKeepMax = 1024;     ///< kept (undrawn) TLAS instances
+    /// Kept (undrawn) TLAS instances, those with the largest shadow coverage. 256: the route's
+    /// cost stayed at the round 3 level, the owner's courtyard kept its shadows (round 5).
+    static constexpr size_t DefaultKeepMax = 256;
     static constexpr float OverlapIoU = 0.5f;          ///< a duplicate of a drawn entry
 
     /// `idle_frames`: how long an undrawn static entry stays in the TLAS; `evict_frames`: how
@@ -241,10 +243,35 @@ public:
                                             const float light_dir[3], float length,
                                             const float planes[6][4],
                                             const RtShaders::RtBounds* receivers = nullptr) noexcept {
+        const RtShaders::RtBounds sw = ShadowSweep(world_box, light_dir, length, receivers);
+        if (!sw.Valid()) {
+            return false;
+        }
+        const auto lo = sw.Min(), hi = sw.Max();
+        for (int i = 0; i < 6; ++i) {
+            const float* p = planes[i];
+            // The box corner farthest along the plane's normal.
+            const float d = p[0] * (p[0] >= 0.0f ? hi[0] : lo[0]) +
+                            p[1] * (p[1] >= 0.0f ? hi[1] : lo[1]) +
+                            p[2] * (p[2] >= 0.0f ? hi[2] : lo[2]) + p[3];
+            if (d < 0.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// The region `world_box` can shadow (CanShadowView's sweep): the AABB of the box and the box
+    /// moved by -light_dir * k, k = `length` cut short where a shadow ray from the receivers can
+    /// no longer reach it, then clipped to the receivers. Empty when it reaches none (or no moon).
+    [[nodiscard]] static RtShaders::RtBounds ShadowSweep(const RtShaders::RtBounds& world_box,
+                                                         const float light_dir[3], float length,
+                                                         const RtShaders::RtBounds* receivers) noexcept {
+        const RtShaders::RtBounds none = RtShaders::RtBounds::Empty();
         const float len2 = light_dir[0] * light_dir[0] + light_dir[1] * light_dir[1] +
                            light_dir[2] * light_dir[2];
         if (!world_box.Valid() || !(len2 > 0.0f) || !std::isfinite(len2)) {
-            return false;
+            return none;
         }
         const float inv = 1.0f / std::sqrt(len2);
         const float l[3] = {light_dir[0] * inv, light_dir[1] * inv, light_dir[2] * inv};
@@ -261,11 +288,11 @@ public:
                 } else if (l[c] < -1e-6f) {
                     k = std::min(k, (rhi[c] - lo[c]) / -l[c]);
                 } else if (hi[c] < rlo[c] || lo[c] > rhi[c]) {
-                    return false; // the ray never changes this coordinate
+                    return none; // the ray never changes this coordinate
                 }
             }
             if (!(k >= 0.0f)) {
-                return false;
+                return none;
             }
         }
         for (int c = 0; c < 3; ++c) {
@@ -274,22 +301,67 @@ public:
         }
         if (recv) {
             for (int c = 0; c < 3; ++c) {
-                if (hi[c] < rlo[c] || lo[c] > rhi[c]) {
-                    return false;
+                lo[c] = std::max(lo[c], rlo[c]);
+                hi[c] = std::min(hi[c], rhi[c]);
+                if (hi[c] < lo[c]) {
+                    return none;
                 }
             }
         }
-        for (int i = 0; i < 6; ++i) {
-            const float* p = planes[i];
-            // The box corner farthest along the plane's normal.
-            const float d = p[0] * (p[0] >= 0.0f ? hi[0] : lo[0]) +
-                            p[1] * (p[1] >= 0.0f ? hi[1] : lo[1]) +
-                            p[2] * (p[2] >= 0.0f ? hi[2] : lo[2]) + p[3];
-            if (d < 0.0f) {
-                return false;
-            }
+        return RtShaders::RtBounds::FromBox(lo, hi);
+    }
+
+    /// The share of the screen (0..1) the world box covers: its corners' bounding rectangle in
+    /// normalized device coordinates (view: world -> view 3x4 rows, view z forward; clip
+    /// x = xs * vx, y = ys * vy, w = vz), clipped to the screen. 0 when it is wholly behind the
+    /// camera, 1 when it reaches from behind the camera into view (it passes the camera).
+    [[nodiscard]] static float ScreenCoverage(const RtShaders::RtBounds& box,
+                                              const std::array<float, 12>& view, float xs,
+                                              float ys) noexcept {
+        if (!box.Valid()) {
+            return 0.0f;
         }
-        return true;
+        constexpr float near_z = 0.1f;
+        const auto lo = box.Min(), hi = box.Max();
+        float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
+        int behind = 0;
+        for (int i = 0; i < 8; ++i) {
+            const float p[3] = {(i & 1) ? hi[0] : lo[0], (i & 2) ? hi[1] : lo[1],
+                                (i & 4) ? hi[2] : lo[2]};
+            const float vx = view[0] * p[0] + view[1] * p[1] + view[2] * p[2] + view[3];
+            const float vy = view[4] * p[0] + view[5] * p[1] + view[6] * p[2] + view[7];
+            const float vz = view[8] * p[0] + view[9] * p[1] + view[10] * p[2] + view[11];
+            if (vz <= near_z) {
+                ++behind;
+                continue;
+            }
+            x0 = std::min(x0, xs * vx / vz), x1 = std::max(x1, xs * vx / vz);
+            y0 = std::min(y0, ys * vy / vz), y1 = std::max(y1, ys * vy / vz);
+        }
+        if (behind == 8) {
+            return 0.0f;
+        }
+        if (behind > 0) {
+            return 1.0f;
+        }
+        const float w = std::max(0.0f, std::min(x1, 1.0f) - std::max(x0, -1.0f));
+        const float h = std::max(0.0f, std::min(y1, 1.0f) - std::max(y0, -1.0f));
+        return w * h * 0.25f;
+    }
+
+    /// Indices of the `n` largest coverages (all when there are not more; unordered).
+    [[nodiscard]] static std::vector<size_t> LargestCoverage(std::span<const float> coverage,
+                                                             size_t n) {
+        std::vector<size_t> idx(coverage.size());
+        for (size_t i = 0; i < idx.size(); ++i) {
+            idx[i] = i;
+        }
+        if (idx.size() > n) {
+            std::nth_element(idx.begin(), idx.begin() + n, idx.end(),
+                             [&](size_t a, size_t b) { return coverage[a] > coverage[b]; });
+            idx.resize(n);
+        }
+        return idx;
     }
 
     /// Of kept candidates (their boxes, last drawn frames and draw identities: the draw without

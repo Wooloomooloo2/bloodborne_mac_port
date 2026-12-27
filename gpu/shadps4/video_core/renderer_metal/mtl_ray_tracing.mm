@@ -1050,7 +1050,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 "entries kept in the TLAS within %.0f units (BB_RT_KEEP_RADIUS; 0: persistent scene "
                 "off) for %u frames when their shadow can "
                 "reach a receiver in view and they duplicate no newer occurrence of their draw (the %zu "
-                "nearest; duplicate test every %u frames), others "
+                "with the largest shadow coverage; duplicate test every %u frames), others "
                 "evicted after "
                 "%u frames; soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (allocated, "
                 "and the scene captured, from the first time the shadows are on); debug view %u\n",
@@ -2020,10 +2020,10 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     // view (statics drawn lately near the camera, since the last area change, whose box swept
     // away from the moon meets the receivers in the frustum: RtCachePolicy::KeepInTlas), so a
     // caster behind the camera keeps its shadow when the camera turns. World-space BLASes as last
-    // built: the same identity transform, no refit. Candidates that duplicate a drawn entry or a
-    // newer candidate (another LOD, an old occurrence at the same place:
-    // RtCachePolicy::DistinctKept) are dropped, then the keep_max nearest are kept. Skipped
-    // while the persistent scene is off (BB_RT_KEEP_RADIUS=0).
+    // built: the same identity transform, no refit. Candidates that are old occurrences of a
+    // drawn or newer entry at the same place (RtCachePolicy::DistinctKept) are dropped, then the
+    // keep_max with the largest shadow coverage (ScreenCoverage of ShadowSweep) are kept.
+    // Skipped while the persistent scene is off (BB_RT_KEEP_RADIUS=0).
     u32 kept = 0, overlap = 0, candidates = 0;
     float keep_us = 0.0f;
     if (live && count < Impl::MaxInstances && s.policy.KeepMax() > 0 && s.policy_radius > 0.0f) {
@@ -2047,7 +2047,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             }
         }
         std::vector<Impl::Entry*> keep;
-        std::vector<float> keep_dist;
+        std::vector<float> keep_cover; ///< shadow coverage of each candidate (the cap ranks by it)
         const float r2 = s.policy_radius * s.policy_radius;
         for (auto& [key, e] : s.cache) {
             // Cheap tests first (most of the cache fails one), then the policy's own.
@@ -2070,7 +2070,10 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             }
             ++candidates;
             keep.push_back(&e);
-            keep_dist.push_back(info.distance);
+            // The cap ranks by the screen share of the region its shadow can fall on.
+            keep_cover.push_back(RtCachePolicy::ScreenCoverage(
+                RtCachePolicy::ShadowSweep(e.box, s.shadow_light, s.shadow_len, &s.receivers),
+                view, s.build_proj[0], s.build_proj[1]));
             s.drawn_boxes.push_back(e.box);
             last.push_back(e.last_used);
             groups.push_back(DrawGroup(key));
@@ -2099,20 +2102,17 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                     continue;
                 }
                 keep[out] = e;
-                keep_dist[out] = keep_dist[k];
+                keep_cover[out] = keep_cover[k];
                 ++out;
             }
             keep.resize(out);
-            keep_dist.resize(out);
+            keep_cover.resize(out);
         }
-        auto chosen = s.policy.NearestKept(keep_dist);
+        // The keep_max casters whose shadows can cover the most of the view (ScreenCoverage of
+        // ShadowSweep).
         const size_t room_left = Impl::MaxInstances - count;
-        if (chosen.size() > room_left) {
-            // Nearest first before trimming (NearestKept's selection is unordered).
-            std::sort(chosen.begin(), chosen.end(),
-                      [&](size_t a, size_t b) { return keep_dist[a] < keep_dist[b]; });
-            chosen.resize(room_left);
-        }
+        auto chosen =
+            RtCachePolicy::LargestCoverage(keep_cover, std::min(s.policy.KeepMax(), room_left));
         for (const size_t k : chosen) {
             Impl::Entry* e = keep[k];
             MTLAccelerationStructureInstanceDescriptor d{};
