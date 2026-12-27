@@ -157,6 +157,10 @@ public:
         u32 bones{};                ///< bones in its palette(s) (48 bytes each), for the refit log
         const float* model{};       ///< 3x4 rows of the 416-byte model constants or null
         const float* inv_view{};    ///< the camera's view-to-world 3x4 rows or null
+        /// Its pixel shader discards (alpha-tested foliage, cards, dithered fades): in the TLAS
+        /// under RtMaskAlpha; where only such geometry is in a shadow ray's way the pixel keeps
+        /// the game's cascade shadow (made with the alpha test). The tracer tests no alpha.
+        bool alpha_tested{};
     };
     /// Registers the draw; true when its positions are wanted this frame (a miss, an update or a
     /// refresh): the rasterizer then gives it an object-motion parameter and calls SetPositions.

@@ -69,10 +69,13 @@ id<MTLTexture> Texture(id<MTLDevice> dev, MTLPixelFormat format, MTLTextureUsage
     return [dev newTextureWithDescriptor:d];
 }
 
-float ResultAt(id<MTLTexture> t, u32 x, u32 y) {
-    __fp16 v = 0;
-    [t getBytes:&v bytesPerRow:W * 2 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
-    return float(v);
+/// The trace result's .r (visibility; RG16Float: .g is the share deferred to the game's mask).
+float ResultAt(id<MTLTexture> t, u32 x, u32 y, u32 channel = 0) {
+    __fp16 v[2] = {0, 0};
+    const u32 channels = t.pixelFormat == MTLPixelFormatRG16Float ? 2 : 1;
+    [t getBytes:v bytesPerRow:W * 2 * channels fromRegion:MTLRegionMake2D(x, y, 1, 1)
+        mipmapLevel:0];
+    return float(v[std::min(channel, channels - 1)]);
 }
 
 /// A TLAS of one instance of `blas` (MTLPackedFloat4x3 `packed`), as the renderer builds it.
@@ -82,12 +85,12 @@ struct Tlas {
     MTLInstanceAccelerationStructureDescriptor* desc;
 };
 Tlas MakeTlas(id<MTLDevice> dev, id<MTLAccelerationStructure> blas,
-              const std::array<float, 12>& packed) {
+              const std::array<float, 12>& packed, u32 mask = 0xff) {
     Tlas t{};
     MTLAccelerationStructureInstanceDescriptor d{};
     std::memcpy(&d.transformationMatrix, packed.data(), sizeof(packed));
     d.options = MTLAccelerationStructureInstanceOptionOpaque;
-    d.mask = 0xff;
+    d.mask = mask;
     d.accelerationStructureIndex = 0;
     t.instances = [dev newBufferWithBytes:&d length:sizeof(d) options:MTLResourceStorageModeShared];
     // Sized as the renderer does: for many instances, with no BLAS list yet.
@@ -511,8 +514,10 @@ void TestRenderer() {
     void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
     const std::array<float, 12> identity = Identity3x4();
 
+    bool alpha_a = false; // draw A's pixel shader discards (alpha-tested)
     const auto draw = [&](u64 shader, u32 store, bool skinned = false) {
         RayTracing::DrawInput in{};
+        in.alpha_tested = shader == 0xa11ce && alpha_a;
         in.key = {.shader = shader, .geometry = 1, .index_count = 6, .instances = 1,
                   .vertices = {0, 6}};
         in.triangle_list = true;
@@ -688,6 +693,32 @@ void TestRenderer() {
           "idle 125 frames under the high-water mark: cached %u, want %u (4)", c.cached,
           cached_all);
 
+    // Alpha-tested draws (Task 7): A, the blocker, with a discarding pixel shader. Its shadow
+    // then stays the game's (the mask keeps blue 30 behind it); opaque, the traced shadow
+    // darkens those pixels.
+    const auto shadowed = [&] {
+        std::vector<u8> px(W * H * 4);
+        [mask getBytes:px.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H)
+           mipmapLevel:0];
+        u32 n = 0;
+        for (u32 i = 0; i < W * H; ++i) {
+            n += px[i * 4 + 2] < 30 ? 1 : 0;
+        }
+        return n;
+    };
+    RayTracing::SetShadows(true);
+    reset_mask();
+    frame(false);
+    const u32 opaque_dark = shadowed();
+    alpha_a = true;
+    reset_mask();
+    frame(false);
+    const u32 alpha_dark = shadowed(), alpha_written = mask_changed();
+    alpha_a = false;
+    CHECK(opaque_dark > 0 && alpha_dark == 0 && alpha_written > 0,
+          "alpha-tested blocker: %u pixels darker than the game's (opaque: %u), %u written",
+          alpha_dark, opaque_dark, alpha_written);
+
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);
     const u64 traces_before = rt.GetCounters().traces;
@@ -764,7 +795,7 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
     std::vector<float> depth_data(BW * BH, zs + zo / 40.0f);
     [depth replaceRegion:MTLRegionMake2D(0, 0, BW, BH) mipmapLevel:0 withBytes:depth_data.data()
              bytesPerRow:BW * 4];
-    d.pixelFormat = MTLPixelFormatR16Float;
+    d.pixelFormat = MTLPixelFormatRG16Float;
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> result = [dev newTextureWithDescriptor:d];
@@ -1051,7 +1082,7 @@ int main(int argc, char** argv) {
         std::vector<float> depth_data(W * H, zs + zo / 10.0f);
         [depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:depth_data.data()
                  bytesPerRow:W * 4];
-        id<MTLTexture> result = Texture(dev, MTLPixelFormatR16Float,
+        id<MTLTexture> result = Texture(dev, MTLPixelFormatRG16Float,
                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         // The live scene colour: RGBA8, ShaderRead | RenderTarget (not shader-writable).
         id<MTLTexture> color = Texture(dev, MTLPixelFormatRGBA8Unorm,
@@ -1067,8 +1098,10 @@ int main(int argc, char** argv) {
         mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         mpd.colorAttachments[0].blendingEnabled = YES;
         mpd.colorAttachments[0].writeMask = MTLColorWriteMaskBlue;
-        mpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor;
-        mpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+        // Replace by the fragment's alpha (strength x the traced share: an alpha-tested occluder
+        // defers the pixel to the game's own cascade value).
+        mpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        mpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         mpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
         mpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
         id<MTLRenderPipelineState> mask_pso = [dev newRenderPipelineStateWithDescriptor:mpd
@@ -1090,9 +1123,11 @@ int main(int argc, char** argv) {
 
         const auto run = [&](u32 mode, bool do_blend,
                              std::array<float, 12> view_now = Identity3x4(), float cone = 0.0f,
-                             u32 rays = 1, std::array<float, 12> to_world = Identity3x4()) {
-            Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()));
+                             u32 rays = 1, std::array<float, 12> to_world = Identity3x4(),
+                             u32 inst_mask = 0xff) {
+            Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()), inst_mask);
             TraceParams tp{};
+            tp.strength = 1.0f;
             tp.cone = cone;
             tp.rays = rays;
             tp.frame = 3;
@@ -1218,6 +1253,51 @@ int main(int argc, char** argv) {
         [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
         CHECK(px[0] == 10 && px[2] == 255 && px[3] == 40, "mask corner %u %u %u %u, want 10 20 255 40",
               px[0], px[1], px[2], px[3]);
+
+        // Alpha-tested foliage (Task 7): the quad as an alpha-tested draw's instance (RtMaskAlpha)
+        // whose texture is transparent on its left half. The tracer does not test alpha: such an
+        // occluder defers the pixel to the game's own cascade shadow, which the game rendered
+        // with the alpha test (here: shadow only behind the right half). So the shadow comes only
+        // from the right half; the same quad opaque (RtMaskOpaque) shadows both halves.
+        {
+            std::vector<u8> game(W * H * 4);
+            for (u32 y = 0; y < H; ++y) {
+                for (u32 x = 0; x < W; ++x) {
+                    u8* q = &game[(y * W + x) * 4];
+                    q[0] = 10, q[1] = 20, q[3] = 40;
+                    // The game's shadow of the opaque right half: x in [0, 1] on the plane.
+                    q[2] = (x >= 32 && x < 38 && y >= 28 && y < 36) ? 0 : 255;
+                }
+            }
+            const auto reset_game = [&] {
+                [mask replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
+                          withBytes:game.data() bytesPerRow:W * 4];
+            };
+            const auto blue = [&](u32 x, u32 y) {
+                u8 b[4];
+                [mask getBytes:b bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(x, y, 1, 1)
+                   mipmapLevel:0];
+                return int(b[2]);
+            };
+            reset_game();
+            run(3, true, Identity3x4(), 0.0f, 4, Identity3x4(), Vulkan::RtShaders::RtMaskAlpha);
+            CHECK(ResultAt(result, 29, 32) == 0.0f && ResultAt(result, 29, 32, 1) == 1.0f &&
+                      ResultAt(result, 2, 2) == 1.0f && ResultAt(result, 2, 2, 1) == 0.0f,
+                  "alpha-tested: behind the quad lit %g deferred %g, corner lit %g deferred %g",
+                  ResultAt(result, 29, 32), ResultAt(result, 29, 32, 1), ResultAt(result, 2, 2),
+                  ResultAt(result, 2, 2, 1));
+            CHECK(blue(29, 32) == 255 && blue(34, 32) == 0 && blue(2, 2) == 255,
+                  "alpha-tested quad: left half %d (want lit 255), right half %d (want 0), corner "
+                  "%d",
+                  blue(29, 32), blue(34, 32), blue(2, 2));
+            reset_game();
+            run(3, true, Identity3x4(), 0.0f, 4, Identity3x4(), Vulkan::RtShaders::RtMaskOpaque);
+            CHECK(blue(29, 32) == 0 && blue(34, 32) == 0 && blue(2, 2) == 255,
+                  "opaque quad: left %d right %d (want 0 0), corner %d", blue(29, 32),
+                  blue(34, 32), blue(2, 2));
+            [mask replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
+                      withBytes:mask_init.data() bytesPerRow:W * 4];
+        }
 
         // A cached BLAS seen from a camera 5 units further back: the TLAS instance moves it.
         run(1, false, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5});

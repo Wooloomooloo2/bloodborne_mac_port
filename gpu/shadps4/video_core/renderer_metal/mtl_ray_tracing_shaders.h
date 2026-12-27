@@ -117,12 +117,23 @@ struct alignas(16) TraceParams {
     /// Shadow-ray length by distance: light.w near, growing with view depth (ray_per_depth units
     /// per unit) up to ray_far; ray_far <= light.w: light.w everywhere.
     float ray_far = 0.0f, ray_per_depth = 0.0f;
-    std::array<float, 2> pad2{};
+    /// The moon mask pass: how much of the traced visibility replaces the game's cascade value
+    /// (the fade-in while geometry is missing, BB_RT_SHADOW_STRENGTH).
+    float strength = 1.0f;
+    float pad2 = 0.0f;
 };
 static_assert(sizeof(TraceParams) == 160);
 
+/// TLAS instance masks: opaque draws, and draws whose pixel shader discards (alpha-tested
+/// foliage, cards, dithered fades). Shadow rays stop at opaque geometry; where only alpha-tested
+/// geometry is in the way the pixel keeps the game's own cascade shadow (the game renders its
+/// shadow map with the alpha test; the tracer does not).
+inline constexpr u32 RtMaskOpaque = 1u, RtMaskAlpha = 2u;
+
 inline constexpr const char* kSource = R"MSL(
 #include <metal_stdlib>
+#define RT_MASK_OPAQUE 1u
+#define RT_MASK_ALPHA 2u
 #include <metal_raytracing>
 using namespace metal;
 using namespace metal::raytracing;
@@ -159,7 +170,7 @@ struct TraceParams {
     float2 mask_size;
     float4 to_world[3];
     float ray_far, ray_per_depth;
-    float2 pad2;
+    float strength, pad2;
 };
 
 // Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
@@ -264,6 +275,17 @@ static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant Tra
     return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
 }
 
+// One shadow ray: (1, 0) lit, (0, 0) opaque geometry in the way, (0, 1) only alpha-tested
+// geometry in the way (the pixel defers to the game's cascade shadow for this ray).
+static float2 ShadowRay(thread intersector<instancing>& isect, ray r,
+                        instance_acceleration_structure accel) {
+    if (isect.intersect(r, accel, RT_MASK_OPAQUE).type == intersection_type::triangle) {
+        return float2(0.0, 0.0);
+    }
+    return isect.intersect(r, accel, RT_MASK_ALPHA).type == intersection_type::triangle
+               ? float2(0.0, 1.0) : float2(1.0, 0.0);
+}
+
 kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                      instance_acceleration_structure accel [[buffer(1)]],
                      texture2d<float, access::read> depth [[texture(0)]],
@@ -276,7 +298,7 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
     intersector<instancing> isect;
     isect.assume_geometry_type(geometry_type::triangle);
     isect.force_opacity(forced_opacity::opaque);
-    float value;
+    float value, defer = 0.0;
     if (p.mode == 1u) {
         // Primary ray: grey = exp(-distance / range), -1 = miss.
         const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
@@ -311,6 +333,9 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
             if (dot(n, L) <= 0.0) {
                 value = 0.0; // facing away from the light
             } else {
+                // Per ray: opaque geometry in the way = shadowed; else alpha-tested geometry in
+                // the way = deferred to the game's cascade shadow (.g, the deferred share); else
+                // lit (.r, the lit share of all rays).
                 const float3 origin =
                     ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
                 const float ray_len = p.ray_far > p.light.w
@@ -325,23 +350,28 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                     const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
                     const float noise = fract(52.9829189 * fract(dot(q, float2(0.06711056, 0.00583715))));
                     const uint count = max(p.rays, 1u);
-                    float lit = 0.0;
+                    float lit = 0.0, deferred = 0.0;
                     for (uint i = 0u; i < count; ++i) {
                         const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
                         const float angle = (noise + float(i) * 0.381966) * 6.2831853;
                         const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
                         ray r(origin, DirToWorld(p.to_world, dir), 0.0, ray_len);
-                        lit += isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                        const float2 o = ShadowRay(isect, r, accel);
+                        lit += o.x;
+                        deferred += o.y;
                     }
                     value = lit / float(count);
+                    defer = deferred / float(count);
                 } else {
                     ray r(origin, DirToWorld(p.to_world, L), 0.0, ray_len);
-                    value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                    const float2 o = ShadowRay(isect, r, accel);
+                    value = o.x;
+                    defer = o.y;
                 }
             }
         }
     }
-    result.write(float4(value), gid);
+    result.write(float4(value, defer, 0.0, 0.0), gid);
 }
 
 // Fullscreen composite into the scene colour (a render target: render pass with blending).
@@ -381,18 +411,24 @@ fragment float4 rt_mask(FsOut in [[stage_in]], constant TraceParams& p [[buffer(
     const float2 scene = floor(in.pos.xy) * p.size / p.mask_size;
     const int2 c = min(int2(scene) / int(p.scale), int2(p.trace_size) - 1);
     const float zc = ViewZ(depth, int2(scene), p);
-    float sum = 0.0, weight = 0.0;
+    float lit = 0.0, traced = 0.0, weight = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             const int2 q = clamp(c + int2(dx, dy), int2(0), int2(p.trace_size) - 1);
             const float z = ViewZ(depth, q * int(p.scale), p);
             const float w = (dx == 0 && dy == 0) || abs(z - zc) <= p.depth_tol * zc ? 1.0 : 0.0;
-            sum += w * result.read(uint2(q)).r;
+            const float2 r = result.read(uint2(q)).rg;
+            lit += w * r.x;
+            traced += w * (1.0 - r.y);
             weight += w;
         }
     }
-    const float v = sum / max(weight, 1.0);
-    return float4(v, v, v, v);
+    // The visibility among the rays not deferred replaces the game's value by strength x their
+    // share (blend: src * a + dst * (1 - a)). The min pipeline (BB_RT_SHADOW_MIN) ignores a: a
+    // pixel with every ray deferred is 1 there, so the game's value wins.
+    const float share = traced / max(weight, 1.0);
+    const float v = traced > 0.0 ? lit / traced : 1.0;
+    return float4(v, v, v, p.strength * share);
 }
 )MSL";
 

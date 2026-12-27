@@ -1245,6 +1245,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .model = has_model ? model.data() : nullptr,
                     .inv_view = camera_motion->HasCamera()
                                     ? camera_motion->CurrentInvView().data() : nullptr,
+                    .alpha_tested = [&] {
+                        const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+                        return fs && fs->has_discard;
+                    }(),
                 });
             }
             if (motion_draw && ((moving && vectors) || rt_wants)) {

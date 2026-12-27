@@ -331,6 +331,7 @@ struct RayTracing::Impl {
         u32 tris = 0;
         bool refittable = false;
         bool character = false;       ///< drawn last as a character: not kept while off screen
+        bool alpha_tested = false;    ///< its pixel shader discards (instance mask RtMaskAlpha)
         bool has_bounds = false;      ///< box read back from a gather
         u64 bounds_frame = 0;         ///< the frame of the gather that gave the box
         RtBounds box = RtBounds::Empty(); ///< world-space bounds
@@ -401,6 +402,7 @@ struct RayTracing::Impl {
         u32 bones = 0;
         float delta = -1.0f;   ///< model translation change (classified draws), -1: unknown
         bool character = false, changing = false;
+        bool alpha_tested = false; ///< DrawInput::alpha_tested
     };
     /// Characters (a character-size skeleton, one instance) refit every frame; other changing
     /// draws (wind-animated foliage, small palettes, instanced skinning) every other_every frames,
@@ -651,9 +653,10 @@ const RayTracing::Impl::Composite& RayTracing::Impl::CompositePipelines(MTLPixel
         } else {
             // The mask's blue channel (.z, cascade shadow) only; .x SSAO and .w stay.
             a.writeMask = MTLColorWriteMaskBlue;
-            if (m == 1) { // replace, by the blend colour (strength): src * k + dst * (1 - k)
-                a.sourceRGBBlendFactor = MTLBlendFactorBlendColor;
-                a.destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+            if (m == 1) { // replace by the fragment's alpha (strength x the share not deferred
+                          // to the game's value by alpha-tested occluders): src * a + dst * (1 - a)
+                a.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
             } else { // min(game cascade, traced)
                 a.rgbBlendOperation = MTLBlendOperationMin;
                 a.sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -681,7 +684,7 @@ id<MTLTexture> RayTracing::Impl::EnsureTarget(Target& t, u32 w, u32 h, const cha
         scheduler.Finish(); // the old texture may be in flight (unretained references)
     }
     MTLTextureDescriptor* d =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
                                                            width:w
                                                           height:h
                                                        mipmapped:NO];
@@ -1511,6 +1514,7 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         .delta = delta,
         .character = character,
         .changing = in.skinned,
+        .alpha_tested = in.alpha_tested,
     });
     if (s.capture == 0) {
         return true;
@@ -1631,6 +1635,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         // Drawn this frame: never evicted to make room for this frame's builds.
         it->second.last_used = s.frame;
         it->second.character = fd.character;
+        it->second.alpha_tested = fd.alpha_tested;
         if (fd.skinned || fd.palette != it->second.palette) {
             prio[i] = fd.character ? 0 : 1;
         }
@@ -1873,7 +1878,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         MTLAccelerationStructureInstanceDescriptor d{};
         std::memcpy(&d.transformationMatrix, m.data(), sizeof(m));
         d.options = MTLAccelerationStructureInstanceOptionOpaque;
-        d.mask = 0xff;
+        d.mask = e->alpha_tested ? RtMaskAlpha : RtMaskOpaque;
         d.intersectionFunctionTableOffset = 0;
         d.accelerationStructureIndex = count;
         inst[count++] = d;
@@ -1976,7 +1981,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             MTLAccelerationStructureInstanceDescriptor d{};
             std::memcpy(&d.transformationMatrix, identity.data(), sizeof(identity));
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = 0xff;
+            d.mask = e->alpha_tested ? RtMaskAlpha : RtMaskOpaque;
             d.intersectionFunctionTableOffset = 0;
             d.accelerationStructureIndex = count;
             inst[count++] = d;
@@ -2204,7 +2209,7 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         float strength;
         TraceParams params;
     };
-    const TraceCmd f{
+    TraceCmd f{
         .s = &s,
         .slot = &slot,
         .timing = timed ? timing : nullptr,
@@ -2218,6 +2223,8 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         .strength = float(s.strength * (mask && !s.shadow_min ? s.blend : 1.0)),
         .params = params,
     };
+    // The mask pass replaces by strength x the share of rays not deferred (rt_mask's alpha).
+    f.params.strength = f.strength;
     scheduler.EndRendering();
     scheduler.Record([f](Metal::Encoder& e) {
         Impl& s = *f.s;
