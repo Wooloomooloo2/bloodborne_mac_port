@@ -864,3 +864,19 @@ target (timings still valid).
   is complete at the light pass). The PC tracer's lessons: off-screen canopy vanishes from the AS
   (they kept the game's mask by default for that reason), alpha-tested cards need an any-hit
   alpha test, and a soft moon cone plus temporal filtering hides the per-frame noise.
+
+## After merging master (2026-12-27, release-0.8)
+
+Merged `spike-rt-metal` into master e19d438 (online play) with no conflicts.
+`build_macos.sh --test`: all suites pass, including `rt-metal-test` (MSL cache check on a fresh cache).
+Traversal (scratch harness, `BB_RT=1 BB_RT_SHADOWS=1`, 7816 frames):
+
+| run | frames >20 ms | GPU avg ms | GPU p95 ms |
+| --- | --- | --- | --- |
+| iteration 8, order keys, RT (reference) | 24 | 13.56 | 17.84 |
+| iteration 8 baseline (reference) | 14 | 11.01 | 12.35 |
+| merged, RT | 17 | 9.56 | 12.91 |
+| merged, baseline | 7 | 8.20 | 11.72 |
+
+Both merged runs are faster than the reference (the Mac was in a different state); the RT cost over
+baseline (+1.4 ms avg, +1.2 ms p95) is smaller than in the spike (+2.5 / +5.5). No regression from the merge.
