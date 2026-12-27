@@ -890,3 +890,40 @@ Traversal (scratch harness, `BB_RT=1 BB_RT_SHADOWS=1`, 7816 frames):
 
 Both merged runs are faster than the reference (the Mac was in a different state); the RT cost over
 baseline (+1.4 ms avg, +1.2 ms p95) is smaller than in the spike (+2.5 / +5.5). No regression from the merge.
+
+## Persistent scene (0.8 Task 5, 2026-12-27)
+
+The game draws only what the camera sees, but shadows come from behind it too. Cache entries not
+drawn this frame now stay in the TLAS when `RtCachePolicy::KeepInTlas` (`mtl_rt_cache_policy.h`,
+pure, tested in `rt-metal-test`) says so: static (not a character: off-screen poses are stale;
+swaying foliage counts as static), drawn within the last 1800 frames (30 s at 60), within 200
+world units of the camera (the inverse view's translation) measured to the entry's world-space
+bounds centre, and drawn since the last area change. They go in as built (world space, identity
+transform, no refit), nearest first if the 8192-instance TLAS is full. The bounds come from the
+gather kernel (per-draw atomic min/max on order-preserving uints, one set per SIMD group when the
+group gathers one draw) and are read back once the GPU has finished that frame.
+
+Eviction: not kept and unused for 120 frames (`BB_RT_EVICT_FRAMES`); under pool pressure in the
+policy's order (previous area, then not kept, then kept; oldest first, then farthest) down to the
+cap minus 1/16, never an entry drawn this frame (a pre-pass marks this frame's hits first). Pool
+cap = min(768 MiB, 4% of physical memory) (`BB_RT_BLAS_MB` still overrides). Area change: more than
+60% of at least 32 drawn keys never seen before (not within 60 frames of the last one), or no
+G-buffer draws for more than 30 frames (a loading screen). Debug knobs: `BB_RT_KEEP_RADIUS`,
+`BB_RT_KEEP_FRAMES`. CSV columns `kept_offscreen`, `pool_mib`, `area_change`.
+
+Traversal (scratch harness, RT on by itself on the M4 Max, 7816 frames; t3 = Task 3, t4tog = Task 4
+with 91 live toggles):
+
+| run | >20 ms | >30 ms | GPU avg | GPU p95 | TLAS ms | trace ms avg/p95 | misses | miss_evicted |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| t3 | 32 | 31 | 9.76 | 12.00 | 0.49 | 0.63 / 1.40 | 44,396 | 27,828 |
+| t4tog | 14 | 14 | 9.62 | 12.13 | 0.53 | 0.66 / 1.16 | 26,988 | 13,856 |
+| t5 (this) | 18 | 18 | 10.08 | 14.01 | 0.76 | 0.94 / 2.38 | 24,645 | 10,571 |
+
+Kept off screen: 1,038 average, 1,538 max (by fifth of the route 527 / 960 / 1,284 / 1,284 /
+1,133); the pool reaches the 768 MiB cap (max 768.0) and holds there. Misses per frame by fifth
+6.0 / 3.7 / 1.3 / 1.2 / 3.0 (t3: 7.0 / 5.8 / 3.5 / 4.5 / 6.8), miss_evicted 0.35 / 2.0 / 0.79 /
+1.1 / 2.3 (t3: 1.2 / 3.9 / 2.3 / 4.2 / 5.6). One area change, at RT frame 30 (the loading screen
+before the save is in; the route itself has no loading screen and the 60% rule never fired on
+it). The cost: TLAS +0.27 ms and trace +0.31 ms on average from ~3.4x the instances (backlog,
+Performance). Single runs; Task 8 does alternating A/Bs.

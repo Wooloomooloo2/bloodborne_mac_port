@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
+#include "video_core/renderer_metal/mtl_rt_cache_policy.h"
 #ifdef BB_RT_RENDERER_TEST
 #include "bbport_settings.h"
 #include "shader_recompiler/runtime_info.h"
@@ -175,6 +176,101 @@ void TestQuality() {
           "out-of-range quality is medium");
 }
 
+/// The persistent scene (mtl_rt_cache_policy.h): which undrawn entries stay in the TLAS, which
+/// expire, and the eviction order under pool pressure. No GPU.
+void TestCachePolicy() {
+    using Vulkan::RtCacheEntryInfo;
+    using Vulkan::RtCachePolicy;
+    constexpr u64 MiB = 1ull << 20;
+    // The cap: min(768 MiB, 4% of physical memory).
+    CHECK(Vulkan::RtPoolCap(48ull << 30) == 768 * MiB, "48 GB: cap %llu MiB",
+          (unsigned long long)(Vulkan::RtPoolCap(48ull << 30) / MiB));
+    CHECK(Vulkan::RtPoolCap(16ull << 30) == (16ull << 30) / 25, "16 GB: cap 4%%");
+    CHECK(Vulkan::RtPoolCap(8ull << 30) == (8ull << 30) / 25, "8 GB: cap 4%%");
+    CHECK(RtCachePolicy::DefaultKeepRadius == 200.0f && RtCachePolicy::DefaultIdleFrames == 1800,
+          "defaults: radius %g, idle %u", double(RtCachePolicy::DefaultKeepRadius),
+          RtCachePolicy::DefaultIdleFrames);
+
+    RtCachePolicy p(100 * MiB, 200.0f, 1800);
+    p.BeginFrame(1000);
+    const auto entry = [](u64 last, float dist, bool skinned = false, u64 bytes = MiB) {
+        return RtCacheEntryInfo{bytes, last, dist, skinned, last == 1000};
+    };
+    // A static entry 150 units away, not drawn for 600 frames: kept. 250 away: not.
+    CHECK(p.KeepInTlas(entry(400, 150.0f)), "static at 150, idle 600: kept");
+    CHECK(!p.KeepInTlas(entry(400, 250.0f)), "static at 250: not kept");
+    CHECK(!p.KeepInTlas(entry(400, INFINITY)), "bounds not known yet: not kept");
+    CHECK(!p.KeepInTlas(entry(400, NAN)), "NaN distance: not kept");
+    // Idle longer than idle_frames: not kept, and expired.
+    {
+        RtCachePolicy q(100 * MiB, 200.0f, 1800);
+        q.BeginFrame(5000);
+        const RtCacheEntryInfo idle{MiB, 5000 - 1801, 10.0f, false, false};
+        const RtCacheEntryInfo held{MiB, 5000 - 1800, 10.0f, false, false};
+        CHECK(!q.KeepInTlas(idle) && q.Expired(idle), "idle past 1800 frames: not kept, expired");
+        CHECK(q.KeepInTlas(held), "idle 1800 frames: still kept");
+    }
+    CHECK(!p.Expired(entry(400, 150.0f)), "a kept entry does not expire");
+    // Characters off screen: never kept (stale poses); drawn ones always are.
+    CHECK(!p.KeepInTlas(entry(999, 5.0f, true)), "skinned, not drawn this frame: not kept");
+    CHECK(p.KeepInTlas(entry(1000, 5.0f, true)), "skinned, drawn this frame: kept");
+    CHECK(p.KeepInTlas(entry(1000, 5000.0f)), "drawn this frame: kept whatever the distance");
+    CHECK(!p.Expired(entry(950, 5000.0f)) && p.Expired(entry(870, 5000.0f)),
+          "not kept: expires after 120 idle frames");
+
+    // Eviction order: outside the radius first, then the oldest; never a drawn entry.
+    const std::vector<RtCacheEntryInfo> pool{
+        entry(900, 50.0f),         // 0: in radius, recent
+        entry(990, 300.0f),        // 1: outside the radius, very recent
+        entry(500, 20.0f),         // 2: in radius, oldest
+        entry(1000, 900.0f),       // 3: drawn this frame
+        entry(800, 400.0f),        // 4: outside, older than 1
+        entry(995, 10.0f, true),   // 5: a character off screen (not kept)
+    };
+    auto order = p.EvictionOrder(pool, 1000 * MiB);
+    const std::vector<size_t> want{4, 1, 5, 2, 0};
+    CHECK(order == want, "eviction order %s",
+          [&] {
+              std::string s;
+              for (size_t i : order) s += std::to_string(i) + " ";
+              return s;
+          }()
+              .c_str());
+    CHECK(std::find(order.begin(), order.end(), size_t(3)) == order.end(),
+          "the drawn entry is never evicted");
+    // Only as much as needed: 6 MiB used, cap 100, 96 more needs 2 MiB (the first two).
+    order = p.EvictionOrder(pool, 96 * MiB);
+    CHECK(order.size() == 2 && order[0] == 4 && order[1] == 1, "partial eviction: %zu entries",
+          order.size());
+    CHECK(p.EvictionOrder(pool, 10 * MiB).empty(), "fits: nothing evicted");
+
+    // Area change: every undrawn entry goes first and none is kept.
+    p.OnAreaChange();
+    for (size_t i = 0; i < pool.size(); ++i) {
+        if (!pool[i].drawn_this_frame) {
+            CHECK(!p.KeepInTlas(pool[i]), "after an area change entry %zu is not kept", i);
+        }
+    }
+    p.BeginFrame(1001);
+    const RtCacheEntryInfo fresh{MiB, 1001, 30.0f, false, true};
+    const RtCacheEntryInfo new_area_undrawn{MiB, 1000, 30.0f, false, false}; // drawn at the change
+    std::vector<RtCacheEntryInfo> after{fresh, new_area_undrawn};
+    for (auto e : pool) {
+        e.drawn_this_frame = false;
+        after.push_back(e);
+    }
+    CHECK(p.KeepInTlas(new_area_undrawn), "drawn on the area change frame: kept after");
+    order = p.EvictionOrder(after, 1000 * MiB);
+    CHECK(order.size() == after.size() - 1 && order.back() == 1,
+          "after an area change the old area goes first, the new area's entry last (%zu, last %zu)",
+          order.size(), order.empty() ? size_t(99) : order.back());
+    for (size_t i = 2; i < after.size(); ++i) {
+        CHECK(!p.KeepInTlas(after[i]), "old-area entry %zu not kept", i);
+        CHECK(p.Expired(after[i]) == (1001 - after[i].last_used_frame > 120),
+              "old-area entry %zu expires after 120 idle frames", i);
+    }
+}
+
 #ifdef BB_RT_RENDERER_TEST
 /// The renderer's RayTracing on a Metal::Device: two draws (a blocker quad in front of a depth
 /// plane, a small quad beside it), the shadowed directional light draw with its cbLight and
@@ -264,23 +360,35 @@ void TestRenderer() {
     void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
     const std::array<float, 12> identity = Identity3x4();
 
-    const auto draw = [&](u64 shader, u32 store) {
+    const auto draw = [&](u64 shader, u32 store, bool skinned = false) {
         RayTracing::DrawInput in{};
         in.key = {.shader = shader, .geometry = 1, .index_count = 6, .instances = 1,
                   .vertices = {0, 6}};
         in.triangle_list = true;
         in.index_count = 6;
+        in.skinned = skinned; // no model constants: classified as a character
         if (rt.AddDraw(in)) {
             const u32 param[8] = {store, 0, 6, 0, 0, 0, 1, 0};
             rt.SetPositions(param);
         }
     };
-    /// One frame: the draws, then the shadowed directional light draw.
-    const auto frame = [&](bool with_b) {
+    /// One frame: the draws, then the shadowed directional light draw; the camera at z = cam_z
+    /// (world units); `with_c`: a character (skinned) draw too; `draws` false: none (a loading
+    /// screen).
+    const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
+                           bool draws = true) {
+        std::array<float, 12> view = identity, inv_view = identity;
+        view[11] = -cam_z;
+        inv_view[11] = cam_z;
         rt.OnFrameStart();
-        draw(0xa11ce, 1);
-        if (with_b) {
+        if (draws) {
+            draw(0xa11ce, 1);
+        }
+        if (draws && with_b) {
             draw(0xb0b, 20);
+        }
+        if (draws && with_c) {
+            draw(0xc0c, 20, true);
         }
         rt.OnLightDraw({
             .ps_hash = 0xd92266b9u,
@@ -291,8 +399,8 @@ void TestRenderer() {
             .width = W,
             .height = H,
             .proj = {xs, ys, zs, zo},
-            .view = identity,
-            .inv_view = identity,
+            .view = view,
+            .inv_view = inv_view,
             .jitter = {0.0f, 0.0f},
         });
         scheduler.Finish();
@@ -358,8 +466,52 @@ void TestRenderer() {
     CHECK(RayTracing::LastCostMs() > 0.0f, "cost %g ms, want a measurement",
           double(RayTracing::LastCostMs()));
 
+    // Persistent scene: B and a character C drawn, then off screen (only A drawn). B (static,
+    // near the camera) stays in the TLAS; C (a stale pose) does not.
+    RayTracing::SetShadows(true);
+    for (int i = 0; i < 10; ++i) {
+        frame(true, 0.0f, true); // builds C; every entry's bounds read back
+    }
+    c = rt.GetCounters();
+    CHECK(c.cached == 3 && c.instances == 3 && c.kept == 0,
+          "all drawn: cached %u, instances %u, kept %u, want 3 3 0", c.cached, c.instances, c.kept);
+    frame(false);
+    c = rt.GetCounters();
+    CHECK(c.instances == 2 && c.kept == 1,
+          "B off screen: instances %u, kept %u, want 2 1 (B kept, character C not)", c.instances,
+          c.kept);
+    // The camera 500 units away: B is outside the keep radius (A stays: drawn).
+    frame(false, -500.0f);
+    c = rt.GetCounters();
+    CHECK(c.instances == 1 && c.kept == 0, "far camera: instances %u, kept %u, want 1 0",
+          c.instances, c.kept);
+    frame(false);
+    CHECK(rt.GetCounters().kept == 1, "back near: B kept again (%u)", rt.GetCounters().kept);
+    // A loading screen (no G-buffer draws for more than 30 frames): an area change; after it
+    // nothing undrawn is kept, and the old entries are still cached until they expire.
+    const u64 changes = c.area_changes;
+    for (int i = 0; i < 32; ++i) {
+        frame(false, 0.0f, false, false);
+    }
+    frame(false);
+    c = rt.GetCounters();
+    CHECK(c.area_changes == changes + 1, "loading screen: %llu area changes, want %llu",
+          (unsigned long long)c.area_changes, (unsigned long long)(changes + 1));
+    CHECK(c.instances == 1 && c.kept == 0 && c.cached == 3,
+          "after the area change: instances %u, kept %u, cached %u, want 1 0 3", c.instances,
+          c.kept, c.cached);
+    for (int i = 0; i < 125; ++i) {
+        frame(false);
+    }
+    c = rt.GetCounters();
+    CHECK(c.cached == 1, "old-area entries expire after 120 idle frames: cached %u, want 1",
+          c.cached);
+    CHECK(c.pool_cap > 0 && c.pool_cap <= (768ull << 20), "pool cap %llu",
+          (unsigned long long)c.pool_cap);
+
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);
+    const u64 traces_before = rt.GetCounters().traces;
     rt.Disable("test failure");
     CHECK(RayTracing::Unavailable() && !RayTracing::Active() && !rt.Enabled(),
           "Disable: unavailable");
@@ -377,7 +529,7 @@ void TestRenderer() {
               "overlay row after Disable: usable %d, note '%s'", int(row.usable), row.note);
     }
     frame(true);
-    CHECK(rt.GetCounters().traces == 2, "unavailable: no trace");
+    CHECK(rt.GetCounters().traces == traces_before, "unavailable: no trace");
     std::printf("rt-renderer-test: renderer cases done\n");
 }
 #endif
@@ -533,6 +685,7 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     TestQuality();
+    TestCachePolicy();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || !dev.supportsRaytracing) {
@@ -618,9 +771,16 @@ int main(int argc, char** argv) {
         id<MTLBuffer> soup = [dev newBufferWithLength:triangles * 36
                                               options:MTLResourceStorageModeShared];
         id<MTLCommandQueue> queue = [dev newCommandQueue];
+        // Per-draw world-space bounds (6 ordered uints per draw: min xyz, max xyz).
+        id<MTLBuffer> bounds = [dev newBufferWithLength:2 * sizeof(RtBounds)
+                                                options:MTLResourceStorageModeShared];
         // The gather into the soup, moved by `to_world` (view -> the structures' space).
-        const auto do_gather = [&](const std::array<float, 12>& to_world) {
-            GatherParams gp{pos_buf.gpuAddress, 2, triangles, xs, ys, 1.0f, 0};
+        const auto do_gather = [&](const std::array<float, 12>& to_world, u32 n_draws = 2,
+                                   u32 n_tris = triangles) {
+            for (u32 d = 0; d < 2; ++d) {
+                static_cast<RtBounds*>(bounds.contents)[d] = RtBounds::Empty();
+            }
+            GatherParams gp{pos_buf.gpuAddress, n_draws, n_tris, xs, ys, 1.0f, 0};
             gp.to_world = to_world;
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> g = [cb computeCommandEncoder];
@@ -630,13 +790,44 @@ int main(int argc, char** argv) {
             [g setBytes:&gp length:sizeof(gp) atIndex:0];
             [g setBuffer:rec_buf offset:0 atIndex:1];
             [g setBuffer:soup offset:0 atIndex:2];
-            [g dispatchThreads:MTLSizeMake(triangles, 1, 1)
+            [g setBuffer:bounds offset:0 atIndex:3];
+            [g dispatchThreads:MTLSizeMake(n_tris, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             [g endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
         };
+        // One draw only: every lane of the SIMD group gathers it (the reduced path).
+        do_gather(Identity3x4(), 1, 3);
+        {
+            const auto* b = static_cast<const RtBounds*>(bounds.contents);
+            const auto lo = b[0].Min(), hi = b[0].Max();
+            CHECK(b[0].Valid() && lo[0] == -1.0f && hi[0] == 1.0f && lo[1] == -1.0f &&
+                      hi[1] == 1.0f && lo[2] == 5.0f && hi[2] == 5.0f && !b[1].Valid(),
+                  "one draw: bounds %g..%g %g..%g %g..%g, draw 1 untouched", lo[0], hi[0], lo[1],
+                  hi[1], lo[2], hi[2]);
+        }
         do_gather(Identity3x4());
+        // The bounds of each draw's valid triangles (the restart triangle adds nothing).
+        {
+            const auto* b = static_cast<const RtBounds*>(bounds.contents);
+            const std::array<std::array<float, 6>, 2> want{
+                {{-1, -1, 5, 1, 1, 5}, {5, -0.5f, 20, 6, 0.5f, 30}}};
+            for (u32 d = 0; d < 2; ++d) {
+                CHECK(b[d].Valid(), "draw %u bounds valid", d);
+                const auto lo = b[d].Min(), hi = b[d].Max();
+                for (u32 c = 0; c < 3; ++c) {
+                    CHECK(std::fabs(lo[c] - want[d][c]) < 1e-5f &&
+                              std::fabs(hi[c] - want[d][3 + c]) < 1e-5f,
+                          "draw %u bounds axis %u: %g..%g, want %g..%g", d, c, lo[c], hi[c],
+                          want[d][c], want[d][3 + c]);
+                }
+            }
+            const auto centre = b[1].Centre();
+            CHECK(std::fabs(centre[0] - 5.5f) < 1e-5f && std::fabs(centre[2] - 25.0f) < 1e-5f,
+                  "draw 1 centre %g %g %g", centre[0], centre[1], centre[2]);
+            CHECK(!RtBounds::Empty().Valid(), "empty bounds are not valid");
+        }
 
         // Expected soup: view positions; triangle 2 (restart marker) all NaN.
         const float* out = static_cast<const float*>(soup.contents);

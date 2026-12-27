@@ -11,9 +11,12 @@
 // vk_object_motion.h) each get a BLAS in world space, cached by object motion's draw identity
 // and gathered on the GPU from the positions; skinned draws are refit, new ones built within a
 // per-frame GPU time budget (QualityFor). Only draws that need it store positions (a miss, a
-// skinned or changed palette, a refresh). Nothing is captured, allocated or built until the
-// shadows are first turned on this session (Capturing); from then on the scene is built and kept
-// current while they are off, so turning them on again is instant (the traced shadow fades in).
+// skinned or changed palette, a refresh). The TLAS holds this frame's draws plus the persistent
+// scene: undrawn static entries near the camera, kept as built (RtCachePolicy,
+// mtl_rt_cache_policy.h, which also orders eviction under the pool cap). Nothing is captured,
+// allocated or built until the shadows are first turned on this session (Capturing); from then
+// on the scene is built and kept current while they are off, so turning them on again is instant
+// (the traced shadow fades in).
 //
 // While on, at the game's shadowed directional light draw (DDirLightShadowed1, found by its
 // constant buffers) the TLAS is built and the moon's visibility, traced toward the game's own
@@ -126,6 +129,10 @@ public:
         u32 cached{};  ///< BLAS cache entries now
         u64 pool_bytes{};      ///< BLAS pool bytes now
         u64 allocated_bytes{}; ///< soup, scratch, records, instances and TLAS (0 until first on)
+        u64 pool_cap{};        ///< BLAS pool cap (RtPoolCap, or BB_RT_BLAS_MB)
+        u32 instances{};       ///< TLAS instances of the last built frame
+        u32 kept{};            ///< of those, entries not drawn that frame (persistent scene)
+        u64 area_changes{};    ///< area changes seen (RtCachePolicy::OnAreaChange)
     };
     [[nodiscard]] Counters GetCounters() const noexcept;
 

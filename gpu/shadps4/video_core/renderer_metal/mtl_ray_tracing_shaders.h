@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include "bbport_rt_support.h"
 #include "common/types.h"
 
@@ -62,6 +63,33 @@ struct GatherParams {
     std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 };
 static_assert(sizeof(GatherParams) == 80);
+
+/// A gathered draw's world-space bounds (rt_gather's buffer 3, one per draw record): floats as
+/// order-preserving uints so the kernel can take atomic min / max.
+struct RtBounds {
+    std::array<u32, 3> lo, hi;
+    static constexpr RtBounds Empty() noexcept {
+        return {{~0u, ~0u, ~0u}, {0u, 0u, 0u}};
+    }
+    static float Decode(u32 k) noexcept {
+        return std::bit_cast<float>((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+    }
+    /// At least one valid triangle was gathered.
+    [[nodiscard]] bool Valid() const noexcept {
+        return lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2];
+    }
+    [[nodiscard]] std::array<float, 3> Min() const noexcept {
+        return {Decode(lo[0]), Decode(lo[1]), Decode(lo[2])};
+    }
+    [[nodiscard]] std::array<float, 3> Max() const noexcept {
+        return {Decode(hi[0]), Decode(hi[1]), Decode(hi[2])};
+    }
+    [[nodiscard]] std::array<float, 3> Centre() const noexcept {
+        const auto a = Min(), b = Max();
+        return {(a[0] + b[0]) * 0.5f, (a[1] + b[1]) * 0.5f, (a[2] + b[2]) * 0.5f};
+    }
+};
+static_assert(sizeof(RtBounds) == 24);
 
 struct alignas(16) TraceParams {
     std::array<float, 4> proj;  ///< x scale, y scale, z scale, z offset
@@ -129,9 +157,16 @@ struct TraceParams {
 // Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
 kernel void rt_sync(device uint* d [[buffer(0)]]) { d[0] = 1u; }
 
+/// A float as a uint whose unsigned order is the float's order (RtBounds).
+static uint OrderKey(float f) {
+    const uint u = as_type<uint>(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
 kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
                       const device RtDraw* draws [[buffer(1)]],
                       device float* soup [[buffer(2)]],
+                      device atomic_uint* bounds [[buffer(3)]],
                       uint tid [[thread_position_in_grid]]) {
     if (tid >= p.triangles) {
         return;
@@ -172,6 +207,31 @@ kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
                 // Clip -> view without the perspective divide: x = xs * vx, y = ys * vy, w = vz.
                 v[k] = ToWorld(p.to_world, float3(c.x / p.xs, p.flip_y * c.y / p.ys, c.w));
                 ok = all(isfinite(v[k]));
+            }
+        }
+    }
+    // The draw's world-space bounds (RtBounds: min xyz, max xyz per draw record): one set of
+    // atomics per SIMD group when all its lanes gather the same draw, else per lane.
+    {
+        const float3 lo3 = ok ? min(min(v[0], v[1]), v[2]) : float3(INFINITY);
+        const float3 hi3 = ok ? max(max(v[0], v[1]), v[2]) : float3(-INFINITY);
+        uint key[6] = {OrderKey(lo3.x), OrderKey(lo3.y), OrderKey(lo3.z),
+                       OrderKey(hi3.x), OrderKey(hi3.y), OrderKey(hi3.z)};
+        const uint first = simd_broadcast_first(lo);
+        bool write = ok;
+        if (simd_all(lo == first)) {
+            const bool any = simd_any(ok);
+            for (uint k = 0u; k < 3u; ++k) {
+                key[k] = simd_min(key[k]);
+                key[k + 3u] = simd_max(key[k + 3u]);
+            }
+            write = any && simd_is_first();
+        }
+        if (write) {
+            device atomic_uint* b = bounds + ulong(lo) * 6ul;
+            for (uint k = 0u; k < 3u; ++k) {
+                atomic_fetch_min_explicit(b + k, key[k], memory_order_relaxed);
+                atomic_fetch_max_explicit(b + k + 3u, key[k + 3u], memory_order_relaxed);
             }
         }
     }

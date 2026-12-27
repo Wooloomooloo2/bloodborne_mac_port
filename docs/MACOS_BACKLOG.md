@@ -876,6 +876,15 @@ Each item: what was done for now, what the refinement is, and where it lives.
   `BB_DEFER_COPIES=0` or toggle bit 63: off. M3 Pro 1080p +12.8% (clinic), +13% (Hunter's
   Dream); M4 Max FINDINGS 2026-10-20.
 
+- **Ray tracing: the persistent scene's TLAS and trace cost (2026-12-27, 0.8 Task 5).** Undrawn
+  static entries within 200 units for 30 s stay in the TLAS (`mtl_rt_cache_policy.h`): ~1,040 kept
+  instances on average on the traversal route (1,460 in the TLAS against 430 before), TLAS build
+  0.49 → 0.76 ms, trace 0.63 → 0.94 ms (p95 1.40 → 2.38), GPU p95 12.0 → 14.0 ms (spike doc
+  "Persistent scene"). Ideas: keep only entries whose shadow can reach the view (the moon
+  direction from the view frustum), merge kept statics into fewer instances (one BLAS per area
+  chunk), refit the TLAS instead of rebuilding it, or tune `BB_RT_KEEP_RADIUS` /
+  `BB_RT_KEEP_FRAMES` with alternating A/Bs.
+
 - **MetalFX with asynchronous submits.** *Now:* MetalFX encodes on MoltenVK's queue right after
   a synchronous `vkQueueSubmit` (commit order). *Refinement:* order it with an MTLSharedEvent
   (exported timeline semaphore) so `MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0` can be used.

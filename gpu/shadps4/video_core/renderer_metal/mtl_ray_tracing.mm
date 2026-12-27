@@ -39,6 +39,7 @@
 #include "video_core/renderer_metal/mtl_encoder.h"
 #include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
+#include "video_core/renderer_metal/mtl_rt_cache_policy.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -198,6 +199,7 @@ struct RayTracing::Impl {
     };
     std::unordered_map<u64, Composite> composites; ///< by colour pixel format
     id<MTLBuffer> soup, scratch, records, instances, tlas_scratch;
+    id<MTLBuffer> bounds; ///< per gathered draw record: its world-space bounds (RtBounds)
     id<MTLAccelerationStructure> tlas;
     id<MTLFence> fence;
     struct Target {
@@ -206,6 +208,7 @@ struct RayTracing::Impl {
     };
     Target debug_result, shadow_result;
     RtDraw* records_mapped = nullptr;
+    RtBounds* bounds_mapped = nullptr;
     MTLAccelerationStructureInstanceDescriptor* instances_mapped = nullptr;
 
     // Settings.
@@ -238,7 +241,8 @@ struct RayTracing::Impl {
                misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
-               too_large = 0, missing_tris = 0, blend = 0, live = 0;
+               too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
+               pool_mib = 0, area_change = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -259,14 +263,15 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
                              c.load_frame, c.instances, c.want, c.switches, r.events[0],
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
-                             c.too_large, c.missing_tris, c.blend, c.live);
+                             c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
+                             c.pool_mib, c.area_change);
             }
             rows.pop_front();
         }
@@ -325,8 +330,38 @@ struct RayTracing::Impl {
         u64 bytes = 0, refit_scratch = 0;
         u32 tris = 0;
         bool refittable = false;
+        bool character = false;       ///< drawn last as a character: not kept while off screen
+        bool has_bounds = false;      ///< centre read back from a gather
+        u64 bounds_frame = 0;         ///< the frame of the gather that gave the centre
+        std::array<float, 3> centre{}; ///< world-space bounds centre
     };
     std::unordered_map<DrawKey, Entry, DrawKeyHash> cache;
+    // The persistent scene (mtl_rt_cache_policy.h): undrawn static entries near the camera stay
+    // in the TLAS; eviction by area, distance and age.
+    RtCachePolicy policy{0, RtCachePolicy::DefaultKeepRadius, RtCachePolicy::DefaultIdleFrames};
+    std::array<float, 3> cam_pos{}; ///< the camera in world space (the last Build's inv_view)
+    u64 phys_bytes = 0;
+    bool cap_from_env = false;
+    u32 no_draw_frames = 0;         ///< consecutive frames without G-buffer draws
+    u32 new_keys = 0;               ///< this frame's draws with keys never seen before
+    u64 area_changes = 0, last_area_change = 0;
+    u64 room_failed_frame = ~0ull;  ///< MakeRoom found nothing to evict this frame
+    u32 last_instances = 0, last_kept = 0;
+    RtCacheEntryInfo Info(const Entry& e) const {
+        float distance = INFINITY;
+        if (e.has_bounds) {
+            const float dx = e.centre[0] - cam_pos[0], dy = e.centre[1] - cam_pos[1],
+                        dz = e.centre[2] - cam_pos[2];
+            distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        return {e.bytes, e.last_used, distance, e.character, e.last_used == frame};
+    }
+    void AreaChange() {
+        policy.OnAreaChange();
+        fc.area_change = 1;
+        ++area_changes;
+        last_area_change = frame;
+    }
     u64 pool_bytes = 0;
     std::vector<std::pair<u64, id<MTLAccelerationStructure>>> retired;
 
@@ -430,6 +465,8 @@ struct RayTracing::Impl {
         std::vector<void*> handles;
         NSMutableArray<id<MTLAccelerationStructure>>* instanced;
         u32 gather_draws = 0, gather_tris = 0, instance_count = 0;
+        std::vector<DrawKey> bounds_keys; ///< the cache key of each gathered record
+        u64 frame = 0;                    ///< the frame that gathered them
     };
     std::array<Slot, DrawSlots> slots;
 
@@ -454,7 +491,7 @@ struct RayTracing::Impl {
                misses = 0, stale = 0, nopos = 0, built_tris = 0, builds = 0, refit_tris = 0,
                refits = 0, refreshed = 0, evicted = 0, failed = 0, positions = 0, captures = 0,
                shadow_frames = 0, game_light = 0, refit_char_tris = 0, refit_other_tris = 0,
-               staggered = 0, characters = 0, foliage = 0, variant_ids = 0;
+               staggered = 0, characters = 0, foliage = 0, variant_ids = 0, kept = 0;
     } stats;
     u64 acc_frames = 0, acc_timed = 0;
     double acc_ticks[Stages]{};
@@ -478,23 +515,50 @@ struct RayTracing::Impl {
         cache.erase(it);
         stats.evicted += 1;
     }
-    /// Frees pool space for `bytes` by evicting the least recently used entries not used this
-    /// frame. False when that is not enough.
+    /// Frees pool space for `bytes` by evicting entries not drawn this frame in the policy's
+    /// order (old area, not kept, then kept; oldest first), with 1/16 of the cap as slack so the
+    /// next builds fit too. False when that is not enough.
     bool MakeRoom(u64 bytes) {
-        while (pool_bytes + bytes > pool_cap) {
-            auto oldest = cache.end();
-            for (auto it = cache.begin(); it != cache.end(); ++it) {
-                if (it->second.last_used < frame &&
-                    (oldest == cache.end() || it->second.last_used < oldest->second.last_used)) {
-                    oldest = it;
-                }
-            }
-            if (oldest == cache.end()) {
-                return false;
-            }
-            Evict(oldest);
+        if (pool_bytes + bytes <= pool_cap) {
+            return true;
+        }
+        if (room_failed_frame == frame) {
+            return false; // nothing left to evict this frame
+        }
+        std::vector<RtCacheEntryInfo> infos;
+        std::vector<std::unordered_map<DrawKey, Entry, DrawKeyHash>::iterator> its;
+        infos.reserve(cache.size());
+        its.reserve(cache.size());
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            infos.push_back(Info(it->second));
+            its.push_back(it);
+        }
+        for (const size_t i : policy.EvictionOrder(infos, bytes + pool_cap / 16)) {
+            Evict(its[i]);
+        }
+        if (pool_bytes + bytes > pool_cap) {
+            room_failed_frame = frame;
+            return false;
         }
         return true;
+    }
+    /// A completed slot's bounds: the centre of each gathered entry (unless a later gather
+    /// gave it already).
+    void ReadBounds(Slot& slot) {
+        for (size_t i = 0; i < slot.bounds_keys.size(); ++i) {
+            const RtBounds& b = bounds_mapped[u64(&slot - slots.data()) * MaxDraws + i];
+            const auto it = cache.find(slot.bounds_keys[i]);
+            if (it == cache.end() || !b.Valid() || it->second.bounds_frame > slot.frame) {
+                continue;
+            }
+            const auto c = b.Centre();
+            if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
+                it->second.centre = c;
+                it->second.has_bounds = true;
+                it->second.bounds_frame = slot.frame;
+            }
+        }
+        slot.bounds_keys.clear();
     }
     const Composite& CompositePipelines(MTLPixelFormat format);
     id<MTLTexture> EnsureTarget(Target& t, u32 w, u32 h, const char* label, Scheduler& scheduler);
@@ -694,7 +758,11 @@ RayTracing::Counters RayTracing::GetCounters() const noexcept {
             .traces = impl->total_traces,
             .cached = u32(impl->cache.size()),
             .pool_bytes = impl->pool_bytes,
-            .allocated_bytes = impl->allocated_bytes};
+            .allocated_bytes = impl->allocated_bytes,
+            .pool_cap = impl->pool_cap,
+            .instances = impl->last_instances,
+            .kept = impl->last_kept,
+            .area_changes = impl->area_changes};
 }
 
 static bool DefaultCapacities() {
@@ -753,7 +821,14 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.refresh = EnvU32("BB_RT_REFRESH", 0);
     s.evict_frames = std::max(EnvU32("BB_RT_EVICT_FRAMES", 120), 2u);
     s.scratch_bytes = u64(std::max(EnvU32("BB_RT_SCRATCH_MB", 256), 16u)) << 20;
-    s.pool_cap = u64(std::max(EnvU32("BB_RT_BLAS_MB", 1536), 64u)) << 20;
+    // The BLAS pool: min(768 MiB, 4% of physical memory); BB_RT_BLAS_MB (debug) overrides.
+    s.phys_bytes = u64([NSProcessInfo processInfo].physicalMemory);
+    s.cap_from_env = Env("BB_RT_BLAS_MB") != nullptr;
+    s.pool_cap = s.cap_from_env ? u64(std::max(EnvU32("BB_RT_BLAS_MB", 768), 64u)) << 20
+                                : RtPoolCap(s.phys_bytes);
+    s.policy = RtCachePolicy(
+        s.pool_cap, std::max(EnvFloat("BB_RT_KEEP_RADIUS", RtCachePolicy::DefaultKeepRadius), 0.0f),
+        EnvU32("BB_RT_KEEP_FRAMES", RtCachePolicy::DefaultIdleFrames), s.evict_frames);
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
     s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
     s.classify = !EnvOff("BB_RT_CLASSIFY");
@@ -778,7 +853,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend,live\n");
+                         "blend,live,kept_offscreen,pool_mib,area_change\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -877,14 +952,21 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 : start_choice == BbSettings::RtOff ? "off"
                                                     : "auto",
                 QualityNames[s.quality]);
-    std::printf("Ray tracing: capture %s%s; BLAS cache: pool %llu MB, eviction after %u frames; "
-                "soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (allocated, and the "
-                "scene captured, from the first time the shadows are on); debug view %u\n",
+    std::printf("Ray tracing: capture %s%s; BLAS cache: pool cap %llu MB (%s), undrawn static "
+                "entries kept in the TLAS within %.0f units for %u frames, others evicted after "
+                "%u frames; soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (allocated, "
+                "and the scene captured, from the first time the shadows are on); debug view %u\n",
                 s.capture == 0   ? "every draw every frame"
                 : s.capture == 1 ? "on demand, motion variants always"
                                  : "on demand",
                 s.capture_every ? " + periodic" : "", (unsigned long long)(s.pool_cap >> 20),
-                s.evict_frames, s.capacity, s.capacity * 36.0 / 1048576.0,
+                s.cap_from_env ? "BB_RT_BLAS_MB"
+                               : (std::string("min(768 MB, 4% of ") +
+                                  std::to_string(s.phys_bytes >> 30) + " GB)")
+                                     .c_str(),
+                double(EnvFloat("BB_RT_KEEP_RADIUS", RtCachePolicy::DefaultKeepRadius)),
+                EnvU32("BB_RT_KEEP_FRAMES", RtCachePolicy::DefaultIdleFrames), s.evict_frames,
+                s.capacity, s.capacity * 36.0 / 1048576.0,
                 (unsigned long long)(s.scratch_bytes >> 20), Impl::MaxInstances, s.mode);
     std::printf("Ray tracing: moon shadow from the game's cbLight (%.2f degree disc, %s strength "
                 "%.2f, filter depth step %.3f); shadow rays %.0f units near, x%.2f of the view "
@@ -963,6 +1045,11 @@ void RayTracing::Disable(const char* reason) {
         }
         s.soup = nil;
         s.scratch = nil;
+        s.bounds = nil;
+        s.bounds_mapped = nullptr;
+        for (auto& slot : s.slots) {
+            slot.bounds_keys.clear();
+        }
         s.tlas = nil;
         s.tlas_scratch = nil;
         s.shadow_result = {};
@@ -987,10 +1074,16 @@ const char* RayTracing::Allocate() {
             newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxInstances *
                                 sizeof(MTLAccelerationStructureInstanceDescriptor)
                         options:shared_wc];
+        // Read back on the CPU: shared, cached (not write-combined).
+        s.bounds = [s.dev newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxDraws * sizeof(RtBounds)
+                                      options:MTLResourceStorageModeShared |
+                                              MTLResourceHazardTrackingModeTracked];
         s.fence = [s.dev newFence];
-        if (!s.soup || !s.scratch || !s.records || !s.instances || !s.fence) {
+        if (!s.soup || !s.scratch || !s.records || !s.instances || !s.bounds || !s.fence) {
             return "buffer allocation failed";
         }
+        s.bounds.label = @"RtBounds";
+        s.bounds_mapped = static_cast<RtBounds*>(s.bounds.contents);
         s.soup.label = @"RtSoup";
         s.scratch.label = @"RtBlasScratch";
         s.records.label = @"RtDraws";
@@ -1031,7 +1124,8 @@ const char* RayTracing::Allocate() {
         Metal::TimestampBuffer::Correlate(device, s.corr_cpu, s.corr_gpu);
         s.last_log = std::chrono::steady_clock::now();
         s.allocated_bytes = u64(s.soup.length) + s.scratch.length + s.records.length +
-                            s.instances.length + s.tlas.size + s.tlas_scratch.length;
+                            s.instances.length + s.bounds.length + s.tlas.size +
+                            s.tlas_scratch.length;
         std::printf("Ray tracing: first on: %.0f MB allocated (TLAS %.1f MB), capturing the scene; "
                     "timing %s\n",
                     s.allocated_bytes / 1048576.0, tsizes.accelerationStructureSize / 1048576.0,
@@ -1059,6 +1153,15 @@ void RayTracing::OnFrameStart() {
         g_warm.store(true);
         g_capture_all.store(s.capture < 2);
     }
+    // A loading screen: no G-buffer draws for more than 30 frames is an area change.
+    if (s.draws.empty()) {
+        if (++s.no_draw_frames == 31) {
+            s.AreaChange();
+        }
+    } else {
+        s.no_draw_frames = 0;
+    }
+    s.fc.pool_mib = double(s.pool_bytes) / 1048576.0;
     // The finished frame's CSV row (GPU times filled when its timestamps resolve).
     {
         Impl::Row row{};
@@ -1143,17 +1246,20 @@ void RayTracing::OnFrameStart() {
             const double blas = s.acc_ticks[0] / timed * ms, tlas = s.acc_ticks[1] / timed * ms,
                          trace = s.acc_ticks[2] / timed * ms;
             const auto& st = s.stats;
-            std::printf("Ray tracing: %.0f tris in %.0f TLAS instances (%.0f draws, %.0f skipped, "
-                        "%.0f deferred, %.1f without positions); cache %zu entries (%llu MB), %.0f "
+            std::printf("Ray tracing: %.0f tris in %.0f TLAS instances (%.0f kept off screen; %.0f "
+                        "draws, %.0f skipped, %.0f deferred, %.1f without positions); cache %zu "
+                        "entries (%llu of %llu MB, %llu area changes), %.0f "
                         "hits, %.1f misses, %.1f stale, rebuilt %.0f tris (%.1f builds), refit "
                         "%.0f tris (%.1f; characters %.0f, other %.0f, %.1f staggered), %.1f "
                         "refreshed, %.1f evicted, %.1f failed; positions "
                         "stored for %.1f draws, %.0f%% capture frames; BLAS+TLAS %.2f ms (BLAS "
                         "%.2f, TLAS %.2f), trace %.2f ms; moon shadow %.0f%% of frames, game light "
                         "%.0f%%; %llu frames (%llu timed), %llu without geometry\n",
-                        st.instance_tris / n, st.instances / n, st.draws / n, st.skipped / n,
-                        st.deferred / n, st.nopos / n, s.cache.size(),
-                        (unsigned long long)(s.pool_bytes >> 20), st.hits / n, st.misses / n,
+                        st.instance_tris / n, st.instances / n, st.kept / n, st.draws / n,
+                        st.skipped / n, st.deferred / n, st.nopos / n, s.cache.size(),
+                        (unsigned long long)(s.pool_bytes >> 20),
+                        (unsigned long long)(s.pool_cap >> 20),
+                        (unsigned long long)s.area_changes, st.hits / n, st.misses / n,
                         st.stale / n, st.built_tris / n, st.builds / n, st.refit_tris / n,
                         st.refits / n, st.refit_char_tris / n, st.refit_other_tris / n,
                         st.staggered / n, st.refreshed / n, st.evicted / n, st.failed / n,
@@ -1199,22 +1305,32 @@ void RayTracing::OnFrameStart() {
     }
 
     ++s.frame;
+    s.policy.BeginFrame(s.frame);
+    // Bounds of gathers the GPU has finished (the entries' centres for the keep distance).
+    for (auto& other : s.slots) {
+        if (!other.bounds_keys.empty() && other.tick && scheduler.IsFree(other.tick)) {
+            s.ReadBounds(other);
+        }
+    }
     s.slot = u32(s.frame % Impl::DrawSlots);
     Impl::Slot& slot = s.slots[s.slot];
     if (slot.tick) {
         scheduler.Wait(slot.tick); // the GPU may still read this slot's records and jobs
         slot.tick = 0;
+        s.ReadBounds(slot);
     }
+    slot.bounds_keys.clear();
     slot.jobs.clear();
     slot.handles.clear();
     [slot.instanced removeAllObjects];
     slot.gather_draws = slot.gather_tris = slot.instance_count = 0;
     // Retired BLASes: free once no frame in flight can use them.
     std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > Impl::RetireFrames; });
-    // Eviction of entries unused for a while (area changes, loading screens).
+    // Eviction of entries unused for a while and not kept in the TLAS (other areas, far away,
+    // characters off screen, statics idle past the keep time).
     for (auto it = s.cache.begin(); it != s.cache.end();) {
         auto next = std::next(it);
-        if (s.frame - it->second.last_used > s.evict_frames) {
+        if (s.policy.Expired(s.Info(it->second))) {
             s.Evict(it);
         }
         it = next;
@@ -1263,6 +1379,7 @@ void RayTracing::OnFrameStart() {
     s.occurrences.clear();
     s.gbuffer_targets.clear();
     s.skipped_topology = 0;
+    s.new_keys = 0;
     s.built = s.light_done = s.traced_debug = false;
     s.frame_timing = nullptr;
 }
@@ -1355,6 +1472,7 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         seen->second = s.frame;
     } else {
         s.seen.emplace(key, s.frame);
+        ++s.new_keys;
     }
     if (it == s.cache.end()) {
         if (s.evicted_keys.contains(key)) {
@@ -1428,8 +1546,16 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                     err, view[3], view[7], view[11]);
     }
     Impl::Slot& slot = s.slots[s.slot];
+    slot.frame = s.frame;
     auto& st = s.stats;
     const auto st0 = st;
+    s.cam_pos = {inv_view[3], inv_view[7], inv_view[11]};
+    // An area change without a loading screen: most of this frame's draws never seen before
+    // (not within 60 frames of the last one: a loading screen and its first frame are one).
+    if (!s.cache.empty() && s.draws.size() >= 32 && s.new_keys * 10 > s.draws.size() * 6 &&
+        (!s.area_changes || s.frame - s.last_area_change > 60)) {
+        s.AreaChange();
+    }
     bool alloc_failed = false; ///< a BLAS allocation failed: Disable after the loop
     // Priorities under the time budget: character refits, other refits, misses, then the rest.
     std::vector<u32> order(s.draws.size());
@@ -1442,7 +1568,12 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         if (it == s.cache.end()) {
             prio[i] = 2;
             ++pre_misses;
-        } else if (fd.skinned || fd.palette != it->second.palette) {
+            continue;
+        }
+        // Drawn this frame: never evicted to make room for this frame's builds.
+        it->second.last_used = s.frame;
+        it->second.character = fd.character;
+        if (fd.skinned || fd.palette != it->second.palette) {
             prio[i] = fd.character ? 0 : 1;
         }
     }
@@ -1479,6 +1610,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     std::vector<Impl::Entry*> entry_of(s.draws.size(), nullptr);
     const auto gather = [&](Impl::FrameDraw& fd) -> u64 { // soup byte offset
         fd.record.tri_base = soup_cursor;
+        s.bounds_mapped[u64(s.slot) * Impl::MaxDraws + gather_draws] = RtBounds::Empty();
+        slot.bounds_keys.push_back(fd.key);
         s.records_mapped[u64(s.slot) * Impl::MaxDraws + gather_draws++] = fd.record;
         if (fd.index_buffer) {
             slot.handles.push_back(fd.index_buffer);
@@ -1611,6 +1744,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         }
         Impl::Entry fresh{};
         fresh.last_used = s.frame;
+        fresh.character = fd.character;
         if (!build(fd, fresh, fd.skinned)) {
             st.deferred += 1;
             s.need_capture = true;
@@ -1688,6 +1822,43 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         [slot.instanced addObject:e->blas];
         instance_tris += e->tris;
     }
+    // The persistent scene: entries not drawn this frame that the policy keeps (statics drawn
+    // lately near the camera, since the last area change), nearest first when over the limit.
+    // World-space BLASes as last built: the same identity transform, no refit.
+    u32 kept = 0;
+    if (live && count < Impl::MaxInstances) {
+        std::vector<std::pair<float, Impl::Entry*>> keep;
+        for (auto& [key, e] : s.cache) {
+            if (e.last_used < s.frame && e.blas) {
+                const RtCacheEntryInfo info = s.Info(e);
+                if (s.policy.KeepInTlas(info)) {
+                    keep.emplace_back(info.distance, &e);
+                }
+            }
+        }
+        const size_t room_left = Impl::MaxInstances - count;
+        if (keep.size() > room_left) {
+            std::nth_element(keep.begin(), keep.begin() + room_left, keep.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            keep.resize(room_left);
+        }
+        for (const auto& [distance, e] : keep) {
+            MTLAccelerationStructureInstanceDescriptor d{};
+            std::memcpy(&d.transformationMatrix, identity.data(), sizeof(identity));
+            d.options = MTLAccelerationStructureInstanceOptionOpaque;
+            d.mask = 0xff;
+            d.intersectionFunctionTableOffset = 0;
+            d.accelerationStructureIndex = count;
+            inst[count++] = d;
+            [slot.instanced addObject:e->blas];
+            instance_tris += e->tris;
+            ++kept;
+        }
+    }
+    s.last_instances = count;
+    s.last_kept = kept;
+    s.fc.kept_offscreen = kept;
+    st.kept += kept;
     slot.gather_draws = gather_draws;
     slot.gather_tris = soup_cursor;
     slot.instance_count = count;
@@ -1742,6 +1913,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         Impl::TimingSlot* timing;
         void* sample_buffer;
         u64 records_offset;
+        u64 bounds_offset;
         u64 instances_offset;
         u32 sample_base;
         GatherParams gather;
@@ -1752,6 +1924,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         .timing = s.frame_timing,
         .sample_buffer = s.frame_timing ? s.timestamps->Native() : nullptr,
         .records_offset = u64(s.slot) * Impl::MaxDraws * sizeof(RtDraw),
+        .bounds_offset = u64(s.slot) * Impl::MaxDraws * sizeof(RtBounds),
         .instances_offset =
             u64(s.slot) * Impl::MaxInstances * sizeof(MTLAccelerationStructureInstanceDescriptor),
         .sample_base = s.frame_timing_index * Impl::SamplesPerFrame,
@@ -1790,6 +1963,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 [g setBytes:&f.gather length:sizeof(f.gather) atIndex:0];
                 [g setBuffer:s.records offset:f.records_offset atIndex:1];
                 [g setBuffer:s.soup offset:0 atIndex:2];
+                [g setBuffer:s.bounds offset:f.bounds_offset atIndex:3];
                 [g dispatchThreads:MTLSizeMake(f.gather.triangles, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 [g updateFence:s.fence];
