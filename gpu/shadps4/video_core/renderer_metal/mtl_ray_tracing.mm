@@ -255,7 +255,8 @@ struct RayTracing::Impl {
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
                pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0,
-               skipped_late = 0, omitted = 0, omitted_tris = 0, watch_tris = 0, unbounded = 0;
+               skipped_late = 0, omitted = 0, omitted_tris = 0, watch_tris = 0, unbounded = 0,
+               kept_tris = 0, kept_box_dup = 0, kept_box_dup_tris = 0, cam[3]{}, omitted_cover = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -283,7 +284,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -292,7 +293,8 @@ struct RayTracing::Impl {
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
                              c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
-                             c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded);
+                             c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded,
+                             c.kept_tris, c.kept_box_dup, c.kept_box_dup_tris, c.cam[0], c.cam[1], c.cam[2], c.omitted_cover);
             }
             rows.pop_front();
         }
@@ -933,7 +935,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
                          "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late,"
-                         "omitted,omitted_tris,watch_tris,unbounded\n");
+                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -2138,12 +2140,14 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         std::vector<RtShaders::RtBounds> om_boxes;
         std::vector<u64> om_last, om_groups;
         std::vector<u32> om_tris;
+        std::vector<float> om_cover; ///< shadow coverage (ScreenCoverage of ShadowSweep)
         for (const auto& [key, e] : s.cache) {
             if (e.blas && e.has_bounds && e.tlas_frame == s.frame) {
                 om_boxes.push_back(e.box);
                 om_last.push_back(~0ull);
                 om_groups.push_back(DrawGroup(key));
                 om_tris.push_back(0);
+                om_cover.push_back(0.0f);
             }
         }
         const size_t om_fixed = om_boxes.size();
@@ -2176,15 +2180,54 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             om_last.push_back(e.last_used);
             om_groups.push_back(DrawGroup(key));
             om_tris.push_back(e.tris);
+            om_cover.push_back(RtCachePolicy::ScreenCoverage(
+                RtCachePolicy::ShadowSweep(e.box, s.shadow_light, s.shadow_len, &s.receivers),
+                view, s.build_proj[0], s.build_proj[1]));
         }
         for (const size_t k :
              RtCachePolicy::DistinctKept(om_boxes, om_last, om_groups, om_fixed)) {
             omitted += 1;
             omitted_tris += om_tris[k];
+            s.fc.omitted_cover = std::max(s.fc.omitted_cover, double(om_cover[k]));
         }
         s.fc.omitted = omitted;
         s.fc.omitted_tris = omitted_tris;
         s.fc.watch_tris = watch_tris;
+        // Kept triangles, and kept entries whose box duplicates (IoU >= 0.5) another TLAS
+        // instance of any draw (other LODs or parts of one object: round 5 evidence), the camera.
+        {
+            std::vector<RtShaders::RtBounds> b;
+            std::vector<u64> l, g;
+            std::vector<u32> t;
+            for (const auto& [key, e] : s.cache) {
+                if (e.blas && e.has_bounds && e.tlas_frame == s.frame && e.last_used == s.frame) {
+                    b.push_back(e.box); l.push_back(~0ull); g.push_back(0); t.push_back(0);
+                }
+            }
+            const size_t fx = b.size();
+            double kept_tris = 0;
+            for (const auto& [key, e] : s.cache) {
+                if (e.blas && e.has_bounds && e.tlas_frame == s.frame && e.last_used != s.frame) {
+                    b.push_back(e.box); l.push_back(e.last_used); g.push_back(0); t.push_back(e.tris);
+                    kept_tris += e.tris;
+                }
+            }
+            std::vector<u8> distinct(b.size(), 0);
+            for (const size_t k : RtCachePolicy::DistinctKept(b, l, g, fx)) {
+                distinct[k] = 1;
+            }
+            double lod = 0, lod_tris = 0;
+            for (size_t k = fx; k < b.size(); ++k) {
+                if (!distinct[k]) {
+                    lod += 1;
+                    lod_tris += t[k];
+                }
+            }
+            s.fc.kept_tris = kept_tris;
+            s.fc.kept_box_dup = lod;
+            s.fc.kept_box_dup_tris = lod_tris;
+            s.fc.cam[0] = s.cam_pos[0], s.fc.cam[1] = s.cam_pos[1], s.fc.cam[2] = s.cam_pos[2];
+        }
     }
     s.last_instances = count;
     s.last_kept = kept;
