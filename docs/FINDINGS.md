@@ -2742,7 +2742,7 @@ eboot "could not be read as a decrypted PS4 executable". `parse_self` now also r
 exactly), has the same loaded-image hash, passes the game check, and ran the throughput benchmark
 (123.9 FPS) from a folder holding it.
 
-## 2026-12-27: Ray tracing 0.8 (alpha-tested casters, eviction churn, long frames, ray length)
+## 2026-12-27: Ray tracing 0.8 (alpha-tested casters, eviction churn, long frames, ray length, sign-off)
 
 M4 Max 48 GB, macOS 27.0.1, traversal route (Central Yharnam, 1706x960 → 2560x1440 MetalFX,
 fixed 60), one benchmark pass ≈ 7,800 frames. An iOS Simulator (iPad Pro, SimMetalHost) was
@@ -2838,3 +2838,57 @@ batch, so only roughly comparable). The tree climb (120–135 s) had 5 and 0 suc
 at the start of the route: 445 misses; the frame after two skipped frames, a fill frame (4 ms
 budget), measured 5.6 ms on the GPU. Screenshots at 122/127 s show no missing geometry or
 card-shaped shadows. Popping in motion needs the owner's eye.
+
+**Sign-off A/B (0.8 Task 8, 2c1af86, same day).** Same Mac and settings (1706x960 → 2560x1440
+MetalFX Quality, window), the defaults of this build (persistent scene off, late-frame skip on,
+pool cap 1536 MiB). Three scenes, each quality set in `bbport.ini` (`ray_tracing_quality`), RT
+off (`BB_RT=0`) and on (`BB_RT=1`) alternating, 3 pairs (off on, on off, off on): 54 passes, all
+`result=ok`, no watchdog. Traversal route at the fixed 60; throughput 30 s standing, uncapped
+(`BB_FPS_LIMIT=0`, Immediate, vblank 480): Central Yharnam with the benchmark save, Hunter's Dream
+headstone with `save-backups/loadcrash-20261014-134937`. The owner's iOS Simulator ("Plant
+Plots", two instances, SimMetalHost) ran during **every** pass, as in Task 7 (~5% of the GPU),
+so off and on carry the same load. Means of 3 runs (frame p99 on the route: the worst run);
+the RT-off rows of a scene repeat the same configuration for each quality, so their spread is the
+noise:
+
+| scene | quality | RT | avg FPS | frame p99 ms | >30 ms per run | GPU avg / p95 ms | trace avg / p95 | BLAS avg / max |
+|---|---|---|---|---|---|---|---|---|
+| route | low | off | 59.9 | 16.77 | 8/6/7 (7.0) | 9.95 / 12.09 | – | – |
+| route | low | on | 59.9 | 16.79 | 15/13/15 (14.3) | 11.24 / 14.13 | 0.36 / 0.75 | 0.49 / 4.38 |
+| route | medium | off | 59.9 | 16.78 | 7/4/8 (6.3) | 9.54 / 12.21 | – | – |
+| route | medium | on | 59.9 | 16.79 | 18/15/17 (16.7) | 10.87 / 15.43 | 0.69 / 1.32 | 0.50 / 5.26 |
+| route | high | off | 59.9 | 16.78 | 6/4/12 (7.3) | 11.08 / 12.56 | – | – |
+| route | high | on | 59.6 | 16.81 | 21/57/57 (45.0) | 14.22 / 19.10 | 1.96 / 4.53 | 0.49 / 4.16 |
+| Central Yharnam | low | off | 103.2 | 12.58 | 0/1/3 | 9.59 / 10.33 | – | – |
+| Central Yharnam | low | on | 94.0 (−9%) | 13.14 | 3/5/0 | 10.58 / 11.28 | 0.19 / 0.28 | 0.24 / 4.17 |
+| Central Yharnam | medium | off | 102.6 | 12.76 | 1/1/1 | 9.64 / 10.37 | – | – |
+| Central Yharnam | medium | on | 93.3 (−9%) | 12.90 | 4/3/0 | 10.70 / 11.40 | 0.32 / 0.41 | 0.24 / 4.99 |
+| Central Yharnam | high | off | 103.1 | 13.47 | 2/0/2 | 9.58 / 10.32 | – | – |
+| Central Yharnam | high | on | 89.6 (−13%) | 12.82 | 0/0/2 | 11.16 / 11.82 | 0.83 / 0.99 | 0.24 / 5.47 |
+| Hunter's Dream | low | off | 116.5 | 10.85 | 1/0/1 | 8.58 / 10.05 | – | – |
+| Hunter's Dream | low | on | 94.3 (−19%) | 14.60 | 1/0/0 | 10.60 / 11.50 | 0.58 / 0.66 | 0.53 / 4.77 |
+| Hunter's Dream | medium | off | 115.8 | 12.00 | 0/6/0 | 8.62 / 9.70 | – | – |
+| Hunter's Dream | medium | on | 89.6 (−23%) | 12.91 | 2/3/5 | 11.16 / 12.11 | 1.11 / 1.24 | 0.53 / 5.03 |
+| Hunter's Dream | high | off | 116.9 | 10.47 | 1/2/0 | 8.54 / 9.96 | – | – |
+| Hunter's Dream | high | on | 71.3 (−39%) | 16.61 | 1/0/0 | 14.02 / 15.01 | 3.84 / 4.06 | 0.54 / 4.64 |
+
+- **Pass criterion, "Medium holds 60 FPS on the route (frame p99 ≤ 16.9 ms at the 60 cap)":
+  met.** p99 16.78–16.79 ms in all three RT-on runs (RT off 16.76–16.78), 59.9 FPS. At the 60 cap
+  the p99 is vsync-quantised: it stays at 16.7 while fewer than 1% of frames are late, so it
+  does not see the double frames below.
+- **Frames over 30 ms on the route** (the Task 7 measure, target +5): Low +7.3, Medium **+10.4**
+  (16.7 vs 6.3), High +37.7. Not met at any level. Low cuts the trace cost in half but hardly
+  the excess, consistent with Task 7's finding that the excess is the recording thread near its
+  budget, not GPU time (MACOS_BACKLOG: capture off the recording thread). Medium's p99.9 is
+  33.3 ms in every RT-on run against 16.9–33.2 off.
+- **High is not for 60 FPS traversal on an M4 Max:** full-resolution trace 1.96 ms avg, 4.5 p95,
+  GPU p95 19.1 ms, 45 frames over 30 ms per run (one run 21, two 57). Medium is the right
+  default on the Max; High suits the stands (88–92 FPS in the city, 71 in the Dream).
+- **The Dream costs more than the city** at every level: its open sky and foliage give twice the
+  trace time (Medium 1.11 vs 0.32 ms; High 3.84 vs 0.83). Uncapped, Medium costs 9% in the city
+  and 23% in the Dream; all stands stay well above 60.
+- BLAS max ≥ 5 ms in 4 of 27 RT-on runs, one frame each: route Medium 5.26, Dream Medium 5.03,
+  city High 5.47 and 5.01 (the cache fill after the load or at the route start; MACOS_BACKLOG
+  "the fill frame after skipped frames").
+- Harness (session scratchpad, not in git): one pass per script run with `BB_GPU_WATCHDOG_MS=3000`
+  and an outer kill watchdog, scratch `BB_DATA_DIR`, `BB_RT_CSV` joined with the benchmark CSV.

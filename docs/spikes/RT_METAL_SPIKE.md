@@ -1,5 +1,9 @@
 # Spike: hardware ray tracing in the native Metal renderer (throwaway)
 
+> **Shipped in 0.8.** This document is the spike's history. The measurements of what shipped
+> (quality levels, the sign-off A/B, what is still open) are in [FINDINGS](../FINDINGS.md),
+> "2026-12-27: Ray tracing 0.8", and the open items in [MACOS_BACKLOG](../MACOS_BACKLOG.md).
+
 Branch `spike-rt-metal`. Question: are ray-traced moon shadows affordable at 60 FPS on Apple M3+
 GPUs? Everything is behind `BB_RT=1`; with it unset nothing changes (no allocation, no pass, the
 same object-motion selection and capacities).

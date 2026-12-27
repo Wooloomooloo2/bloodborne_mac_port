@@ -44,6 +44,32 @@ menu, 0.5.14 fixes the freeze after 1.5 to 2 hours of play, 0.5.15 makes control
 remappable, 0.5.16 adds save backups, the online play beta and MetalFX Spatial, and 0.5.17
 opens Personal Effects from any controller and gives the game window the focus at launch.
 
+### Coming in 0.8: ray-traced moon shadows
+
+- **Ray-traced moonlight shadows** replace the game's cascaded shadow maps in the native Metal
+  renderer: contact shadows under props and characters, soft edges that widen with distance, and
+  no shadow-map shimmer or cut-off in the distance. Static scenery is built once and kept in a
+  cache, characters are updated every frame, and building stays inside a per-frame time budget,
+  so area loads don't stutter. Foliage and other alpha-tested objects keep the game's own shadow
+  for now (no solid "card" shadows).
+- **Which Macs:** it needs hardware ray tracing, so an **M3 or newer**. It starts **on by default
+  on M3 Pro/Max/Ultra and newer Pro/Max/Ultra chips** (the launcher's *Auto*), is offered but off
+  on the base M3 and M4, and is greyed out on M1 and M2. Only the M4 Max has been measured so far:
+  **reports from M3 Pro owners** (the launcher's benchmark with ray tracing off and on) are very
+  welcome.
+- **Compare it live:** press **F10** in the game (fn+F10 on most Mac keyboards) or use the switch
+  in the `⌘,` overlay; a note in the corner says which is on. The live switch is not saved.
+- **Launcher:** **General** page, *Ray tracing* section: Auto / On / Off and *Quality* (Low, Medium, High;
+  saved in `bbport.ini` as `ray_tracing` and `ray_tracing_quality`).
+- **What it costs** (M4 Max, 1440p MetalFX Quality, three alternating runs each): on the
+  benchmark route at 60 FPS, Medium keeps 60 FPS (frame p99 16.8 ms, as without it) but has about
+  10 more hitches over 30 ms per two-minute run than without (17 against 6), where the game's
+  draw recording is already near its budget; Low about 7 more. High traces at full resolution
+  and is meant for standing scenes, not for 60 FPS traversal on this Mac (45 hitches per run).
+  Uncapped, Medium costs 9% of the frame rate in Central Yharnam (103 → 93 FPS) and 23% in the
+  Hunter's Dream (116 → 90 FPS). Moving the remaining work off the recording thread is next.
+  Details: [docs/FINDINGS.md](docs/FINDINGS.md), "2026-12-27: Ray tracing 0.8".
+
 ### New in 0.7.0: online play
 
 - **Online play in the regular app.** Messages, bloodstains, ghosts, co-op with the Beckoning and
@@ -1023,6 +1049,11 @@ This port stands entirely on the work of others:
 - **FireBurn** — [FSR-Vulkan](https://github.com/FireBurn/FSR-Vulkan), the native Vulkan
   FSR 3.1 / FSR 4 runtime the port used until 0.5.0; FSR 3.1 is still built from its AMD
   FidelityFX SDK sources (MIT).
+- **Joao vitor alves** — the Vulkan path tracer for the Windows port
+  ([bloodborne-pc-path-tracing](https://github.com/Joaovitor404silva/bloodborne-pc-path-tracing),
+  GPL-2.0): the 0.8 ray tracer adapts its triangle gather from object motion's stored positions,
+  its BLAS cache design and its reading of the game's light data (`cbLight`, the shadowed
+  directional draw's mask). The Metal implementation is our own.
 - **Omar Cornut** — [Dear ImGui](https://github.com/ocornut/imgui), used for the in-game overlay (MIT).
 - **[evill33t/bloodborne_mac](https://github.com/evill33t/bloodborne_mac/tree/bbacb95c3338efcd627c0edaec05ff7534e555da)**
   and **[droogie/bbhost](https://github.com/droogie/bbhost/tree/566184a74f071166299bb656c4af479e5bbe2771)** —

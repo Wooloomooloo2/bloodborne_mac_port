@@ -304,6 +304,27 @@ the live path (the startup patch breaks geometry there). Check screenshots when 
 - A checkout app's run.sh rebuilds changed sources on launch and on Restart: don't leave edits in
   a worktree the user plays from, and never build there while the game runs.
 
+## State as of 2026-12-27 (release-0.8)
+
+- **0.8 = ray-traced moon shadows** in the native Metal renderer, branch `release-0.8` (worktree
+  `../bb-rt`), Tasks 1-8 of `docs/superpowers/plans/2026-12-27-ray-tracing-0.8.md`; not tagged,
+  not pushed. Code: `gpu/shadps4/video_core/renderer_metal/mtl_ray_tracing.*`,
+  `mtl_rt_cache_policy.h`; tests `tests/test_rt_metal.mm`. History: `docs/spikes/RT_METAL_SPIKE.md`;
+  measurements: FINDINGS "2026-12-27: Ray tracing 0.8".
+- Settings: `ray_tracing=auto|on|off`, `ray_tracing_quality=low|medium|high` (bbport.ini; `BB_RT=0/1`
+  wins). Quality (trace scale, rays, build budget ms): low {1/2, 1, 0.75}, medium {1/2, 2, 1.0},
+  high {1/1, 2, 1.5}. Auto = on for M3 Pro/Max/Ultra and newer Pro/Max/Ultra, offered on base
+  M3/M4, unsupported before M3. F10 / the ⌘, overlay switch it live (not saved; quality is).
+- Defaults: persistent scene **off** (`BB_RT_KEEP_RADIUS=0`; the owner asked for it on, it failed
+  its A/B twice), late-frame skip on (`BB_RT_SKIP_LATE`), alpha-tested draws keep the game's
+  cascade shadow (hit-UV alpha test in the backlog), BLAS pool cap min(1536 MiB, 4% of RAM).
+- Sign-off (M4 Max, 1440p MetalFX Quality, 3 alternating pairs): Medium holds 60 on the route
+  (p99 16.79 ms) but has +10 frames over 30 ms per run vs off (target +5, not met; capture off the
+  recording thread is the backlog fix). High is not for traversal at 60 on an M4 Max. Uncapped
+  Medium: city −9%, Dream −23%. **M3 Pro not yet measured** (betas ask for reports).
+- Open before tagging: the owner's 10-minute F10 play test (Dream, Central Yharnam: popping,
+  swimming, missing shadows), whether the bridge's extra far shadow is right, full vs pre-release.
+
 ## Next steps (in order)
 
 1. **Native arm64 GPU process** (docs/DESIGN_NATIVE_GPU_PROCESS.md): M0 spike passed (1.75× on

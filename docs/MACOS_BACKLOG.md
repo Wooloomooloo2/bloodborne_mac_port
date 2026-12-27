@@ -600,6 +600,26 @@ Each item: what was done for now, what the refinement is, and where it lives.
   frame (AddDraw, SetPositions, the vertex-only variants, Build) pushes more frames into a double
   flip. 0.8 skips new RT work on frames after a late one (`BB_RT_SKIP_LATE`, Ruling P); the
   proper fix moves the capture bookkeeping and Build's CPU side to another thread.
+- **Ray tracing: M3 Pro not yet measured (0.8, 2026-12-27).** Every 0.8 number is from one M4
+  Max (FINDINGS 2026-12-27 "Ray tracing 0.8"). The design's goal 3 is 60 FPS at 1440p MetalFX on
+  an M3 Pro and up, and auto turns RT on for M3 Pro/Max/Ultra and newer Pro/Max/Ultra
+  ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
+  for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
+  M3 Pro misses, auto there should start at Low or off.
+- **Ray tracing: the next effects (0.8 design goal 2).** In order of payoff: ray-traced ambient
+  occlusion in place of SSAO, one-bounce moonlight (indirect light), reflections in water and
+  wet stone (Max chips first). Each needs its own budget on the recording thread first (see the
+  capture item above) and an A/B on the route like the moon shadow's.
+- **Ray tracing: alpha-tested casters traced at the hit UV (0.8 Task 7).** Today draws whose
+  fragment shader discards go into the TLAS under `RtMaskAlpha` and pixels occluded only by them
+  keep the game's cascade shadow (foliage never casts a card shadow, but no traced one either).
+  The full fix is a non-opaque BLAS with an intersection function that samples the draw's
+  texture at the hit UV: needs the discard condition's texture, UV source and alpha reference out
+  of the shader recompiler, a texture argument buffer and a shader cache bump (several days).
+- **Ray tracing: the fill frame after skipped frames (0.8 Task 7).** At the route start (445
+  misses) the first worked frame after two late-skipped ones ran its 4 ms fill budget at 5.6 ms
+  of GPU (one row in one run). Options: no fill boost on the frame after a skip, or a 3.5 ms
+  fill budget. Measure with alternating route runs.
 
 - **Watch after 0.5.11: performance reports against #98 (2026-10-29, owner).** #98 guards
   GPU-thread descriptor reads with a local fault recovery (`gpu/shim/bbport_guest_memory.h`):
@@ -890,7 +910,9 @@ Each item: what was done for now, what the refinement is, and where it lives.
   "Persistent scene"). Keeping only entries whose shadow can reach the view (done, t5b) cut the
   kept instances ~40% but not the trace cost; dropping duplicates of drawn entries and a cap of
   128 (done) brought GPU p95 within +0.5 ms, but frames over 30 ms stayed ~+18 per route, so the
-  persistent scene is **off by default** (`BB_RT_KEEP_RADIUS=200` turns it on). Next: find what the
+  persistent scene is **off by default** (`BB_RT_KEEP_RADIUS=200` turns it on). The owner had asked
+  for it on in 0.8; it failed its A/B twice (Task 5, and Task 7: GPU p95 +1.0 to +3.7 ms, +30
+  frames over 30 ms against keep 0), so 0.8 ships without it. Next: find what the
   extra 20-70 ms GPU frames are (Metal System Trace on an on/off pair). Ideas: merge kept statics into fewer instances (one BLAS per area
   chunk), refit the TLAS instead of rebuilding it, or tune `BB_RT_KEEP_RADIUS` /
   `BB_RT_KEEP_FRAMES` with alternating A/Bs.
