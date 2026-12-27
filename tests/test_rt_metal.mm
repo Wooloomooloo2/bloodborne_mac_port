@@ -186,8 +186,10 @@ void TestCachePolicy() {
     using Vulkan::RtCacheEntryInfo;
     using Vulkan::RtCachePolicy;
     constexpr u64 MiB = 1ull << 20;
-    // The cap: min(768 MiB, 4% of physical memory).
-    CHECK(Vulkan::RtPoolCap(48ull << 30) == 768 * MiB, "48 GB: cap %llu MiB",
+    // The cap: min(1536 MiB, 4% of physical memory) (768 MiB churned on the route, 2026-12-27).
+    CHECK(Vulkan::RtPoolCap(64ull << 30) == 1536 * MiB, "64 GB: cap %llu MiB",
+          (unsigned long long)(Vulkan::RtPoolCap(64ull << 30) / MiB));
+    CHECK(Vulkan::RtPoolCap(48ull << 30) == 1536 * MiB, "48 GB: cap %llu MiB",
           (unsigned long long)(Vulkan::RtPoolCap(48ull << 30) / MiB));
     CHECK(Vulkan::RtPoolCap(16ull << 30) == (16ull << 30) / 25, "16 GB: cap 4%%");
     CHECK(Vulkan::RtPoolCap(8ull << 30) == (8ull << 30) / 25, "8 GB: cap 4%%");
@@ -667,7 +669,7 @@ void TestRenderer() {
     c = rt.GetCounters();
     CHECK(c.cached == 1, "old-area entries expire after 120 idle frames: cached %u, want 1",
           c.cached);
-    CHECK(c.pool_cap > 0 && c.pool_cap <= (768ull << 20), "pool cap %llu",
+    CHECK(c.pool_cap > 0 && c.pool_cap <= (1536ull << 20), "pool cap %llu",
           (unsigned long long)c.pool_cap);
     // Radius 0 (the default): the persistent-scene block does no work at all.
     frame(true, 0.0f, true, true, true);

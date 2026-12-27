@@ -52,9 +52,10 @@ inline void RtFrustumPlanes(const std::array<float, 12>& view, float xs, float y
     }
 }
 
-/// The BLAS pool cap: min(768 MiB, 4% of physical memory).
+/// The BLAS pool cap: min(1536 MiB, 4% of physical memory). 768 MiB churned on the traversal
+/// route (2.0-2.5 evicted misses a frame); 1536 brought that to 0.4 (FINDINGS 2026-12-27).
 inline constexpr u64 RtPoolCap(u64 physical_bytes) noexcept {
-    return std::min<u64>(u64(768) << 20, physical_bytes / 25);
+    return std::min<u64>(u64(1536) << 20, physical_bytes / 25);
 }
 
 class RtCachePolicy {

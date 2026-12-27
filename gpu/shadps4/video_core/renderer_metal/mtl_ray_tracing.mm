@@ -242,7 +242,7 @@ struct RayTracing::Impl {
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
-               pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0;
+               pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -263,7 +263,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -271,7 +271,7 @@ struct RayTracing::Impl {
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
-                             c.pool_mib, c.area_change, c.kept_overlap, c.keep_us);
+                             c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us);
             }
             rows.pop_front();
         }
@@ -850,7 +850,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.refresh = EnvU32("BB_RT_REFRESH", 0);
     s.evict_frames = std::max(EnvU32("BB_RT_EVICT_FRAMES", 120), 2u);
     s.scratch_bytes = u64(std::max(EnvU32("BB_RT_SCRATCH_MB", 256), 16u)) << 20;
-    // The BLAS pool: min(768 MiB, 4% of physical memory); BB_RT_BLAS_MB (debug) overrides.
+    // The BLAS pool: min(1536 MiB, 4% of physical memory); BB_RT_BLAS_MB (debug) overrides.
     s.phys_bytes = u64([NSProcessInfo processInfo].physicalMemory);
     s.cap_from_env = Env("BB_RT_BLAS_MB") != nullptr;
     s.pool_cap = s.cap_from_env ? u64(std::max(EnvU32("BB_RT_BLAS_MB", 768), 64u)) << 20
@@ -884,7 +884,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us\n");
+                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -995,7 +995,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                                  : "on demand",
                 s.capture_every ? " + periodic" : "", (unsigned long long)(s.pool_cap >> 20),
                 s.cap_from_env ? "BB_RT_BLAS_MB"
-                               : (std::string("min(768 MB, 4% of ") +
+                               : (std::string("min(1536 MB, 4% of ") +
                                   std::to_string(s.phys_bytes >> 30) + " GB)")
                                      .c_str(),
                 double(EnvFloat("BB_RT_KEEP_RADIUS", RtCachePolicy::DefaultKeepRadius)),
@@ -1585,6 +1585,15 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         ++s.empty_frames;
         return false;
     }
+    // CPU time of this function on the recording thread (CSV build_us).
+    struct BuildTimer {
+        double& out;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~BuildTimer() {
+            out = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                            start).count();
+        }
+    } build_timer{s.fc.build_us};
     if (!s.camera_checked) {
         // Is the game's inverse view the inverse of its view? (Instance transforms rely on it.)
         s.camera_checked = true;
