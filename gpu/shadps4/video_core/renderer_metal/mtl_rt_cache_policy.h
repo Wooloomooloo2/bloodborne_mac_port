@@ -332,4 +332,24 @@ private:
     bool area_set = false;
 };
 
+/// Ruling P (0.8): skip new ray-tracing work (capture, BLAS builds, refits) on a frame whose
+/// predecessor was late: the recording thread is behind, and the cached scene plus the fade cover
+/// a frame. The signal is the wall time between frame starts on the recording thread. At most
+/// max_run frames in a row are skipped, so moving geometry still updates in long heavy stretches.
+/// late_ms 0 disables it (BB_RT_SKIP_LATE=0).
+struct RtLateSkip {
+    double late_ms = 17.5; ///< a 60 FPS frame plus slack
+    u32 max_run = 2;
+    u32 run = 0;
+    /// The decision for the frame that starts now; `prev_ms`: the previous frame's interval.
+    bool Next(double prev_ms) noexcept {
+        if (late_ms > 0.0 && prev_ms > late_ms && run < max_run) {
+            ++run;
+            return true;
+        }
+        run = 0;
+        return false;
+    }
+};
+
 } // namespace Vulkan

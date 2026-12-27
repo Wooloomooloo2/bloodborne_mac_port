@@ -79,6 +79,10 @@ public:
     void Disable(const char* reason);
     /// The persistent scene's keep radius (BB_RT_KEEP_RADIUS at creation; 0: off). Debug/tests.
     void SetKeepRadius(float radius);
+    /// The late-frame skip's threshold in ms (BB_RT_LATE_MS, 17.5; BB_RT_SKIP_LATE=0: 0 = off):
+    /// a frame starting more than this after the previous one does no capture, builds or refits
+    /// (RtLateSkip, at most 2 in a row). Debug/tests.
+    void SetLateSkip(double late_ms);
     /// Object motion's position capacity per frame while ray tracing (BB_RT_POSITIONS).
     static u32 PositionsPerFrame(u32 normal);
     /// Object motion's draw parameters per frame while ray tracing.
@@ -138,6 +142,7 @@ public:
         u32 keep_candidates{}; ///< undrawn entries the policy kept before the overlap and cap
         float keep_us{};       ///< CPU microseconds of the persistent-scene block (0: skipped)
         u64 area_changes{};    ///< area changes seen (RtCachePolicy::OnAreaChange)
+        u64 skipped_late{};    ///< frames without new work after a late frame (RtLateSkip)
     };
     [[nodiscard]] Counters GetCounters() const noexcept;
 

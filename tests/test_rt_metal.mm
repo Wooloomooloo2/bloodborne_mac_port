@@ -182,6 +182,23 @@ void TestQuality() {
 
 /// The persistent scene (mtl_rt_cache_policy.h): which undrawn entries stay in the TLAS, which
 /// expire, and the eviction order under pool pressure. No GPU.
+void TestLateSkip() {
+    // Ruling P: no new RT work (capture, builds, refits) on a frame that follows a late one.
+    Vulkan::RtLateSkip skip{.late_ms = 17.5, .max_run = 2};
+    CHECK(!skip.Next(16.7), "on time: work");
+    CHECK(!skip.Next(17.5), "at the threshold: work");
+    CHECK(skip.Next(17.6), "late: skip");
+    CHECK(skip.Next(33.3), "late again: skip (run 2)");
+    CHECK(!skip.Next(33.3), "a third late frame in a row: work (at most 2 skipped in a row)");
+    CHECK(skip.Next(25.0), "late after a worked frame: skip again");
+    CHECK(!skip.Next(16.6), "on time: work, the run resets");
+    CHECK(skip.Next(20.0) && skip.Next(20.0), "a new run of 2");
+    Vulkan::RtLateSkip off{.late_ms = 0.0, .max_run = 2};
+    CHECK(!off.Next(100.0), "late_ms 0 (BB_RT_SKIP_LATE=0): never skips");
+    CHECK(Vulkan::RtLateSkip{}.late_ms == 17.5 && Vulkan::RtLateSkip{}.max_run == 2,
+          "defaults: 17.5 ms, 2 in a row");
+}
+
 void TestCachePolicy() {
     using Vulkan::RtCacheEntryInfo;
     using Vulkan::RtCachePolicy;
@@ -458,6 +475,7 @@ void TestRenderer() {
     Shader::MotionVectors::positions_address = pos_buf.gpuAddress;
 
     RayTracing rt(device, scheduler);
+    rt.SetLateSkip(0.0); // the cases below time nothing; the late-frame skip has its own case
     const bool apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
     CHECK(settings.rt_support.load() ==
               int(BbSettings::ClassifyRtChip(device.Name(), apple9)),
@@ -736,6 +754,32 @@ void TestRenderer() {
           "%u built",
           fresh_dark, fresh_written, fresh_built);
 
+    // Ruling P: frames after a late one skip new work (no builds, no refits), the cached scene
+    // still traces. A threshold of 1 ns makes every frame late: skip, skip, then one worked.
+    {
+        rt.SetLateSkip(1e-6);
+        a_shader = 0xa11d0; // a new key: a miss each frame until built
+        const auto before = rt.GetCounters();
+        frame(true);
+        frame(true);
+        const auto skipped = rt.GetCounters();
+        frame(true);
+        const auto worked = rt.GetCounters();
+        a_shader = 0xa11ce;
+        rt.SetLateSkip(0.0);
+        CHECK(skipped.skipped_late - before.skipped_late == 2 &&
+                  skipped.builds == before.builds && skipped.refits == before.refits,
+              "late skip: %llu skipped, %llu builds, %llu refits (want 2, 0, 0)",
+              (unsigned long long)(skipped.skipped_late - before.skipped_late),
+              (unsigned long long)(skipped.builds - before.builds),
+              (unsigned long long)(skipped.refits - before.refits));
+        CHECK(skipped.traces - before.traces == 2, "late skip: the cached scene traced %llu of 2",
+              (unsigned long long)(skipped.traces - before.traces));
+        CHECK(worked.skipped_late == skipped.skipped_late && worked.builds > skipped.builds,
+              "after 2 skipped frames one works: %llu built",
+              (unsigned long long)(worked.builds - skipped.builds));
+    }
+
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);
     const u64 traces_before = rt.GetCounters().traces;
@@ -913,6 +957,7 @@ int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     TestQuality();
     TestCachePolicy();
+    TestLateSkip();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || !dev.supportsRaytracing) {

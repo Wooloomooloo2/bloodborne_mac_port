@@ -242,7 +242,8 @@ struct RayTracing::Impl {
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
-               pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0;
+               pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0,
+               skipped_late = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -263,7 +264,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -271,7 +272,8 @@ struct RayTracing::Impl {
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
-                             c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us);
+                             c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
+                             c.skipped_late);
             }
             rows.pop_front();
         }
@@ -362,6 +364,11 @@ struct RayTracing::Impl {
     u64 room_failed_frame = ~0ull;  ///< MakeRoom found nothing to evict this frame
     u32 last_instances = 0, last_kept = 0, last_overlap = 0, last_candidates = 0;
     float last_keep_us = 0.0f;
+    /// Ruling P: no new work on a frame after a late one (BB_RT_SKIP_LATE, BB_RT_LATE_MS).
+    RtLateSkip late_skip;
+    std::chrono::steady_clock::time_point last_frame_start{};
+    bool skip_late = false;  ///< this frame: no capture, builds, refits or refreshes
+    u64 skipped_late = 0;
     RtCacheEntryInfo Info(const Entry& e) const {
         float distance = INFINITY;
         bool shadows_view = false;
@@ -791,7 +798,8 @@ RayTracing::Counters RayTracing::GetCounters() const noexcept {
             .kept_overlap = impl->last_overlap,
             .keep_candidates = impl->last_candidates,
             .keep_us = impl->last_keep_us,
-            .area_changes = impl->area_changes};
+            .area_changes = impl->area_changes,
+            .skipped_late = impl->skipped_late};
 }
 
 static bool DefaultCapacities() {
@@ -884,7 +892,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us\n");
+                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -921,6 +929,8 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
     s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
     s.fill_ms = std::max(0.0f, EnvFloat("BB_RT_FILL_MS", 4.0f));
+    s.late_skip.late_ms = EnvU32("BB_RT_SKIP_LATE", 1) ? std::max(0.0f, EnvFloat("BB_RT_LATE_MS", 17.5f))
+                                                       : 0.0;
     s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
     s.fill_misses = EnvU32("BB_RT_FILL_MISSES", 8);
     s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
@@ -1020,6 +1030,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 s.other_every,
                 s.classify ? "= single-instance skeletons whose model position moved (BB_RT_CLASSIFY=0: all)"
                            : "= all single-instance skeletons");
+    if (s.late_skip.late_ms > 0.0) {
+        std::printf("Ray tracing: no capture, builds or refits on a frame starting over %.1f ms after "
+                    "the last (at most %u in a row; BB_RT_SKIP_LATE=0: off)\n",
+                    s.late_skip.late_ms, s.late_skip.max_run);
+    } else {
+        std::printf("Ray tracing: late-frame skip off (BB_RT_SKIP_LATE=0)\n");
+    }
     std::printf("Ray tracing: build/refit time budget per frame from the quality (characters first; "
                 "cost = k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; one "
                 "oversized build per %u frames); fill budget %.1f ms while more than %u misses, "
@@ -1057,6 +1074,14 @@ void RayTracing::SetKeepRadius(float radius) {
                              s.evict_frames,
                              EnvU32("BB_RT_KEEP_MAX", u32(RtCachePolicy::DefaultKeepMax)));
     s.policy.BeginFrame(s.frame);
+}
+
+void RayTracing::SetLateSkip(double late_ms) {
+    if (!impl) {
+        return;
+    }
+    impl->late_skip.late_ms = std::max(late_ms, 0.0);
+    impl->late_skip.run = 0;
 }
 
 void RayTracing::NoteVariant(VariantEvent event) noexcept {
@@ -1354,6 +1379,19 @@ void RayTracing::OnFrameStart() {
 
     ++s.frame;
     s.policy.BeginFrame(s.frame);
+    // Ruling P: the recording thread is behind (this frame starts late after the last one): no
+    // new work this frame; the cached scene traces and the fade covers what is missing.
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double interval_ms =
+            s.last_frame_start == std::chrono::steady_clock::time_point{}
+                ? 0.0
+                : std::chrono::duration<double, std::milli>(now - s.last_frame_start).count();
+        s.last_frame_start = now;
+        s.skip_late = s.late_skip.Next(interval_ms);
+        s.fc.skipped_late = s.skip_late ? 1.0 : 0.0;
+        s.skipped_late += s.skip_late ? 1 : 0;
+    }
     // Bounds of gathers the GPU has finished (the entries' centres for the keep distance).
     for (auto& other : s.slots) {
         if (!other.bounds_keys.empty() && other.tick && scheduler.IsFree(other.tick)) {
@@ -1391,15 +1429,21 @@ void RayTracing::OnFrameStart() {
     // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
     // without a bone palette) after a frame that missed positions, and periodically if asked.
     const bool periodic = s.capture_every && s.frame % s.capture_every == 0;
-    s.capture_frame = s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic);
+    s.capture_frame =
+        !s.skip_late && (s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic));
     g_capture_all.store(s.capture_frame, std::memory_order_relaxed);
-    s.need_capture = false;
+    if (!s.skip_late) {
+        s.need_capture = false; // a skipped frame leaves the request for the next one
+    }
     if (s.per_draw) {
         // Per draw: last frame's draws decide which take the vertex-only variant this frame
         // (misses and draws that went without positions, changing ones on their refit frame,
         // refresh due); a new draw is first seen without it and gets it the frame after.
         auto set = std::make_shared<std::unordered_set<u64>>();
         for (const auto& fd : s.draws) {
+            if (s.skip_late) {
+                break; // no capture this frame: an empty set
+            }
             const auto it = s.cache.find(fd.key);
             bool want;
             if (it == s.cache.end()) {
@@ -1693,7 +1737,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         return offset;
     };
     const auto room = [&](const Impl::FrameDraw& fd) {
-        return !alloc_failed && fd.has_positions && gather_draws < Impl::MaxDraws &&
+        return !s.skip_late && !alloc_failed && fd.has_positions && gather_draws < Impl::MaxDraws &&
                soup_cursor + u64(fd.tris) <= s.capacity;
     };
     // A full build into a new BLAS (replacing the entry's). False: no room, entry unchanged.
