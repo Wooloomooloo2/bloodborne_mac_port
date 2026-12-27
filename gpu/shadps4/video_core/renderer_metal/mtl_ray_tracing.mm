@@ -255,7 +255,7 @@ struct RayTracing::Impl {
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
                pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0, build_us = 0,
-               skipped_late = 0;
+               skipped_late = 0, omitted = 0, omitted_tris = 0, watch_tris = 0, unbounded = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -267,6 +267,13 @@ struct RayTracing::Impl {
     };
     std::deque<Row> rows;
     FILE* csv = nullptr;
+    // CSV diagnostics, only with BB_RT_WATCH_BOX=x0,y0,z0,x1,y1,z1 (world; "0,0,0,0,0,0" for the
+    // omitted columns alone; costs CPU time): TLAS triangles of entries whose box meets it
+    // (watch_tris); omitted = static entries drawn lately within 200 units, whose moon-swept box
+    // reaches the receivers in view, that duplicate no TLAS instance nor each other, and that are
+    // not in the TLAS this frame (the shadows the TLAS lacks).
+    RtShaders::RtBounds watch_box = RtShaders::RtBounds::Empty();
+    bool watch_set = false; ///< BB_RT_WATCH_BOX given: the omitted / watch columns are computed
     std::shared_ptr<const std::unordered_set<u64>> prev_variants;
     void WriteRows(bool all) {
         while (!rows.empty() && (all || !rows.front().waiting || frame - rows.front().frame > 120)) {
@@ -276,7 +283,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -285,7 +292,7 @@ struct RayTracing::Impl {
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
                              c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
-                             c.skipped_late);
+                             c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded);
             }
             rows.pop_front();
         }
@@ -345,6 +352,7 @@ struct RayTracing::Impl {
         u64 bytes = 0, refit_scratch = 0;
         u32 tris = 0;
         bool refittable = false;
+        u64 tlas_frame = ~0ull;       ///< the last frame it was a TLAS instance (CSV diagnostics)
         u64 distinct_frame = ~0ull;   ///< the persistent scene's last duplicate test of it
         bool distinct = true;         ///< that test's verdict (DistinctKept)
         bool character = false;       ///< drawn last as a character: not kept while off screen
@@ -908,6 +916,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     }
     s.ApplyQuality();
     s.build_weight = std::max(0.1f, EnvFloat("BB_RT_BUILD_WEIGHT", 6.5f));
+    if (const char* w = Env("BB_RT_WATCH_BOX")) {
+        s.watch_set = true;
+        float v[6];
+        if (std::sscanf(w, "%f,%f,%f,%f,%f,%f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6) {
+            s.watch_box = RtShaders::RtBounds::FromBox({v[0], v[1], v[2]}, {v[3], v[4], v[5]});
+        }
+    }
     if (const char* path = Env("BB_RT_CSV")) {
         s.csv = std::fopen(path, "w");
         if (s.csv) {
@@ -917,7 +932,8 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late\n");
+                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late,"
+                         "omitted,omitted_tris,watch_tris,unbounded\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -1966,6 +1982,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         const Impl::Entry* e = entry_of[i];
         if (!e || !e->has_bounds || !e->box.Valid()) {
             s.receivers = RtShaders::RtBounds::Empty();
+            ++s.fc.unbounded;
             break;
         }
         for (int c = 0; c < 3; ++c) {
@@ -1997,6 +2014,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         inst[count++] = d;
         [slot.instanced addObject:e->blas];
         instance_tris += e->tris;
+        e->tlas_frame = s.frame;
     }
     // The persistent scene: entries not drawn this frame whose shadow can still reach what is in
     // view (statics drawn lately near the camera, since the last area change, whose box swept
@@ -2106,11 +2124,67 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             inst[count++] = d;
             [slot.instanced addObject:e->blas];
             instance_tris += e->tris;
+            e->tlas_frame = s.frame;
             ++kept;
         }
         keep_us = std::max(0.001f, std::chrono::duration<float, std::micro>(
                                        std::chrono::steady_clock::now() - keep_start)
                                        .count());
+    }
+    if (s.csv && live && s.watch_set) {
+        // Diagnostics only (BB_RT_CSV with BB_RT_WATCH_BOX): what the TLAS lacks this frame.
+        double omitted = 0, omitted_tris = 0, watch_tris = 0;
+        // Every TLAS instance's box (drawn and kept) first: a duplicate of one adds nothing.
+        std::vector<RtShaders::RtBounds> om_boxes;
+        std::vector<u64> om_last, om_groups;
+        std::vector<u32> om_tris;
+        for (const auto& [key, e] : s.cache) {
+            if (e.blas && e.has_bounds && e.tlas_frame == s.frame) {
+                om_boxes.push_back(e.box);
+                om_last.push_back(~0ull);
+                om_groups.push_back(DrawGroup(key));
+                om_tris.push_back(0);
+            }
+        }
+        const size_t om_fixed = om_boxes.size();
+        for (const auto& [key, e] : s.cache) {
+            if (!e.blas || !e.has_bounds) {
+                continue;
+            }
+            if (e.tlas_frame == s.frame) {
+                if (s.watch_box.Valid() && RtCachePolicy::BoxIoU(e.box, s.watch_box) > 0.0f) {
+                    watch_tris += e.tris;
+                }
+                continue;
+            }
+            if (e.character || s.frame - e.last_used > RtCachePolicy::DefaultIdleFrames ||
+                (s.area_changes && e.last_used < s.last_area_change)) {
+                continue;
+            }
+            const auto lo = e.box.Min(), hi = e.box.Max();
+            float d2 = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float d = std::max({lo[c] - s.cam_pos[c], 0.0f, s.cam_pos[c] - hi[c]});
+                d2 += d * d;
+            }
+            if (d2 > 200.0f * 200.0f ||
+                !RtCachePolicy::CanShadowView(e.box, s.shadow_light, s.shadow_len, s.planes,
+                                              &s.receivers)) {
+                continue;
+            }
+            om_boxes.push_back(e.box);
+            om_last.push_back(e.last_used);
+            om_groups.push_back(DrawGroup(key));
+            om_tris.push_back(e.tris);
+        }
+        for (const size_t k :
+             RtCachePolicy::DistinctKept(om_boxes, om_last, om_groups, om_fixed)) {
+            omitted += 1;
+            omitted_tris += om_tris[k];
+        }
+        s.fc.omitted = omitted;
+        s.fc.omitted_tris = omitted_tris;
+        s.fc.watch_tris = watch_tris;
     }
     s.last_instances = count;
     s.last_kept = kept;
