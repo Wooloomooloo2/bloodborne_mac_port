@@ -588,6 +588,41 @@ private:
     bool area_set = false;
 };
 
+/// The traced shadow's weight in the moon mask (0: the game's own cascade value, 1: traced).
+/// A ramp in, never a ramp out: after the shadows are turned on, or an area change, the weight
+/// stays 0 until the scene is built (at most `ready_share` of the frame's drawn triangles
+/// without a BLAS), then rises by `step` a frame to 1 and stays there whatever is missing.
+/// The game's mask and the traced one differ everywhere (the game's shadow map holds characters
+/// and small props only), so a weight that followed the missing triangles flashed the whole
+/// screen toward the game's mask each time one new object came into view (FINDINGS 2026-12-28).
+/// An object without a BLAS yet only lacks the shadow it casts, for the frame or two its build
+/// takes.
+struct RtFade {
+    double step = 1.0 / 15.0;
+    double ready_share = 0.1;
+    double blend = 0.0;
+    bool ready = false;
+    u64 area = 0; ///< the area-change count the ramp belongs to
+    /// The weight for this frame. `live`: the shadows are on; `area_changes`: the ray tracer's
+    /// count of area changes; `drawn_tris` / `missing_tris`: this frame's drawn triangles, and
+    /// those of draws without a BLAS.
+    double Next(bool live, u64 area_changes, double drawn_tris, double missing_tris) noexcept {
+        if (!live || area_changes != area) {
+            area = area_changes;
+            blend = 0.0;
+            ready = false;
+        }
+        if (!live) {
+            return 0.0;
+        }
+        ready = ready || (drawn_tris > 0.0 && missing_tris <= ready_share * drawn_tris);
+        if (ready) {
+            blend = std::min(1.0, blend + step);
+        }
+        return blend;
+    }
+};
+
 /// Ruling P (0.8): skip new ray-tracing work (capture, BLAS builds, refits) on a frame whose
 /// predecessor was late: the recording thread is behind, and the cached scene plus the fade cover
 /// a frame. The signal is the wall time between frame starts on the recording thread. At most

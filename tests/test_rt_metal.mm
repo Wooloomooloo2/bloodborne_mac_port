@@ -445,6 +445,42 @@ void TestLateSkip() {
           "defaults: 17.5 ms, 2 in a row");
 }
 
+/// The traced shadow's weight in the mask (RtFade): a ramp in once the scene is built, then full
+/// weight whatever is missing. A weight that followed the missing triangles flashed the game's
+/// own (very different) mask over the whole screen each time a new object came into view.
+void TestFade() {
+    Vulkan::RtFade fade;
+    CHECK(fade.Next(false, 0, 1e6, 0.0) == 0.0, "shadows off: 0");
+    // Turned on while most of the frame's triangles have no BLAS: wait (the game's mask shows).
+    CHECK(fade.Next(true, 0, 1e6, 9e5) == 0.0, "on, 90% missing: still 0");
+    CHECK(fade.Next(true, 0, 1e6, 2e5) == 0.0, "on, 20% missing: still 0");
+    // Built (at most 10% missing): ramp in by 1/15 a frame.
+    double b = fade.Next(true, 0, 1e6, 1e5);
+    CHECK(std::abs(b - 1.0 / 15.0) < 1e-9, "ready: first step %g", b);
+    // Once started the ramp continues whatever is missing (new objects coming into view).
+    b = fade.Next(true, 0, 1e6, 9e5);
+    CHECK(std::abs(b - 2.0 / 15.0) < 1e-9, "ramping with geometry missing: %g", b);
+    for (int i = 0; i < 20; ++i) {
+        b = fade.Next(true, 0, 1e6, 0.0);
+    }
+    CHECK(b == 1.0, "ramp ends at 1: %g", b);
+    // The owner's flashes: one new object (36k of 5M triangles, and even most of the frame)
+    // must not move the weight.
+    CHECK(fade.Next(true, 0, 5e6, 36664.0) == 1.0, "one missing object: stays 1");
+    CHECK(fade.Next(true, 0, 5e6, 4e6) == 1.0, "a turn toward unseen geometry: stays 1");
+    // A new area (loading screen, lamp travel): from 0 again, once it is built.
+    CHECK(fade.Next(true, 1, 1e6, 1e6) == 0.0, "area change: 0");
+    CHECK(fade.Next(true, 1, 1e6, 5e5) == 0.0, "new area half built: 0");
+    CHECK(fade.Next(true, 1, 1e6, 5e4) > 0.0, "new area built: ramps");
+    // Off and on again (F10): the ramp restarts.
+    CHECK(fade.Next(false, 1, 1e6, 0.0) == 0.0, "off: 0");
+    b = fade.Next(true, 1, 1e6, 0.0);
+    CHECK(std::abs(b - 1.0 / 15.0) < 1e-9, "on again with the scene built: ramps at once (%g)", b);
+    // A frame without triangles is not "built".
+    Vulkan::RtFade empty;
+    CHECK(empty.Next(true, 0, 0.0, 0.0) == 0.0, "no geometry: 0");
+}
+
 void TestCachePolicy() {
     using Vulkan::RtCacheEntryInfo;
     using Vulkan::RtCachePolicy;
@@ -1615,6 +1651,7 @@ int main(int argc, char** argv) {
     TestAlphaTestedCaster();
     TestCachePolicy();
     TestLateSkip();
+    TestFade();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || !dev.supportsRaytracing) {

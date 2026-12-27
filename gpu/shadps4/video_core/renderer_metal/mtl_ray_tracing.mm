@@ -312,9 +312,9 @@ struct RayTracing::Impl {
     double fill_ms = 4.0, oversize_ms = 6.0;
     u32 fill_misses = 8;
     double prev_misses = 0;
-    // Fade toward the game's own mask while geometry is missing (BB_RT_MISS_TRIS: missing
-    // triangles at which the traced shadow is fully faded out), so nothing pops in.
-    double miss_tris = 300000.0, blend = 0.0;
+    // The traced shadow's weight in the mask: a ramp in once the scene is built (RtFade).
+    RtFade fade;
+    double blend = 0.0;
     float ray_far = 400.0f, ray_per_depth = 1.0f; ///< BB_RT_SHADOW_RAY_FAR / _PER_DEPTH
     // Miss reasons.
     std::unordered_map<DrawKey, u64, DrawKeyHash> seen;      ///< last frame each key was drawn
@@ -991,7 +991,6 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                                                        : 0.0;
     s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
     s.fill_misses = EnvU32("BB_RT_FILL_MISSES", 8);
-    s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
     s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
     s.ray_per_depth = EnvFloat("BB_RT_SHADOW_RAY_PER_DEPTH", 1.0f);
     s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
@@ -1100,9 +1099,9 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     std::printf("Ray tracing: build/refit time budget per frame from the quality (characters first; "
                 "cost = k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; one "
                 "oversized build per %u frames); fill budget %.1f ms while more than %u misses, "
-                "oversized builds up to %.1f ms; fade over %.0f missing tris; motion variants %s\n",
+                "oversized builds up to %.1f ms; the traced shadow fades in once per area, when "
+                "built; motion variants %s\n",
                 s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses, s.oversize_ms,
-                s.miss_tris,
                 std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
                     ? "compiled on first want (BB_RT_WARM=0)"
                     : "warmed in the background, used once ready");
@@ -1444,7 +1443,7 @@ void RayTracing::OnFrameStart() {
     ++s.frame;
     s.policy.BeginFrame(s.frame);
     // Ruling P: the recording thread is behind (this frame starts late after the last one): no
-    // new work this frame; the cached scene traces and the fade covers what is missing.
+    // new work this frame; the cached scene traces meanwhile.
     {
         const auto now = std::chrono::steady_clock::now();
         const double interval_ms =
@@ -1960,20 +1959,17 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         return false;
     }
 
-    // Geometry still missing: fade the traced shadow toward the game's mask (no pop-in). While
-    // the shadows are off the weight is 0, so turning them on fades in the same way.
+    // The traced shadow's weight in the mask (RtFade): 0 while the shadows are off or a new area
+    // is not built yet, then a ramp to 1 that stays (turning them on fades in). Draws still
+    // without a BLAS no longer lower it: that flashed the game's mask over the whole screen.
     const bool live = ShadowsOn();
     {
-        double missing = 0.0;
+        double missing = 0.0, drawn = 0.0;
         for (size_t i = 0; i < s.draws.size(); ++i) {
+            drawn += double(s.draws[i].tris);
             missing += entry_of[i] ? 0.0 : double(s.draws[i].tris);
         }
-        const double target = 1.0 - std::min(1.0, missing / s.miss_tris);
-        if (live) {
-            s.blend += std::clamp(target - s.blend, -1.0 / 15.0, 1.0 / 15.0);
-        } else {
-            s.blend = 0.0;
-        }
+        s.blend = s.fade.Next(live, s.area_changes, drawn, missing);
         s.fc.missing_tris = missing;
         s.fc.blend = s.blend;
         s.fc.live = live ? 1 : 0;
