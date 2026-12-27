@@ -121,12 +121,18 @@ void ObjectMotion::OnFrameStart() {
         scheduler.Wait(params_ticks[slot]);
         params_ticks[slot] = 0;
     }
+    const bool stored = params_used != 0;
     params_used = 0;
     for (size_t i = 0; i < target_count; ++i) {
         targets[i].written = false;
     }
     // Last frame's position stores before this frame's loads, and this frame's stores after the
     // loads two frames back (constructor): a phase boundary in the motion history's ordering.
+    // bbport RT spike: positions only (no vectors, no loads) and nothing stored last frame:
+    // nothing to order (the ray tracer's gather orders its own reads; BB_RT_PERDRAW=0: always).
+    if (!stored && RayTracing::PerDrawVariants()) {
+        return;
+    }
     scheduler.Record([](Metal::Encoder& e) { e.OrderBarrier(Metal::HazardClass::MotionHistory); });
 }
 

@@ -82,6 +82,17 @@ public:
     /// no motion attachment, no fragment output, no history loads).
     [[nodiscard]] static bool PositionsOnly() noexcept;
 
+    /// Per-draw pipeline variants (PositionsOnly and not BB_RT_PERDRAW=0): a G-buffer draw takes
+    /// the vertex-only motion variant only when the ray tracer wants its positions this frame;
+    /// every other draw keeps the exact baseline pipeline. Decided at pipeline selection (any
+    /// thread) by WantsVariant from a snapshot published at each frame start.
+    [[nodiscard]] static bool PerDrawVariants() noexcept;
+    /// Whether the draw identified by (vertex shader, index base address, index count,
+    /// instances) wants positions this frame: unknown draws (cache misses) do, cached static ones
+    /// do not, changing ones on their refit frames do.
+    [[nodiscard]] static bool WantsVariant(u64 vs, u64 index_base, u32 index_count,
+                                           u32 instances);
+
     /// Capture frame: every G-buffer pipeline uses its object-motion variant (so draws without a
     /// bone palette can store positions for a new BLAS). Read by the pipeline cache on any
     /// thread. Off in steady state (BB_RT_CAPTURE=2, the default).
@@ -103,6 +114,10 @@ public:
         u32 index_count{};
         s32 base_vertex{};
         Metal::BufferRef indices{}; ///< at the first index (indexed draws)
+        u64 index_base{};           ///< the index base register (WantsVariant's identity)
+        u32 bones{};                ///< bones in its palette(s) (48 bytes each), for the refit log
+        const float* model{};       ///< 3x4 rows of the 416-byte model constants (skeletons) or null
+        const float* inv_view{};    ///< the camera's view-to-world 3x4 rows or null
     };
     /// Registers the draw; true when its positions are wanted this frame (a miss, an update or a
     /// refresh): the rasterizer then gives it an object-motion parameter and calls SetPositions.

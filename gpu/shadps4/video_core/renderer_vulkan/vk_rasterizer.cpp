@@ -1137,22 +1137,36 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }();
         bool gated = !all_motion;
         u64 palette = 0;
+        u32 bones = 0;
         bool skinned = false; // a character-size bone palette (RT spike: refit every frame)
+        std::array<float, 12> model{};
+        bool has_model = false; // RT spike: the model translation tells characters from trees
+        const bool rt_on = ray_tracing->Enabled();
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
             const u32 size = buffer.GetSize();
             if (!buffer.Valid() || buffer.GetStride() != 16) continue;
+            if (rt_on && size == 416 && !has_model &&
+                memory->IsValidGpuMapping(buffer.base_address, 0) &&
+                memory->ClampRangeSize(buffer.base_address, 48) == 48) {
+                std::memcpy(model.data(), reinterpret_cast<const void*>(buffer.base_address), 48);
+                has_model = true;
+                continue;
+            }
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Skeleton) {
                 gated = false;
                 skinned = true;
-                break;
+                bones = size / 48;
+                if (!rt_on) break;
+                continue;
             }
             const VAddr address = buffer.base_address;
-            if (role == Motion::BufferRole::SmallSkeleton &&
+            if (role == Motion::BufferRole::SmallSkeleton && !skinned &&
                 memory->IsValidGpuMapping(address, 0) &&
                 memory->ClampRangeSize(address, size) == size) {
+                bones += size / 48;
                 palette = XXH3_64bits_withSeed(reinterpret_cast<const void*>(address), size,
                                                palette);
             }
@@ -1226,6 +1240,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .index_count = regs.num_indices,
                     .base_vertex = s32(base_vertex),
                     .indices = index_bind.buffer,
+                    .index_base = regs.index_base_address.Address<VAddr>(),
+                    .bones = bones,
+                    .model = skinned && has_model ? model.data() : nullptr,
+                    .inv_view = camera_motion->HasCamera()
+                                    ? camera_motion->CurrentInvView().data() : nullptr,
                 });
             }
             if (RayTracing::Off(RayTracing::OffStores)) {

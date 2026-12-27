@@ -637,6 +637,13 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         if (all_motion || RayTracing::CaptureAll()) {
             sel.motion = true;
         }
+        // bbport RT spike: the variant only for draws whose positions the ray tracer wants now.
+        if (RayTracing::PerDrawVariants()) {
+            sel.motion = vs && RayTracing::WantsVariant(vs->pgm_hash,
+                                                        regs.index_base_address.Address<VAddr>(),
+                                                        regs.num_indices,
+                                                        regs.num_instances.NumInstances());
+        }
         if (sel.motion && !RefreshGraphicsStages(sel)) {
             return false;
         }

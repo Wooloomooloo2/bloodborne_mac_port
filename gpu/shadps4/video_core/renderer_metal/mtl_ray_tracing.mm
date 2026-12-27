@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -46,6 +48,18 @@ std::atomic<bool> g_capture_all{false};
 std::atomic<bool> g_shadows{false};
 std::atomic<u32> g_off{0};
 std::atomic<bool> g_positions_only{false};
+std::atomic<bool> g_per_draw{false};
+/// Draw identities (WantsVariant) whose positions the ray tracer wants this frame, published at
+/// each frame start; pipeline selection reads it on any thread.
+std::mutex g_variants_mutex;
+std::shared_ptr<const std::unordered_set<u64>> g_variants;
+
+u64 VariantId(u64 vs, u64 index_base, u32 index_count, u32 instances) {
+    u64 h = 0;
+    const auto mix = [&](u64 v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+    mix(vs); mix(index_base); mix(index_count); mix(instances);
+    return h;
+}
 
 const char* Env(const char* name) {
     const char* value = std::getenv(name);
@@ -190,7 +204,24 @@ struct RayTracing::Impl {
     // Settings.
     u32 capacity = 0, mode = 2, scale = 1, capture = 2, capture_every = 0, stages = 7;
     u32 build_budget = 0, refit_budget = 0, refresh = 0, evict_frames = 120;
-    u32 other_every = 2;      ///< BB_RT_FOLIAGE_EVERY: refit cadence of non-character draws
+    u32 other_every = 4;      ///< BB_RT_FOLIAGE_EVERY: refit cadence of non-character draws
+    // Character classification (BB_RT_CLASSIFY): a single-instance skeleton draw is a character
+    // only while its model position moves (trees sway in place: wind animates their bones).
+    bool classify = true;
+    float char_eps = 0.01f;   ///< BB_RT_CHAR_EPS: model translation change that counts as moving
+    u32 char_hold = 90;       ///< BB_RT_CHAR_HOLD: frames a draw stays a character after moving
+    std::unordered_set<u32> force_foliage, force_character; ///< BB_RT_FOLIAGE_VS / _CHARACTER_VS
+    struct Track {
+        std::array<float, 3> a{}, b{}; ///< model translation as read, and through inv_view
+        u64 seen = 0, moved_frame = 0;
+        float delta = 0.0f;            ///< last per-frame change in the chosen space
+    };
+    std::unordered_map<DrawKey, Track, DrawKeyHash> tracks;
+    std::array<float, 12> cam_cur{}, cam_prev{};
+    u64 cam_frame = ~0ull;
+    bool cam_moved = false;
+    u64 votes_raw = 0, votes_view = 0; ///< static-looking draws per space while the camera moved
+    bool per_draw = false;            ///< BB_RT_PERDRAW (default on with positions-only)
     bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
     u64 scratch_bytes = 0, pool_cap = 0;
     float range = 50.0f, bias = 0.02f, max_dist = 500.0f, flip_y = 1.0f;
@@ -231,15 +262,71 @@ struct RayTracing::Impl {
         bool skinned = false, has_positions = false;
         u64 palette = 0;
         u64 vs = 0; ///< vertex shader hash (refit log)
+        u64 variant_id = 0;    ///< WantsVariant identity
+        u32 bones = 0;
+        float delta = -1.0f;   ///< model translation change (classified draws), -1: unknown
+        bool character = false, changing = false;
     };
     /// Characters (a character-size skeleton, one instance) refit every frame; other changing
     /// draws (wind-animated foliage, small palettes, instanced skinning) every other_every frames,
     /// spread over the frames by their key.
-    bool RefitDue(const DrawKey& key, bool skinned) const {
-        if ((skinned && key.draw.instances <= 1) || other_every <= 1) {
+    bool RefitDue(const DrawKey& key, bool character, u64 f) const {
+        if (character || other_every <= 1) {
             return true;
         }
-        return (frame + (DrawKeyHash{}(key) >> 7)) % other_every == 0;
+        return (f + (DrawKeyHash{}(key) >> 7)) % other_every == 0;
+    }
+    bool RefitDue(const DrawKey& key, bool character) const {
+        return RefitDue(key, character, frame);
+    }
+    /// Character or foliage (see classify); updates the draw's track.
+    bool Classify(const DrawKey& key, u32 vs, const float* model, const float* inv_view,
+                  float& delta) {
+        delta = -1.0f;
+        if (force_foliage.contains(vs)) {
+            return false;
+        }
+        if (!classify || force_character.contains(vs) || !model) {
+            return true;
+        }
+        const std::array<float, 3> a{model[3], model[7], model[11]};
+        std::array<float, 3> b = a;
+        if (inv_view) {
+            const float* m = inv_view;
+            for (int r = 0; r < 3; ++r) {
+                b[r] = m[r * 4] * a[0] + m[r * 4 + 1] * a[1] + m[r * 4 + 2] * a[2] + m[r * 4 + 3];
+            }
+        }
+        auto [it, fresh] = tracks.try_emplace(key);
+        Track& t = it->second;
+        if (fresh || t.seen + 1 != frame) {
+            if (fresh) {
+                t.moved_frame = frame; // a character until it has held still
+            }
+        } else {
+            const auto dist = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+                const float dx = x[0] - y[0], dy = x[1] - y[1], dz = x[2] - y[2];
+                return std::sqrt(dx * dx + dy * dy + dz * dz);
+            };
+            const float da = dist(a, t.a), db = dist(b, t.b);
+            if (cam_moved && inv_view) {
+                votes_raw += da < char_eps ? 1 : 0;
+                votes_view += db < char_eps ? 1 : 0;
+                if (votes_raw + votes_view > (1u << 20)) {
+                    votes_raw >>= 1;
+                    votes_view >>= 1;
+                }
+            }
+            t.delta = votes_view > votes_raw ? db : da;
+            if (t.delta > char_eps) {
+                t.moved_frame = frame;
+            }
+            delta = t.delta;
+        }
+        t.a = a;
+        t.b = b;
+        t.seen = frame;
+        return frame - t.moved_frame <= char_hold;
     }
     std::vector<std::pair<u32, const FrameDraw*>> refit_log;
     std::vector<FrameDraw> draws;
@@ -287,7 +374,7 @@ struct RayTracing::Impl {
                misses = 0, stale = 0, nopos = 0, built_tris = 0, builds = 0, refit_tris = 0,
                refits = 0, refreshed = 0, evicted = 0, failed = 0, positions = 0, captures = 0,
                shadow_frames = 0, game_light = 0, refit_char_tris = 0, refit_other_tris = 0,
-               staggered = 0;
+               staggered = 0, characters = 0, foliage = 0, variant_ids = 0;
     } stats;
     u64 acc_frames = 0, acc_timed = 0;
     double acc_ticks[Stages]{};
@@ -428,6 +515,22 @@ bool RayTracing::PositionsOnly() noexcept {
            g_positions_only.load(std::memory_order_relaxed);
 }
 
+bool RayTracing::PerDrawVariants() noexcept {
+    return g_active.load(std::memory_order_relaxed) && g_per_draw.load(std::memory_order_relaxed);
+}
+
+bool RayTracing::WantsVariant(u64 vs, u64 index_base, u32 index_count, u32 instances) {
+    if (g_capture_all.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    std::shared_ptr<const std::unordered_set<u64>> set;
+    {
+        std::scoped_lock lock{g_variants_mutex};
+        set = g_variants;
+    }
+    return set && set->contains(VariantId(vs, index_base, index_count, instances));
+}
+
 bool RayTracing::CaptureAll() noexcept {
     return g_active.load(std::memory_order_relaxed) &&
            g_capture_all.load(std::memory_order_relaxed);
@@ -489,11 +592,32 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.scratch_bytes = u64(std::max(EnvU32("BB_RT_SCRATCH_MB", 256), 16u)) << 20;
     s.pool_cap = u64(std::max(EnvU32("BB_RT_BLAS_MB", 1536), 64u)) << 20;
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
-    s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 2), 1u);
+    s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
+    s.classify = !EnvOff("BB_RT_CLASSIFY");
+    s.char_eps = EnvFloat("BB_RT_CHAR_EPS", 0.01f);
+    s.char_hold = EnvU32("BB_RT_CHAR_HOLD", 90);
+    const auto parse_list = [](const char* name, std::unordered_set<u32>& out) {
+        if (const char* value = Env(name)) {
+            std::string list = value;
+            size_t pos = 0;
+            while (pos < list.size()) {
+                const size_t end = std::min(list.find(',', pos), list.size());
+                const std::string item = list.substr(pos, end - pos);
+                if (!item.empty()) {
+                    out.insert(u32(std::strtoul(item.c_str(), nullptr, 16)));
+                }
+                pos = end + 1;
+            }
+        }
+    };
+    parse_list("BB_RT_FOLIAGE_VS", s.force_foliage);
+    parse_list("BB_RT_CHARACTER_VS", s.force_character);
     s.log_refits = EnvOn("BB_RT_LOG_REFITS");
     g_off.store(EnvU32("BB_RT_OFF", 0));
     g_positions_only.store(!BbSettings::Get().object_motion && !EnvOn("BB_RT_VECTORS"));
     s.capture_every = EnvU32("BB_RT_CAPTURE_EVERY", 0);
+    s.per_draw = s.capture == 2 && g_positions_only.load() && !EnvOff("BB_RT_PERDRAW");
+    g_per_draw.store(s.per_draw);
     s.stages = EnvU32("BB_RT_STAGES", 7) & 7u;
     s.shadows_env = EnvOn("BB_RT_SHADOWS");
     s.mode = std::min(EnvU32("BB_RT_DEBUG", s.shadows_env ? 0 : 2), 2u);
@@ -643,13 +767,18 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     g_shadows.store(s.shadows_env);
     s.shadows_logged = s.shadows_env;
     g_capture_all.store(s.capture < 2 && !Off(OffCaptureFrames));
-    std::printf("Ray tracing: object motion %s; capacities %s; off bits 0x%x; non-character "
-                "refits every %u frames\n",
+    std::printf("Ray tracing: object motion %s; pipelines %s; capacities %s; off bits 0x%x; "
+                "non-character refits every %u frames; characters %s\n",
                 PositionsOnly() ? "stores positions only (no vectors: menu object motion off)"
                                 : "with vectors",
+                s.per_draw ? "per draw (the vertex-only variant only where positions are "
+                             "wanted this frame; BB_RT_PERDRAW=0: old)"
+                           : "old (every bone-palette draw, capture frames: all)",
                 DefaultCapacities() ? "default (BB_RT_CAP=default)"
                                     : "raised (8M positions, 32768 draws)",
-                g_off.load(), s.other_every);
+                g_off.load(), s.other_every,
+                s.classify ? "= single-instance skeletons whose model position moved (BB_RT_CLASSIFY=0: all)"
+                           : "= all single-instance skeletons");
     g_instance.store(this);
     g_active.store(true);
 }
@@ -756,15 +885,22 @@ void RayTracing::OnFrameStart() {
                 std::string line;
                 for (size_t i = 0; i < std::min<size_t>(8, s.refit_log.size()); ++i) {
                     const auto* fd = s.refit_log[i].second;
-                    char item[128];
-                    std::snprintf(item, sizeof(item), " vs %08x %u tris x%u %s%s;",
+                    char item[160];
+                    std::snprintf(item, sizeof(item), " vs %08x %u tris x%u %s %u bones %s d=%.3g;",
                                   u32(fd->vs), fd->record.tris, fd->key.draw.instances,
-                                  fd->skinned ? "skeleton" : "palette",
-                                  fd->key.draw.instances > 1 ? " instanced" : "");
+                                  fd->skinned ? "skeleton" : "palette", fd->bones,
+                                  fd->character ? "CHARACTER" : "foliage", double(fd->delta));
                     line += item;
                 }
                 std::printf("Ray tracing: largest refits of a frame (%zu):%s\n", s.refit_log.size(),
                             line.c_str());
+                std::printf("Ray tracing: classification per frame: %.1f character, %.1f foliage "
+                            "skeleton draws; model translation space %s (votes raw %llu, through "
+                            "inv_view %llu); %.0f draws want positions (per-draw variants)\n",
+                            st.characters / n, st.foliage / n,
+                            s.votes_view > s.votes_raw ? "view (through inv_view)" : "as read",
+                            (unsigned long long)s.votes_raw, (unsigned long long)s.votes_view,
+                            st.variant_ids / n);
             }
         } else {
             std::printf("Ray tracing: no frame built in 5 s (%llu frames without geometry)\n",
@@ -801,11 +937,39 @@ void RayTracing::OnFrameStart() {
     }
     // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
     // without a bone palette) after a frame that missed positions, and periodically if asked.
+    const bool periodic = s.capture_every && s.frame % s.capture_every == 0;
     s.capture_frame = !Off(OffCaptureFrames) &&
-                      (s.capture < 2 || s.need_capture ||
-                       (s.capture_every && s.frame % s.capture_every == 0));
+                      (s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic));
     g_capture_all.store(s.capture_frame, std::memory_order_relaxed);
     s.need_capture = false;
+    if (s.per_draw) {
+        // Per draw: last frame's draws decide which take the vertex-only variant this frame
+        // (misses and draws that went without positions, changing ones on their refit frame,
+        // refresh due); a new draw is first seen without it and gets it the frame after.
+        auto set = std::make_shared<std::unordered_set<u64>>();
+        if (s.stages & 1u) {
+            for (const auto& fd : s.draws) {
+                const auto it = s.cache.find(fd.key);
+                bool want;
+                if (it == s.cache.end()) {
+                    want = true;
+                } else if (fd.changing) {
+                    want = s.RefitDue(fd.key, fd.character, s.frame);
+                } else {
+                    want = s.refresh && s.frame - it->second.built_frame >= s.refresh;
+                }
+                if (want) {
+                    set->insert(fd.variant_id);
+                }
+            }
+        }
+        s.stats.variant_ids += double(set->size());
+        std::scoped_lock lock{g_variants_mutex};
+        g_variants = std::move(set);
+    }
+    if (s.frame % 600 == 0) {
+        std::erase_if(s.tracks, [&](const auto& t) { return s.frame - t.second.seen > 300; });
+    }
     s.draws.clear();
     s.occurrences.clear();
     s.gbuffer_targets.clear();
@@ -845,6 +1009,22 @@ bool RayTracing::AddDraw(const DrawInput& in) {
     }
     DrawKey key{in.key, 0};
     key.occurrence = s.occurrences[key]++;
+    if (in.inv_view && s.cam_frame != s.frame) {
+        s.cam_frame = s.frame;
+        s.cam_prev = s.cam_cur;
+        std::memcpy(s.cam_cur.data(), in.inv_view, sizeof(s.cam_cur));
+        float diff = 0.0f;
+        for (size_t i = 0; i < 12; ++i) {
+            diff = std::max(diff, std::fabs(s.cam_cur[i] - s.cam_prev[i]));
+        }
+        s.cam_moved = diff > 1e-4f;
+    }
+    float delta = -1.0f;
+    const bool character = in.skinned && in.key.instances <= 1 &&
+                           s.Classify(key, u32(in.key.shader), in.model, in.inv_view, delta);
+    if (in.skinned && in.key.instances <= 1) {
+        (character ? s.stats.characters : s.stats.foliage) += 1;
+    }
     s.draws.push_back(Impl::FrameDraw{
         .key = key,
         .record =
@@ -867,6 +1047,12 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         .has_positions = false,
         .palette = in.palette,
         .vs = in.key.shader,
+        .variant_id = VariantId(in.key.shader, in.index_base, in.key.index_count,
+                                in.key.instances),
+        .bones = in.bones,
+        .delta = delta,
+        .character = character,
+        .changing = in.skinned,
     });
     if (s.capture == 0) {
         return true;
@@ -876,8 +1062,9 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         return (s.stages & 1u) != 0; // a miss: build it
     }
     const auto& e = it->second;
-    if ((in.skinned || in.palette != e.palette) && (s.stages & 1u)) {
-        return s.RefitDue(key, in.skinned);
+    if (in.skinned || in.palette != e.palette) {
+        s.draws.back().changing = true;
+        return (s.stages & 1u) && s.RefitDue(key, character);
     }
     return (s.stages & 1u) && s.refresh && s.frame - e.built_frame >= s.refresh;
 }
@@ -1011,8 +1198,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         refit_tris += fd.tris;
         st.refit_tris += fd.tris;
         st.refits += 1;
-        const bool character = fd.skinned && fd.key.draw.instances <= 1;
-        (character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
+        (fd.character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
         if (s.log_refits) {
             s.refit_log.emplace_back(fd.tris, &fd);
         }
@@ -1041,7 +1227,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 continue;
             }
             // Positions changed in world space (bones): refit, or a first refittable build.
-            if (!s.RefitDue(fd.key, fd.skinned)) {
+            if (!s.RefitDue(fd.key, fd.character)) {
                 st.staggered += 1; // the old BLAS until its refit frame
                 continue;
             }

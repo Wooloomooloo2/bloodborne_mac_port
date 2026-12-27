@@ -10,7 +10,88 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 4 (current): the fixed overhead, bisect switches, staggered foliage refits
+## Iteration 5 (current): baseline pipelines per draw, trees are not characters
+
+**Live result of iteration 4** (Central throughput stand, 1440p MetalFX quality, GPU ms): baseline
+10.59 / 10.66 / 10.60; `BB_RT=1 BB_RT_DEBUG=0 BB_RT_STAGES=0` 12.23 / 12.13; with
+`BB_RT_OFF=0x1f BB_RT_CAP=default` 12.01 (~1.4 ms left with every switch off); `BB_RT_SHADOWS=1`
+13.72 / 13.62 (BLAS+TLAS 0.84, trace 0.45, refit 196k tris: characters 168k). Hunter's Dream:
+baseline 11.09 / 10.96, shadows 15.18 / 15.20 (refit 1.13M tris, of which "characters" 867k: the
+largest were `vs 3eaa5555` single-instance skeleton draws of 75-99k tris, i.e. the trees).
+
+### 1. The remaining ~1.4 ms: the vertex-only variant on every bone-palette draw
+
+With `BB_RT=1`, object motion allocates its buffers, so `positions_address != 0` and pipeline
+selection gave **every** draw with a bone palette (character skeletons and the ~1000 small
+palettes of static map pieces) the motion variant (`motion_vectors = 2`: vertex shader with 4
+atomic exchanges per vertex, a different pipeline from the baseline one), whatever the ray tracer
+needed. The baseline has object motion off, so none of these exist there.
+
+Now (`BB_RT_PERDRAW`, default on with positions-only and `BB_RT_CAPTURE=2`): pipeline selection
+asks `RayTracing::WantsVariant(vs hash, index base, index count, instances)`; the answer comes from
+a set the ray tracer publishes at each frame start (mutex-guarded `shared_ptr`, so the
+draw-preparation workers can read it) from the previous frame's draws:
+
+- a draw with no BLAS yet (miss, deferred, went without positions) wants positions;
+- a changing draw (skeleton, or a palette that changed) wants them on its refit frame
+  (`RefitDue` for the next frame: characters every frame, foliage every `BB_RT_FOLIAGE_EVERY`);
+- a cached static draw wants them only when `BB_RT_REFRESH` is due;
+- everything else (and every draw the ray tracer has never seen) gets **the exact baseline
+  pipeline**.
+
+So with `BB_RT_STAGES=0` (nothing built) the set is empty and every draw uses the baseline
+pipeline. A new draw is seen once without positions and takes the variant the frame after (one
+frame later into the BLAS cache). Capture frames are gone in this mode (`BB_RT_CAPTURE_EVERY` still
+forces all). Switching a draw to its variant for the first time compiles that variant (cached
+after; in the "skip" shader-compile mode the draw is skipped that one frame).
+
+Object motion's per-frame work with no vectors: `ObjectMotion::OnFrameStart` no longer records its
+`MotionHistory` order barrier when the previous frame stored nothing (the ray tracer's gather
+orders its own reads). The params ring is only touched by draws that store. Still done per
+frame on the CPU: the stream hash/index range/key of each G-buffer draw for `AddDraw`
+(`BB_RT_OFF=0x4` removes it) and history bookkeeping; no GPU work.
+
+**Old behaviour for A/B: `BB_RT_PERDRAW=0`** (variant on every bone-palette draw, capture frames,
+barrier every frame).
+
+### 2. Trees vs characters
+
+The bone palette is in model space (the 416-byte model constants follow the camera, the palette
+does not: docs/motion_vectors.md), so a walking character's palette root does not move either.
+The signal used: the translation of the draw's **model constants** (the 416-byte stride-16 VS
+buffer, rows 0-2 `.w`), read in the rasterizer for skeleton draws. Which space it is in (as read,
+or camera-relative) is decided by vote: on frames where the camera moved, every tracked draw whose
+translation stayed put in a space votes for it (static things dominate); the chosen space's
+per-frame change is the draw's `d`. A single-instance skeleton draw is a **character** while `d`
+exceeded `BB_RT_CHAR_EPS` (0.01) within the last `BB_RT_CHAR_HOLD` (90) frames (a new draw starts
+as a character); everything else is **foliage**: refit every `BB_RT_FOLIAGE_EVERY` (now default
+**4**) frames, staggered by key. A standing character turns into foliage after 1.5 s (its shadow
+then lags up to 3 frames: invisible standing still) and back on its first step.
+
+Overrides: `BB_RT_FOLIAGE_VS=3eaa5555[,..]` forces foliage, `BB_RT_CHARACTER_VS=...` forces
+characters (vertex shader hash, low 32 bits, hex); `BB_RT_CLASSIFY=0` = iteration 4 (every
+single-instance skeleton is a character). A skeleton draw without model constants stays a
+character.
+
+Verify with `BB_RT_LOG_REFITS=1`: each refit entry now reads
+`vs 3eaa5555 98822 tris x1 skeleton 87 bones foliage d=0.000;`, and a second line gives the
+skeleton draws per frame by class, the chosen space with its votes, and how many draws wanted
+positions. If the trees show `CHARACTER` with large `d` (or everything shows `d=0`), the model
+translation is not the signal (e.g. a projection matrix); use `BB_RT_FOLIAGE_VS=3eaa5555` and send
+the line.
+
+### 3. A/B commands (alternate runs; same prefix as before)
+
+```bash
+P="BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 BB_UPSCALER=metalfx BB_FRAME_STATS=1"
+env $P bash run.sh                                                   # baseline
+env $P BB_RT=1 BB_RT_DEBUG=0 BB_RT_STAGES=0 bash run.sh              # goal: baseline +-0.2 ms
+env $P BB_RT=1 BB_RT_DEBUG=0 BB_RT_STAGES=0 BB_RT_PERDRAW=0 bash run.sh   # iteration 4 (old)
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_LOG_REFITS=1 bash run.sh        # city and Dream
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_LOG_REFITS=1 BB_RT_CLASSIFY=0 bash run.sh  # old classes
+```
+
+## Iteration 4: the fixed overhead, bisect switches, staggered foliage refits
 
 **Live result of iteration 3** (alternating runs; the baseline is ~10.5 ms, the first 7.08 was an
 outlier): baseline 10.42 / 10.66 / 10.78 ms (95.5 / 93.6 / 92.4 FPS); `BB_RT=1 BB_RT_DEBUG=0
@@ -380,6 +461,12 @@ Per frame, only while `BB_RT=1` and the device can trace:
 | `BB_RT_BIAS` | `0.02` | Shadow-ray origin offset along the estimated normal (grows 1 % per unit of depth). |
 | `BB_RT_SHADOW_MAX` | `500` | Shadow-ray length. |
 | `BB_RT_FLIP_Y` | unset | `1` mirrors the gathered geometry vertically (if view 1 is upside down). |
+| `BB_RT_PERDRAW` | on | `0`: iteration 4's selection (motion variant on every bone-palette draw, capture frames). |
+| `BB_RT_FOLIAGE_EVERY` | `4` | Refit cadence of non-character changing draws (staggered). |
+| `BB_RT_CLASSIFY` | on | `0`: every single-instance skeleton draw is a character. |
+| `BB_RT_CHAR_EPS` / `BB_RT_CHAR_HOLD` | `0.01` / `90` | Model translation change per frame that counts as moving; frames a mover stays a character. |
+| `BB_RT_FOLIAGE_VS` / `BB_RT_CHARACTER_VS` | unset | Hex vertex shader hashes (comma list) forced to a class. |
+| `BB_RT_LOG_REFITS` | unset | `1`: largest refits (bones, class, `d`) and the classification line every 5 s. |
 
 ## Where the hooks are
 
