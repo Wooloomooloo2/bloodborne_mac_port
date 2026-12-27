@@ -242,7 +242,7 @@ struct RayTracing::Impl {
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
                too_large = 0, missing_tris = 0, blend = 0, live = 0, kept_offscreen = 0,
-               pool_mib = 0, area_change = 0, kept_overlap = 0;
+               pool_mib = 0, area_change = 0, kept_overlap = 0, keep_us = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -263,7 +263,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -271,7 +271,7 @@ struct RayTracing::Impl {
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
                              c.too_large, c.missing_tris, c.blend, c.live, c.kept_offscreen,
-                             c.pool_mib, c.area_change, c.kept_overlap);
+                             c.pool_mib, c.area_change, c.kept_overlap, c.keep_us);
             }
             rows.pop_front();
         }
@@ -340,9 +340,9 @@ struct RayTracing::Impl {
     // in the TLAS; eviction by area, distance and age.
     RtCachePolicy policy{0, RtCachePolicy::DefaultKeepRadius, RtCachePolicy::DefaultIdleFrames};
     float policy_radius = RtCachePolicy::DefaultKeepRadius; ///< skip the frustum test beyond it
-    // Build's scratch for the overlap test (kept across frames to keep their capacity).
+    // Build's scratch for the overlap test (vectors: cleared, their capacity kept across frames).
     std::vector<RtShaders::RtBounds> drawn_boxes;
-    std::unordered_map<u64, std::vector<u32>> drawn_grid;
+    std::vector<std::pair<u64, u32>> drawn_cells; ///< (grid cell, drawn box), sorted
     std::vector<u32> drawn_big;
     std::array<float, 3> cam_pos{}; ///< the camera in world space (the last Build's inv_view)
     // CanShadowView inputs of the last Build: frustum planes, direction toward the moon (zero:
@@ -356,7 +356,8 @@ struct RayTracing::Impl {
     u32 new_keys = 0;               ///< this frame's draws with keys never seen before
     u64 area_changes = 0, last_area_change = 0;
     u64 room_failed_frame = ~0ull;  ///< MakeRoom found nothing to evict this frame
-    u32 last_instances = 0, last_kept = 0, last_overlap = 0;
+    u32 last_instances = 0, last_kept = 0, last_overlap = 0, last_candidates = 0;
+    float last_keep_us = 0.0f;
     RtCacheEntryInfo Info(const Entry& e) const {
         float distance = INFINITY;
         bool shadows_view = false;
@@ -782,6 +783,8 @@ RayTracing::Counters RayTracing::GetCounters() const noexcept {
             .instances = impl->last_instances,
             .kept = impl->last_kept,
             .kept_overlap = impl->last_overlap,
+            .keep_candidates = impl->last_candidates,
+            .keep_us = impl->last_keep_us,
             .area_changes = impl->area_changes};
 }
 
@@ -875,7 +878,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap\n");
+                         "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -1035,6 +1038,19 @@ RayTracing::~RayTracing() {
             impl->csv = nullptr;
         }
     }
+}
+
+void RayTracing::SetKeepRadius(float radius) {
+    if (!impl) {
+        return;
+    }
+    Impl& s = *impl;
+    s.policy_radius = std::max(radius, 0.0f);
+    s.policy = RtCachePolicy(s.pool_cap, s.policy_radius,
+                             EnvU32("BB_RT_KEEP_FRAMES", RtCachePolicy::DefaultIdleFrames),
+                             s.evict_frames,
+                             EnvU32("BB_RT_KEEP_MAX", u32(RtCachePolicy::DefaultKeepMax)));
+    s.policy.BeginFrame(s.frame);
 }
 
 void RayTracing::NoteVariant(VariantEvent event) noexcept {
@@ -1860,15 +1876,20 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     // lately near the camera, since the last area change), nearest first when over the limit.
     // World-space BLASes as last built: the same identity transform, no refit.
     // Candidates that duplicate a drawn entry (another LOD, an old occurrence at the same place:
-    // RtCachePolicy::OverlapsDrawn) are dropped, then the keep_max nearest are kept.
-    u32 kept = 0, overlap = 0;
-    if (live && count < Impl::MaxInstances && s.policy.KeepMax() > 0) {
-        // This frame's drawn boxes, bucketed by the grid cells they cover: IoU >= 0.5 needs the
-        // candidate's centre inside the drawn box, so only the centre's cell is looked up.
+    // RtCachePolicy::OverlapsDrawn) are dropped, then the keep_max nearest are kept. Skipped
+    // entirely while the persistent scene is off (radius 0, the default).
+    u32 kept = 0, overlap = 0, candidates = 0;
+    float keep_us = 0.0f;
+    if (live && count < Impl::MaxInstances && s.policy.KeepMax() > 0 && s.policy_radius > 0.0f) {
+        const auto keep_start = std::chrono::steady_clock::now();
+        // This frame's drawn boxes in a flat sorted (cell, index) list (reused across frames):
+        // IoU >= 0.5 needs the candidate's centre inside the drawn box (ContainsCentre), so only
+        // the centre's cell is looked up; boxes over max_cells cells go to drawn_big, tested
+        // only when they contain the centre.
         constexpr float cell = 16.0f;
-        constexpr u32 max_cells = 512; ///< larger boxes go to `big` (checked always)
+        constexpr u32 max_cells = 512;
         s.drawn_boxes.clear();
-        s.drawn_grid.clear();
+        s.drawn_cells.clear();
         s.drawn_big.clear();
         const auto cell_of = [&](float v) { return s32(std::floor(v / cell)); };
         const auto cell_key = [](s32 x, s32 y, s32 z) {
@@ -1894,11 +1915,12 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             for (s32 x = x0; x <= x1; ++x) {
                 for (s32 y = y0; y <= y1; ++y) {
                     for (s32 z = z0; z <= z1; ++z) {
-                        s.drawn_grid[cell_key(x, y, z)].push_back(index);
+                        s.drawn_cells.emplace_back(cell_key(x, y, z), index);
                     }
                 }
             }
         }
+        std::sort(s.drawn_cells.begin(), s.drawn_cells.end());
         std::vector<RtShaders::RtBounds> near_drawn;
         std::vector<Impl::Entry*> keep;
         std::vector<float> keep_dist;
@@ -1910,17 +1932,21 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             if (!s.policy.KeepInTlas(info)) {
                 continue;
             }
+            ++candidates;
             const auto c = e.box.Centre();
             near_drawn.clear();
-            if (const auto g = s.drawn_grid.find(
-                    cell_key(cell_of(c[0]), cell_of(c[1]), cell_of(c[2])));
-                g != s.drawn_grid.end()) {
-                for (const u32 i : g->second) {
-                    near_drawn.push_back(s.drawn_boxes[i]);
+            const u64 k = cell_key(cell_of(c[0]), cell_of(c[1]), cell_of(c[2]));
+            for (auto it = std::lower_bound(s.drawn_cells.begin(), s.drawn_cells.end(),
+                                            std::pair<u64, u32>{k, 0});
+                 it != s.drawn_cells.end() && it->first == k; ++it) {
+                if (RtCachePolicy::ContainsCentre(s.drawn_boxes[it->second], e.box)) {
+                    near_drawn.push_back(s.drawn_boxes[it->second]);
                 }
             }
             for (const u32 i : s.drawn_big) {
-                near_drawn.push_back(s.drawn_boxes[i]);
+                if (RtCachePolicy::ContainsCentre(s.drawn_boxes[i], e.box)) {
+                    near_drawn.push_back(s.drawn_boxes[i]);
+                }
             }
             if (RtCachePolicy::OverlapsDrawn(e.box, near_drawn)) {
                 ++overlap;
@@ -1932,6 +1958,9 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         auto chosen = s.policy.NearestKept(keep_dist);
         const size_t room_left = Impl::MaxInstances - count;
         if (chosen.size() > room_left) {
+            // Nearest first before trimming (NearestKept's selection is unordered).
+            std::sort(chosen.begin(), chosen.end(),
+                      [&](size_t a, size_t b) { return keep_dist[a] < keep_dist[b]; });
             chosen.resize(room_left);
         }
         for (const size_t k : chosen) {
@@ -1947,12 +1976,18 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             instance_tris += e->tris;
             ++kept;
         }
+        keep_us = std::max(0.001f, std::chrono::duration<float, std::micro>(
+                                       std::chrono::steady_clock::now() - keep_start)
+                                       .count());
     }
     s.last_instances = count;
     s.last_kept = kept;
     s.fc.kept_offscreen = kept;
     s.fc.kept_overlap = overlap;
+    s.fc.keep_us = keep_us;
     s.last_overlap = overlap;
+    s.last_candidates = candidates;
+    s.last_keep_us = keep_us;
     st.kept += kept;
     slot.gather_draws = gather_draws;
     slot.gather_tris = soup_cursor;

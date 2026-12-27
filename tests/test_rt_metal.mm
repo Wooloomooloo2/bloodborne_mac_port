@@ -346,6 +346,17 @@ void TestCachePolicy() {
         CHECK(RtCachePolicy::OverlapsDrawn(same, drawn), "LOD at the same place overlaps");
         CHECK(!RtCachePolicy::OverlapsDrawn(half, drawn), "half overlap (IoU 1/3) is kept");
         CHECK(!RtCachePolicy::OverlapsDrawn(a, {}), "nothing drawn: no overlap");
+        // The prefilter: IoU >= 0.5 implies the candidate's centre lies in the drawn box.
+        CHECK(RtCachePolicy::ContainsCentre(a, same) && !RtCachePolicy::ContainsCentre(a, apart),
+              "centre containment");
+        CHECK(RtCachePolicy::ContainsCentre(flat2, flat), "flat boxes: centre contained");
+        for (float shift = 0.0f; shift < 10.0f; shift += 0.25f) {
+            const RtBounds moved = RtBounds::FromBox({shift, shift * 0.3f, 0}, {10 + shift, 10, 10});
+            if (RtCachePolicy::BoxIoU(a, moved) >= RtCachePolicy::OverlapIoU) {
+                CHECK(RtCachePolicy::ContainsCentre(a, moved),
+                      "IoU >= 0.5 without centre containment (shift %g)", double(shift));
+            }
+        }
     }
     // At most keep_max kept entries, the nearest.
     {
@@ -604,6 +615,18 @@ void TestRenderer() {
           c.cached);
     CHECK(c.pool_cap > 0 && c.pool_cap <= (768ull << 20), "pool cap %llu",
           (unsigned long long)c.pool_cap);
+    // Radius 0 (the default): the persistent-scene block does no work at all.
+    frame(true, 0.0f, true, true, true);
+    frame(false);
+    c = rt.GetCounters();
+    CHECK(c.keep_candidates > 0 && c.kept == 1, "radius 200: %u candidates, %u kept",
+          c.keep_candidates, c.kept);
+    rt.SetKeepRadius(0.0f);
+    frame(false);
+    c = rt.GetCounters();
+    CHECK(c.keep_candidates == 0 && c.keep_us == 0.0f && c.kept == 0 && c.kept_overlap == 0,
+          "radius 0: %u candidates, %g us, kept %u, overlap %u, want none", c.keep_candidates,
+          double(c.keep_us), c.kept, c.kept_overlap);
 
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);

@@ -100,6 +100,22 @@ public:
         return u > 0.0f && std::isfinite(u) ? vi / u : 0.0f;
     }
 
+    /// `candidate`'s centre lies in `drawn` (grown as BoxIoU grows it): necessary for IoU >= 0.5
+    /// (the overlap then covers at least half of each box on every axis), so a cheap prefilter.
+    [[nodiscard]] static bool ContainsCentre(const RtShaders::RtBounds& drawn,
+                                             const RtShaders::RtBounds& candidate) noexcept {
+        if (!drawn.Valid() || !candidate.Valid()) {
+            return false;
+        }
+        const auto lo = drawn.Min(), hi = drawn.Max(), c = candidate.Centre();
+        for (int k = 0; k < 3; ++k) {
+            if (!(c[k] >= lo[k] - 0.01f && c[k] <= hi[k] + 0.01f)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// The kept candidate duplicates one of this frame's drawn entries (IoU >= OverlapIoU): another
     /// LOD or an old occurrence of an object drawn at the same place. Not kept.
     [[nodiscard]] static bool OverlapsDrawn(const RtShaders::RtBounds& box,

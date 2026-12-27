@@ -77,6 +77,8 @@ public:
     /// Turns ray tracing off for the session: rt_live = false, Unavailable(), no more work;
     /// logs `Ray tracing: off for this session (<reason>)` once.
     void Disable(const char* reason);
+    /// The persistent scene's keep radius (BB_RT_KEEP_RADIUS at creation; 0: off). Debug/tests.
+    void SetKeepRadius(float radius);
     /// Object motion's position capacity per frame while ray tracing (BB_RT_POSITIONS).
     static u32 PositionsPerFrame(u32 normal);
     /// Object motion's draw parameters per frame while ray tracing.
@@ -133,6 +135,8 @@ public:
         u32 instances{};       ///< TLAS instances of the last built frame
         u32 kept{};            ///< of those, entries not drawn that frame (persistent scene)
         u32 kept_overlap{};    ///< kept candidates dropped as duplicates of drawn entries
+        u32 keep_candidates{}; ///< undrawn entries the policy kept before the overlap and cap
+        float keep_us{};       ///< CPU microseconds of the persistent-scene block (0: skipped)
         u64 area_changes{};    ///< area changes seen (RtCachePolicy::OnAreaChange)
     };
     [[nodiscard]] Counters GetCounters() const noexcept;
