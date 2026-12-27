@@ -336,6 +336,9 @@ struct RayTracing::Impl {
         RtBounds box = RtBounds::Empty(); ///< world-space bounds
     };
     std::unordered_map<DrawKey, Entry, DrawKeyHash> cache;
+    // OnFrameStart's idle eviction (kept to reuse their capacity).
+    std::vector<RtCacheEntryInfo> evict_infos;
+    std::vector<std::unordered_map<DrawKey, Entry, DrawKeyHash>::iterator> evict_its;
     // The persistent scene (mtl_rt_cache_policy.h): undrawn static entries near the camera stay
     // in the TLAS; eviction by area, distance and age.
     RtCachePolicy policy{0, RtCachePolicy::DefaultKeepRadius, RtCachePolicy::DefaultIdleFrames};
@@ -1368,14 +1371,19 @@ void RayTracing::OnFrameStart() {
     slot.gather_draws = slot.gather_tris = slot.instance_count = 0;
     // Retired BLASes: free once no frame in flight can use them.
     std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > Impl::RetireFrames; });
-    // Eviction of entries unused for a while and not kept in the TLAS (other areas, far away,
-    // characters off screen, statics idle past the keep time).
-    for (auto it = s.cache.begin(); it != s.cache.end();) {
-        auto next = std::next(it);
-        if (s.policy.Expired(s.Info(it->second))) {
-            s.Evict(it);
+    // Eviction of entries unused for a while and not kept in the TLAS: those of other areas, and
+    // while the pool is over its high-water mark the oldest of the rest (RtCachePolicy::
+    // IdleEvictions; under the mark they stay cached for when the camera returns).
+    {
+        s.evict_infos.clear();
+        s.evict_its.clear();
+        for (auto it = s.cache.begin(); it != s.cache.end(); ++it) {
+            s.evict_infos.push_back(s.Info(it->second));
+            s.evict_its.push_back(it);
         }
-        it = next;
+        for (const size_t i : s.policy.IdleEvictions(s.evict_infos)) {
+            s.Evict(s.evict_its[i]);
+        }
     }
     // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
     // without a bone palette) after a frame that missed positions, and periodically if asked.

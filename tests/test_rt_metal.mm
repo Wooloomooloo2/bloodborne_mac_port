@@ -290,6 +290,55 @@ void TestCachePolicy() {
               "old-area entry %zu expires after 120 idle frames", i);
     }
 
+    // Idle eviction (Task 7, eviction churn): an expired entry of this area stays cached while the
+    // pool is at or under its high-water mark (3/4 of the cap): evicting it after 120 frames and
+    // building it again when the camera comes back was 3.7 rebuilds a frame on the route
+    // (miss_evicted). Over the mark the oldest expired entries go until it is under again;
+    // old-area entries always go once expired. Never a drawn or retained entry.
+    {
+        CHECK(RtCachePolicy(100 * MiB, 0.0f, 1800).HighWater() == 75 * MiB, "high water 3/4");
+        RtCachePolicy q(100 * MiB, 0.0f, 1800);
+        q.BeginFrame(1000);
+        const auto e = [](u64 last, u64 bytes) {
+            return RtCacheEntryInfo{bytes, last, 50.0f, false, last == 1000, true};
+        };
+        // 70 MiB: under the mark, nothing goes although 0 and 1 are expired.
+        std::vector<RtCacheEntryInfo> under{e(800, 10 * MiB), e(700, 10 * MiB),
+                                            e(1000, 30 * MiB), e(950, 20 * MiB)};
+        CHECK(q.IdleEvictions(under).empty(), "under the high-water mark: nothing evicted (%zu)",
+              q.IdleEvictions(under).size());
+        // 90 MiB: over by 15; the oldest expired (1: 700) then the next (0: 800) go; 3 is not
+        // expired (idle 50), 2 is drawn.
+        std::vector<RtCacheEntryInfo> over{e(800, 10 * MiB), e(700, 10 * MiB), e(1000, 30 * MiB),
+                                           e(950, 20 * MiB), e(990, 20 * MiB)};
+        auto ev = q.IdleEvictions(over);
+        CHECK(ev.size() == 2 && ev[0] == 1 && ev[1] == 0,
+              "over the mark: oldest expired first until under (%zu: %zu %zu)", ev.size(),
+              ev.empty() ? size_t(99) : ev[0], ev.size() < 2 ? size_t(99) : ev[1]);
+        // Over by 5 only: just the oldest.
+        over[4].bytes = 10 * MiB;
+        ev = q.IdleEvictions(over);
+        CHECK(ev.size() == 1 && ev[0] == 1, "over by 5 MiB: one entry (%zu)", ev.size());
+        // Not enough expired entries to get under: all of them, nothing else.
+        std::vector<RtCacheEntryInfo> full{e(700, 5 * MiB), e(1000, 50 * MiB), e(990, 40 * MiB)};
+        ev = q.IdleEvictions(full);
+        CHECK(ev.size() == 1 && ev[0] == 0, "only expired entries go (%zu)", ev.size());
+        // After an area change an expired old-area entry goes even under the mark; an old-area
+        // entry idle for less than 120 frames stays.
+        q.OnAreaChange();
+        q.BeginFrame(1001);
+        std::vector<RtCacheEntryInfo> moved{e(700, MiB), e(990, MiB), e(1001, MiB)};
+        moved[2].drawn_this_frame = true;
+        ev = q.IdleEvictions(moved);
+        CHECK(ev.size() == 1 && ev[0] == 0, "old area: expired ones go under the mark (%zu)",
+              ev.size());
+        // A retained entry (persistence on, near, recent) never goes by idleness.
+        RtCachePolicy r(100 * MiB, 200.0f, 1800);
+        r.BeginFrame(1000);
+        std::vector<RtCacheEntryInfo> kept{e(500, 90 * MiB)};
+        CHECK(r.IdleEvictions(kept).empty(), "retained: not evicted by idleness");
+    }
+
     // Can its shadow reach the view? Camera at the origin looking down +z (90 degrees: xs = ys =
     // 1); the box swept away from the moon by 400 units against the 6 frustum planes.
     {
@@ -627,6 +676,17 @@ void TestRenderer() {
     CHECK(c.keep_candidates == 0 && c.keep_us == 0.0f && c.kept == 0 && c.kept_overlap == 0,
           "radius 0: %u candidates, %g us, kept %u, overlap %u, want none", c.keep_candidates,
           double(c.keep_us), c.kept, c.kept_overlap);
+    // Eviction churn: with the pool far under its high-water mark, entries of this area that
+    // were off screen for more than 120 frames stay cached (not rebuilt when the camera returns).
+    frame(true, 0.0f, true, true, true);
+    const u32 cached_all = rt.GetCounters().cached;
+    for (int i = 0; i < 125; ++i) {
+        frame(false);
+    }
+    c = rt.GetCounters();
+    CHECK(cached_all == 4 && c.cached == cached_all,
+          "idle 125 frames under the high-water mark: cached %u, want %u (4)", c.cached,
+          cached_all);
 
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);

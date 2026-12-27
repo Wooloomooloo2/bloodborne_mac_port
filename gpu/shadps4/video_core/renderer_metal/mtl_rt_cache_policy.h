@@ -164,6 +164,60 @@ public:
         return !e.drawn_this_frame && !Retained(e) && Idle(e) > evict_frames;
     }
 
+    /// The pool level idle eviction brings it back to: 3/4 of the cap (MakeRoom's pressure
+    /// eviction on the build path then rarely runs).
+    [[nodiscard]] u64 HighWater() const noexcept {
+        return pool_cap - pool_cap / 4;
+    }
+
+    /// Entries (indices into `entries`, the whole cache) to evict at the frame start: every
+    /// Expired entry of a previous area, and, while the pool is over HighWater, Expired entries
+    /// of this area oldest first (then farthest) until it is not. Below the mark an expired entry
+    /// of this area stays cached: evicting it after evict_frames and building it again when the
+    /// camera returns was most of the route's misses (miss_evicted, 2026-12-27).
+    [[nodiscard]] std::vector<size_t> IdleEvictions(std::span<const RtCacheEntryInfo> entries) const {
+        u64 total = 0;
+        std::vector<size_t> out, current;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            total += entries[i].bytes;
+        }
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (!Expired(entries[i])) {
+                continue;
+            }
+            if (OldArea(entries[i])) {
+                out.push_back(i);
+                total -= entries[i].bytes;
+            } else {
+                current.push_back(i);
+            }
+        }
+        if (total <= HighWater()) {
+            return out;
+        }
+        std::sort(current.begin(), current.end(), [&](size_t a, size_t b) {
+            const auto& x = entries[a];
+            const auto& y = entries[b];
+            if (x.last_used_frame != y.last_used_frame) {
+                return x.last_used_frame < y.last_used_frame;
+            }
+            const float dx = std::isnan(x.distance) ? INFINITY : x.distance;
+            const float dy = std::isnan(y.distance) ? INFINITY : y.distance;
+            if (dx != dy) {
+                return dx > dy;
+            }
+            return a < b;
+        });
+        for (const size_t i : current) {
+            if (total <= HighWater()) {
+                break;
+            }
+            out.push_back(i);
+            total -= entries[i].bytes;
+        }
+        return out;
+    }
+
     /// Whether an entry with world bounds `world_box` can shadow anything in view: the box swept
     /// away from the moon (`light_dir`: world direction toward the moon, need not be unit; zero:
     /// no moon known, false) by `length`, i.e. the AABB of the box and the box moved by
