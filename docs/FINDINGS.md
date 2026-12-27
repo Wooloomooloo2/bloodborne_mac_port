@@ -2892,3 +2892,50 @@ noise:
   "the fill frame after skipped frames").
 - Harness (session scratchpad, not in git): one pass per script run with `BB_GPU_WATCHDOG_MS=3000`
   and an outer kill watchdog, scratch `BB_DATA_DIR`, `BB_RT_CSV` joined with the benchmark CSV.
+
+### Moon shadows at the owner's spot (2026-12-27, after the sign-off)
+
+Owner's report (RT on, Medium, 2560x1440 MetalFX Quality, slow camera turn in place): shadows
+flicker, the light is not always from the moon, all shadows have the same length. Reproduced
+with a copy of the owner's save (pad replay: 2 s still, then a slow right-stick turn; and 4 s
+still / 1.2 s turn x4), screenshots every 250–500 ms, RT off vs on. Two bugs, both in how
+`OnLightDraw` read the frame, none in the trace itself:
+
+1. **The "moon" was a point light** (b261c15). The shadowed draw's `cbLight` is all zero when it
+   is recorded, so set 0 of the last 288-byte buffer seen won: a point light's *view-space
+   position* (moon-coloured street lamps, `(-33.4, 14.2, 31.6, r 65.6)`, or the character's
+   lamp `(0, 0.33, 4.2)`), then rotated as if it were a world direction. `BB_RT_LOG_EVERY=300`
+   showed the world direction swinging by twice the camera turn and jumping to the lamp
+   direction. The real moon is in the scene constants (`cbSceneParam` floats 80-82, world space:
+   `(0.696, 0.616, -0.370)` at the spot, constant while the camera turns and moves); its view
+   rotation matches the null direction of the game's cascade matrices (floats 112-175) exactly.
+2. **The traced shadow never reached the mask** (65d0e3e). The ambient light draw (`3fe9e964`)
+   comes first and binds `cbSceneParam` too, so it was taken as the shadowed draw; the mask pick
+   (first colour target with a blue channel) was its 1x1 RGBA16F input. The trace value of the
+   frame's top-left pixel went into that texture's blue channel every frame (a global term:
+   frame-matched stills 15% darker in all channels) and the real moon mask was skipped. This
+   is the flicker (one pixel's visibility changing as the camera turns) and "equal length"
+   (what looked like shadows were the game's own cascade ones). The shadowed draw now needs
+   `cbLight` with the scene constants (or the known pixel shader), and a screen-sized mask.
+
+After both: the world direction stays constant; at the first still the mean luminance
+difference to RT off is 2.5 (8.7 before); frame-to-frame brightness changes during the turn
+match RT off (avg 0.21–0.32 vs 0.21, `out/rt-owner-spot/`); the debug mask view (new
+`BB_RT_DEBUG=4`) shows object-shaped shadows. rt-metal-test now checks that shadow length
+follows the caster (posts of 1 and 3 units). Remaining differences from the game's cascade: the
+traced mask is darker on the ground, mostly from the large bare tree toward the moon (occluder
+view `BB_RT_DEBUG=5`: 29% of the lower screen, 18% + 11% from its two parts) and some ground
+self-shadowing on the flat ground mesh (5%); geometry and depth agree (`BB_RT_DEBUG=7`).
+Without the persistent scene, objects behind the camera enter and leave the TLAS during a turn
+(one 2.1 brightness step at 18.6 s vs max 0.8 off).
+
+**Persistent scene again** (`BB_RT_KEEP_RADIUS=200`, ABBA on the route, Medium, simulator
+running): 367/256 frames over 30 ms vs 41/36 without, trace 3.44/2.65 vs 1.30/1.28 ms. It
+removes the pop at the spot (max brightness step 0.72) but fails the cost again: stays off.
+
+**Cost of the fixes** (route, Medium, off/on/old/on/off): off 11.51/11.84 ms GPU (9/9 frames
+over 30 ms); on 14.40/14.54 (39/42); the build before the fixes 13.71 (31). The trace doubles
+(0.61 → 1.25–1.45 ms) because it now traces the moon: more surfaces face the light than faced
+the old point-light directions, and each costs two rays. At the owner's spot the trace cost
+did not change (1.49 before, 1.25–1.37 after). Medium RT now costs about +2.8 ms GPU on the
+route against the sign-off's +1.4; the sign-off measured a trace whose result went nowhere.

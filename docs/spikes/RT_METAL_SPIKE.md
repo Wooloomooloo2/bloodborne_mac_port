@@ -506,6 +506,13 @@ lacks. The log's `positions stored for N draws` and `% capture frames` show it w
 
 ### 3. The game's moon direction
 
+> **Corrected 2026-12-27 (owner's report, FINDINGS "moon shadows at the owner's spot"):** on the
+> Mac the shadowed draw's `cbLight` is all zero when it is recorded; set 0 of whatever 288-byte
+> buffer came last was a point light's view-space position (moon-coloured street lamps, the
+> character's lamp). The moon now comes from the scene constants (`cbSceneParam` floats 80-82,
+> world space, checked against the game's cascade matrices: `MoonFromSceneParams`). The
+> description below is the first version, kept for the history.
+
 `Rasterizer::Draw` hands every light accumulation draw (vertex shader `GXLightAcc.vpo`,
 `8747a367`, as on the PC) to `RayTracing::OnLightDraw` before its pass: its fragment constant
 buffers (size, guest data) and its bound textures. A buffer whose size is a multiple of 288 (not
@@ -520,6 +527,11 @@ and the moon's world/view direction and colour every 300 frames. The log's `game
 says how often the game's direction was available.
 
 ### 4. The live moon shadow (`BB_RT_SHADOWS=1`)
+
+> **Corrected 2026-12-27:** the ambient light draw (`3fe9e964`) binds `cbSceneParam` too and
+> comes first; its 1x1 RGBA16F target was taken as the mask. The shadowed draw is now the one
+> with `cbLight` and the scene constants (or `BB_RT_LIGHT_PS`), and the mask must be
+> screen-sized.
 
 The shadowed directional draw is recognised by its 864-byte `cbSceneParam` (only the shadowed
 variant binds it), or by `BB_RT_LIGHT_PS` (default `d92266b9`, the PC hash of
