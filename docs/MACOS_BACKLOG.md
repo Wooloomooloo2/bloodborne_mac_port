@@ -594,6 +594,13 @@ Each item: what was done for now, what the refinement is, and where it lives.
 
 ## 2. Performance
 
+- **Ray tracing: per-draw capture off the recording thread (post-0.8, 2026-12-27).** With RT on,
+  the traversal route has more frames over 30 ms than without (FINDINGS 2026-12-27 "Ray tracing
+  0.8"): where the recording thread (DrawRec) is near its 16.7 ms budget, RT's ~0.8 ms of CPU per
+  frame (AddDraw, SetPositions, the vertex-only variants, Build) pushes more frames into a double
+  flip. 0.8 skips new RT work on frames after a late one (`BB_RT_SKIP_LATE`, Ruling P); the
+  proper fix moves the capture bookkeeping and Build's CPU side to another thread.
+
 - **Watch after 0.5.11: performance reports against #98 (2026-10-29, owner).** #98 guards
   GPU-thread descriptor reads with a local fault recovery (`gpu/shim/bbport_guest_memory.h`):
   about 2.4 ns more per read on an M4 Max, estimated ~0.1% of a 60 FPS frame on slower Macs, and

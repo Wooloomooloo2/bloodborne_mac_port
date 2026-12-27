@@ -2817,3 +2817,24 @@ the cascade leaves moonlit patches on the ground and the sandbags at the far end
 with RT the whole far end and the lower facades lie in shadow.
 So the traced shadows reach at least as far as cascade 3. Whether the extra shadow is right
 (occluders beyond the cascade's range) or too dark is for the owner to judge.
+
+**Fix round (same day).** New cache entries now take `alpha_tested` from their first build. Before,
+a new foliage entry went into its first TLAS under the opaque mask: one frame of card shadow per
+new entry. Late-frame skip (Ruling P, `BB_RT_SKIP_LATE`, on by default): a frame that starts more
+than 17.5 ms after the previous one does no capture, builds, refits or refreshes (at most 2 in a
+row). On the route it fired on 7–9% of frames (667 and 839). Alternating runs at 195725f (the iOS
+Simulator still running, its GPU host active):
+
+| pass | >30 ms | GPU avg / p95 | blas max | blas ≥ 5 rows | misses/f | evicted/f |
+|---|---|---|---|---|---|---|
+| RT off 1 | 9 | 8.80 / 12.17 | – | – | – | – |
+| RT on 1 | 17 | 9.25 / 11.47 | 5.62 | 1 | 2.32 | 0.21 |
+| RT on 2 | 13 | 9.87 / 12.50 | 4.32 | 0 | 3.86 | 0.79 |
+| RT off 2 | 5 | 10.73 / 12.20 | – | – | – | – |
+
+RT on vs off: +8 frames over 30 ms (15 vs 7), down from +10.8 without the skip (an earlier
+batch, so only roughly comparable). The tree climb (120–135 s) had 5 and 0 such frames, against
+23, 1, 9 and 5 before. Target +5: still not met. The single blas_ms ≥ 5 row is the cache fill
+at the start of the route: 445 misses; the frame after two skipped frames, a fill frame (4 ms
+budget), measured 5.6 ms on the GPU. Screenshots at 122/127 s show no missing geometry or
+card-shaped shadows. Popping in motion needs the owner's eye.
