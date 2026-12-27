@@ -1,4 +1,4 @@
-# Design: ray tracing in 0.8 (draft for the owner's approval)
+# Design: ray tracing in 0.8 (approved by the owner 2026-12-27)
 
 Date: 2026-12-26. Status: draft, written during the spike (branch `spike-rt-metal`).
 
@@ -84,8 +84,8 @@ spike iteration 5 (81e88d4):
    distance/memory budget), so shadows and reflections from behind the camera mostly work after the
    player has looked around once. Map-file import is a later option for the cases this misses.
 
-Recommendation: 3. It builds on the spike, needs no offline step, and fixes the PC mod's most
-visible flaw. (Owner to confirm.)
+Picked: 3 (owner, 2026-12-27). It builds on the spike, needs no offline step, and fixes the PC
+mod's most visible flaw.
 
 ## The design
 
@@ -101,16 +101,20 @@ visible flaw. (Owner to confirm.)
   bounce light and reflections.
 - **Settings:** `ray_tracing=off|on` and `ray_tracing_quality=low|medium|high` in bbport.ini;
   launcher Graphics page; in-game key + overlay entry; the overlay shows the RT cost in ms.
-- **Safety:** off by default in 0.8 betas; watchdog-guarded; any acceleration-structure failure
+- **Default:** on for M3 Pro, M3 Max and newer Pro/Max/Ultra chips; off (player can opt in) on base
+  M3/M4-class chips; not offered before M3 (no hardware ray tracing).
+- **Live toggle:** F10 in game, plus an entry in the ⌘, overlay; the launcher option sets the
+  starting state.
+- **Safety:** watchdog-guarded; any acceleration-structure failure
   turns RT off for the session with a log line, never a crash.
 
 ## Left to the builder
 
-Exact budgets, quality-level contents per chip, the key binding, the filter, and memory limits
+Exact budgets, quality-level contents per chip, how to tell Pro/Max chips from base ones, the filter, and memory limits
 (the spike uses ~1.5 GB for the cache pool; target well under 1 GB on 18 GB Macs).
 
-## Open questions for the owner
+## Owner decisions (2026-12-27)
 
-1. Hybrid scene (approach 3) as the plan?
-2. Default for 0.8 final: on for M3 Pro and up, or off until players opt in?
-3. Which key for the live toggle (proposal: F10, with the ⌘, overlay entry)?
+1. Hybrid scene (approach 3): yes, keep static objects in a persistent scene.
+2. On by default for M3 Pro and up.
+3. Live toggle key: F10, with the ⌘, overlay entry.
