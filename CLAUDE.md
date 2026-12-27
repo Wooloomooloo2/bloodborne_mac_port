@@ -306,6 +306,9 @@ the live path (the startup patch breaks geometry there). Check screenshots when 
 
 ## State as of 2026-12-27 (release-0.8)
 
+- **Handover: read `docs/RT_HANDOVER.md` first** (where the work stands, owner decisions, next
+  steps). Owner 2026-12-27: all objects cast shadows, default quality Low, 0.8 = full release when
+  good enough; 0.8.1 = ray-traced ambient occlusion + leaf/grass shadows (alpha test at hit UV).
 - **0.8 = ray-traced moon shadows** in the native Metal renderer, branch `release-0.8` (worktree
   `../bb-rt`), Tasks 1-8 of `docs/superpowers/plans/2026-12-27-ray-tracing-0.8.md`; not tagged,
   not pushed. Code: `gpu/shadps4/video_core/renderer_metal/mtl_ray_tracing.*`,

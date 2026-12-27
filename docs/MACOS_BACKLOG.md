@@ -606,11 +606,12 @@ Each item: what was done for now, what the refinement is, and where it lives.
   ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
   for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
   M3 Pro misses, auto there should start at Low or off.
-- **Ray tracing: the next effects (0.8 design goal 2).** In order of payoff: ray-traced ambient
-  occlusion in place of SSAO, one-bounce moonlight (indirect light), reflections in water and
+- **Ray tracing: the next effects (0.8 design goal 2).** **0.8.1 (owner, 2026-12-27): ray-traced
+  ambient occlusion** in place of SSAO. Later, in order of payoff: one-bounce moonlight (indirect light), reflections in water and
   wet stone (Max chips first). Each needs its own budget on the recording thread first (see the
   capture item above) and an A/B on the route like the moon shadow's.
-- **Ray tracing: alpha-tested casters traced at the hit UV (0.8 Task 7).** Today draws whose
+- **Ray tracing: alpha-tested casters traced at the hit UV (0.8 Task 7; 0.8.1, owner 2026-12-27:
+  leaves and grass cast traced shadows).** Today draws whose
   fragment shader discards go into the TLAS under `RtMaskAlpha` and pixels occluded only by them
   keep the game's cascade shadow (foliage never casts a card shadow, but no traced one either).
   The full fix is a non-opaque BLAS with an intersection function that samples the draw's
