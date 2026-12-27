@@ -286,7 +286,7 @@ struct RayTracing::Impl {
     // triangles at which the traced shadow is fully faded out), so nothing pops in.
     double miss_tris = 300000.0, blend = 0.0;
     float ray_far = 400.0f, ray_per_depth = 1.0f; ///< BB_RT_SHADOW_RAY_FAR / _PER_DEPTH
-    bool key_by_place = true; ///< BB_RT_KEY: static draws keyed by model translation, not order
+    bool key_by_place = false; ///< BB_RT_KEY=place: static draws keyed by model translation
     // Miss reasons.
     std::unordered_map<DrawKey, u64, DrawKeyHash> seen;      ///< last frame each key was drawn
     std::unordered_set<DrawKey, DrawKeyHash> evicted_keys;
@@ -724,7 +724,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
     s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
     s.ray_per_depth = EnvFloat("BB_RT_SHADOW_RAY_PER_DEPTH", 1.0f);
-    s.key_by_place = !(Env("BB_RT_KEY") && std::strcmp(Env("BB_RT_KEY"), "order") == 0);
+    s.key_by_place = Env("BB_RT_KEY") && std::strcmp(Env("BB_RT_KEY"), "place") == 0;
     s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
     s.rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
     // The moon's disc: 1.5 degrees across by default (angular radius 0.75 degrees).
@@ -889,7 +889,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                     s.budget_ms, s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses,
                     s.oversize_ms, s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
                     s.ray_per_depth, s.ray_far,
-                    s.key_by_place ? "by place for static draws" : "by order (BB_RT_KEY=order)",
+                    s.key_by_place ? "by place for static draws (BB_RT_KEY=place)" : "by order",
                     s.miss_tris,
                     std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
                         ? "compiled on first want (BB_RT_WARM=0)"

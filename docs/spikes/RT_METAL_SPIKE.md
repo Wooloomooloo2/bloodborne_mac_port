@@ -10,7 +10,44 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 8 (current): bounded fill budget, stable keys, fade-in, half-res default
+## Results (final, iteration 8 with order keys; the spike stops here)
+
+M4 Max, 1440p MetalFX quality, moon shadow on (`BB_RT=1 BB_RT_SHADOWS=1`), half-res trace.
+
+| Run | GPU avg | GPU p95 | frames > 20 ms | max frame | trace avg / p95 | BLAS avg / p95 / max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Traversal (Central Yharnam, 60 FPS fixed, ~130 s), baseline | 11.01 | 12.35 | 14 (10 > 30 ms) | | | |
+| Traversal, `BB_RT_KEY=order` (now the default) | 13.56 | 17.84 | 24 | 86.6 | 0.56 / 1.07 | 0.71 / 1.98 / 4.18 |
+| Traversal, `BB_RT_KEY=place` | 14.42 | 17.56 | 48 | 50.1 | 0.57 / 1.23 | 1.09 / 2.25 / 3.97 |
+
+Order keys: misses 7, 6, 7, 4, 5 per frame by fifth of the route, `miss_moved` ~0.05,
+`miss_evicted` 1-4.5, `blend` 0.95-0.97. Place keys: misses ~20 flat, `miss_moved` 10-13 a frame.
+
+Standing (iteration 5, full-res trace, throughput stands): Central +2.3 ms GPU (10.67 -> 12.95),
+Hunter's Dream +2.5 ms (10.98 -> 13.51).
+
+**Worked:** the BLAS cache (static geometry built once, refits for skinned draws); per-draw
+capture (the vertex-only motion variant only for draws whose positions are wanted, baseline
+pipelines otherwise: the ~1.4 ms fixed cost gone); world-space acceleration structures (identity
+instances: full-res trace on the route avg 2.09 -> 1.76 ms, p95 5.98 -> 3.69 ms); half-resolution trace (trace avg 0.56,
+p95 ~1.1 ms); a time budget for builds and refits (learned cost, bounded fill budget, capped
+oversized builds); variants warmed in the background and used once ready (compile wait 216 ->
+~0 ms); the fade toward the game's mask while geometry is missing; trees classified as foliage
+(staggered refits).
+
+**Didn't work:** rebuilding the acceleration structure every frame (iteration 1); view-space
+BLASes instanced with `view_now * inv_view_built` (loose, overlapping instance boxes while the
+camera moves); keys by place (the model-constant translation is not stable for static draws: 10-13
+"moved" misses a frame, twice the long frames of order keys); unbudgeted "load frames" (builds of
+20+ ms).
+
+**Open:** `miss_evicted` churn (1-4.5 a frame: eviction after 120 frames while moving); ~10 extra
+frames over 30 ms per 130-s route versus the baseline; ray length tied to the game's cascade range
+(cascade 3 reaches ~400 x 656 units; the 400-unit far rays are a guess); alpha-tested foliage not
+handled (leaves cast solid-triangle shadows: untested); the look not yet judged by eye in play; M3
+Pro (and other Apple9 GPUs) untested.
+
+## Iteration 8: bounded fill budget, stable keys, fade-in, half-res default
 
 **Live result of iteration 7** (traversal, 60 FPS fixed, 1440p MetalFX): full res 108 frames over
 20 ms (baseline 14), GPU p95 20.92, trace avg 1.76 / p95 3.69; **half res** 38 frames over 20 ms,
@@ -51,6 +88,8 @@ again. Static draws (no character skeleton) with model constants are now keyed b
 the model translation (rows 0-2 `.w` of the 416-byte constants, world space as read; the
 classifier's vote found it static for static draws), quantised to 1/64 unit, plus a counter only
 among copies at the same place. Skeleton draws keep the order. `BB_RT_KEY=order` = the old keys.
+**Result: failed, so order keys are the default again** (`BB_RT_KEY=place` keeps this mode): the
+translation changes for static draws (10-13 "moved" misses a frame against ~0.05 with order keys).
 A prop moved by its model matrix (door, lift) gets a new key per position (built again, the old
 one evicted after 120 frames): acceptable for the spike, visible as `miss_new` while it moves.
 
@@ -692,7 +731,7 @@ Per frame, only while `BB_RT=1` and the device can trace:
 | `BB_RT_OVERSIZE_MS` | `6.0` | Largest estimated single build; bigger draws are never built. |
 | `BB_RT_MISS_TRIS` | `300000` | Missing triangles at which the traced shadow is faded out to the game's mask. |
 | `BB_RT_SHADOW_RAY_FAR` / `_PER_DEPTH` | `400` / `1.0` | Ray length grows with view depth up to this (0: fixed). |
-| `BB_RT_KEY` | place | `order`: cache keys by order in the frame (iteration 7). |
+| `BB_RT_KEY` | order | `place`: static draws keyed by model translation (iteration 8; unstable, worse). |
 | `BB_RT_SHADOW_SCALE` | `2` | Moon-shadow trace at 1/N resolution (`1`: full). |
 | `BB_RT_PERDRAW` | on | `0`: iteration 4's selection (motion variant on every bone-palette draw, capture frames). |
 | `BB_RT_FOLIAGE_EVERY` | `4` | Refit cadence of non-character changing draws (staggered). |
