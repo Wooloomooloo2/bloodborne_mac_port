@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
@@ -84,6 +85,8 @@ struct PipelineSelection {
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
+    bool variant_possible = false; ///< RT spike: a G-buffer draw that may take the motion variant
+    u8 variant_override = 0;       ///< RT spike: 1 force the variant, 2 suppress it
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
@@ -184,6 +187,12 @@ public:
 
 private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
+    /// bbport RT spike: finds or starts compiling the pipeline of `sel.graphics_key`.
+    GraphicsPipeline* EmplaceGraphicsPipeline(PipelineSelection& sel);
+    /// bbport RT spike: once per baseline key, starts compiling its vertex-only motion variant in
+    /// the background (clobbers `sel`), so a later switch to it finds it ready.
+    void WarmVariant(const GraphicsPipelineKey& baseline);
+    std::unordered_set<u64> warmed_variants;
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
 

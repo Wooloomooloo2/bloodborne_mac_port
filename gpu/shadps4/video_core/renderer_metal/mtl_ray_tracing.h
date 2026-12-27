@@ -93,6 +93,11 @@ public:
     [[nodiscard]] static bool WantsVariant(u64 vs, u64 index_base, u32 index_count,
                                            u32 instances);
 
+    /// Pipeline-cache events for the per-frame CSV (BB_RT_CSV): a variant compiled because a
+    /// draw wanted it, compiled ahead in the background (warm), or not ready (baseline used).
+    enum VariantEvent : u32 { VariantCompile, VariantWarm, VariantFallback };
+    static void NoteVariant(VariantEvent event) noexcept;
+
     /// Capture frame: every G-buffer pipeline uses its object-motion variant (so draws without a
     /// bone palette can store positions for a new BLAS). Read by the pipeline cache on any
     /// thread. Off in steady state (BB_RT_CAPTURE=2, the default).

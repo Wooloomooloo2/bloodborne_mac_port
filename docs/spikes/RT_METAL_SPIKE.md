@@ -10,7 +10,86 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 5 (current): baseline pipelines per draw, trees are not characters
+## Iteration 6 (current): per-frame CSV, time budget, no RT-triggered compile stalls
+
+**Live result of iteration 5** (1440p MetalFX quality, GPU ms): Central stand baseline 10.68 /
+10.66, `STAGES=0` 11.42 / 11.30 (+0.7), shadows 13.03 / 12.88 (+2.3); Dream stand baseline 10.94 /
+11.02, shadows 13.55 / 13.47. Traversal benchmark (Central Yharnam, 60 FPS fixed): baseline GPU avg
+11.01, p95 12.35, 14 frames over 20 ms; shadows avg 15.18, p95 23.17, 202 frames over 20 ms,
+frame p99 33.3 ms, while the 5-s stats said BLAS+TLAS 0.69-1.44 ms.
+
+Likely causes of the traversal gap (not measured yet; the CSV below separates them):
+- **Compile stalls**: motion vertex shaders are never preloaded (they embed this session's buffer
+  addresses), so every draw switching to its variant in play compiled it on first use, and the
+  default `balanced` shader-compile mode waits up to 6 ms a frame for it (or skips the draw).
+- **Build bursts**: misses built under a 250k-triangle budget (~2+ ms in one frame), and every
+  character refit came on top with no limit tied to time.
+
+### 1. `BB_RT_CSV=<path>`: one row per frame
+
+`rt_frame,unix_ms,blas_ms,tlas_ms,trace_ms,built_tris,refit_tris,char_refit_tris,builds,refits,
+misses,deferred,nopos,staggered,stale,over_budget,load_frame,instances,want,switches,
+variant_compiles,warm_compiles,fallbacks,budget_units,units,k_ns_per_unit`
+
+- `blas_ms` (builds + refits), `tlas_ms`, `trace_ms` (the moon-shadow trace): GPU time from
+  the frame's timestamps; `-1` = not timed (all 40 timing slots busy), `0` = stage did not run.
+  The gather kernel runs in the renderer's encoder and is not timed separately.
+- `unix_ms`: wall clock when the frame's recording ended; to line up with the benchmark CSV,
+  compare it with that file's `# started=` (Unix seconds) + `t_ms`. Rows can lag in the file
+  by up to 120 frames (written once their timestamps resolve) and are flushed every 60 frames.
+- `want` = draws given the vertex-only variant this frame, `switches` = how many of those did not
+  have it last frame; `variant_compiles` = variants compiled because a draw wanted them
+  (should be ~0 with warming), `warm_compiles` = compiled ahead in the background, `fallbacks` = a
+  wanted variant not ready yet, so the baseline pipeline was used (no wait, no skipped draw).
+- `units` / `budget_units`: budget used / available (see 2), `over_budget` = refits or builds
+  pushed to a later frame, `load_frame` = 1 when the budget was ignored.
+
+### 2. Time budget: `BB_RT_BUDGET_MS` (default 1.0)
+
+Builds and refits share a per-frame budget in "units": a refit triangle = 1, a built triangle =
+`BB_RT_BUILD_WEIGHT` (6.5, the build/refit ratio measured in `--bench`). Milliseconds per unit
+(`k`) start at the bench value (1.4 ns) and follow the measured BLAS time of frames with more than
+20k units (moving average; the CSV's `k_ns_per_unit`). Order within the frame: character refits,
+other refits (foliage, palettes), misses, refreshes. A draw that does not fit waits (refits keep the
+old BLAS, misses retry next frame). The budget is ignored only on a **load frame**: empty cache,
+or more than half the frame's draws missing. A single draw larger than the whole budget (e.g. a
+150k-tri build at 1 ms) is therefore only built on a load frame; watch `misses`/`deferred` for
+draws that never get in. `BB_RT_BUDGET_MS=0` = the old triangle budgets (`BB_RT_BUILD_BUDGET`,
+`BB_RT_REFIT_BUDGET`). The TLAS (~0.4-0.5 ms) is outside the budget.
+
+### 3. No RT-triggered compiles in play
+
+- **Warm** (`BB_RT_WARM`, default on): the first time a G-buffer baseline pipeline is used in the
+  session (prepared or not), its vertex-only variant is selected once more and handed to the
+  creation pool to compile in the background. This costs one extra selection (with a
+  shader recompile on the GPU thread) per unique pipeline per session: CPU time at startup
+  and in new areas, no GPU time.
+- **Only when ready**: a draw the ray tracer wants takes its variant only if that pipeline is
+  ready; otherwise this frame uses the baseline pipeline (counted as `fallbacks`) and the ray
+  tracer keeps the old BLAS / retries next frame. A prepared variant still compiling is treated
+  the same way.
+- The binary archive cannot help here: motion vertex shaders embed the session's buffer
+  addresses, so they are never stored or preloaded (`vk_pipeline_serialization.cpp`).
+
+### 4. Half-resolution trace
+
+`BB_RT_SHADOW_SCALE` already exists (1..4, default 1): the trace runs at 1/N per axis and the
+mask pass's 3x3 depth-aware filter reads the low-resolution result per scene pixel. Not made a
+default; measure `BB_RT_SHADOW_SCALE=2` (`trace_ms` in the CSV) and judge edges in a screenshot.
+
+### Commands
+
+```bash
+P="BB_DATA_DIR=$PWD/out/macdata BB_GAME_DIR=/Users/markhall/Bloodborne/CUSA03173 BB_UPSCALER=metalfx BB_FRAME_STATS=1"
+# traversal with the per-frame RT CSV (plus the usual BB_BENCHMARK=traversal setup)
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_LOG_REFITS=1 BB_RT_CSV=$PWD/out/rt-frames.csv bash run.sh
+# A/B: no warming (iteration 5 behaviour for compiles), old triangle budgets, half-res trace
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt-nowarm.csv BB_RT_WARM=0 bash run.sh
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt-tribudget.csv BB_RT_BUDGET_MS=0 bash run.sh
+env $P BB_RT=1 BB_RT_SHADOWS=1 BB_RT_CSV=$PWD/out/rt-half.csv BB_RT_SHADOW_SCALE=2 bash run.sh
+```
+
+## Iteration 5: baseline pipelines per draw, trees are not characters
 
 **Live result of iteration 4** (Central throughput stand, 1440p MetalFX quality, GPU ms): baseline
 10.59 / 10.66 / 10.60; `BB_RT=1 BB_RT_DEBUG=0 BB_RT_STAGES=0` 12.23 / 12.13; with
@@ -461,6 +540,10 @@ Per frame, only while `BB_RT=1` and the device can trace:
 | `BB_RT_BIAS` | `0.02` | Shadow-ray origin offset along the estimated normal (grows 1 % per unit of depth). |
 | `BB_RT_SHADOW_MAX` | `500` | Shadow-ray length. |
 | `BB_RT_FLIP_Y` | unset | `1` mirrors the gathered geometry vertically (if view 1 is upside down). |
+| `BB_RT_CSV` | unset | Path: one CSV row per frame (GPU ms per stage, triangles, budget, variant events). |
+| `BB_RT_BUDGET_MS` | `1.0` | Build + refit time budget per frame (`0`: triangle budgets). |
+| `BB_RT_BUILD_WEIGHT` | `6.5` | Cost of a built triangle in refit triangles. |
+| `BB_RT_WARM` | on | `0`: no background compile of motion variants (compiled on first want). |
 | `BB_RT_PERDRAW` | on | `0`: iteration 4's selection (motion variant on every bone-palette draw, capture frames). |
 | `BB_RT_FOLIAGE_EVERY` | `4` | Refit cadence of non-character changing draws (staggered). |
 | `BB_RT_CLASSIFY` | on | `0`: every single-instance skeleton draw is a character. |

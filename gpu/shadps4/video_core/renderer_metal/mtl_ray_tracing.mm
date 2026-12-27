@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,6 +50,7 @@ std::atomic<bool> g_shadows{false};
 std::atomic<u32> g_off{0};
 std::atomic<bool> g_positions_only{false};
 std::atomic<bool> g_per_draw{false};
+std::atomic<u32> g_variant_events[3]{}; ///< RayTracing::VariantEvent counts since the last frame
 /// Draw identities (WantsVariant) whose positions the ray tracer wants this frame, published at
 /// each frame start; pipeline selection reads it on any thread.
 std::mutex g_variants_mutex;
@@ -222,6 +224,46 @@ struct RayTracing::Impl {
     bool cam_moved = false;
     u64 votes_raw = 0, votes_view = 0; ///< static-looking draws per space while the camera moved
     bool per_draw = false;            ///< BB_RT_PERDRAW (default on with positions-only)
+    // Time budget (BB_RT_BUDGET_MS) across builds and refits: cost = k * (built tris * weight +
+    // refit tris), k learned from the BLAS timestamps of earlier frames.
+    double budget_ms = 1.0, build_weight = 6.5, k_ms = 1.4e-6, ns_per_tick = 1.0;
+    // Per-frame CSV (BB_RT_CSV).
+    struct FrameCounters {
+        double built_tris = 0, refit_tris = 0, char_refit_tris = 0, builds = 0, refits = 0,
+               misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
+               load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0;
+    } fc;
+    struct Row {
+        u64 frame = 0;
+        double unix_ms = 0;
+        FrameCounters c;
+        u32 events[3]{};
+        float gpu[3]{-1.0f, -1.0f, -1.0f};
+        bool waiting = false;
+    };
+    std::deque<Row> rows;
+    FILE* csv = nullptr;
+    std::shared_ptr<const std::unordered_set<u64>> prev_variants;
+    void WriteRows(bool all) {
+        while (!rows.empty() && (all || !rows.front().waiting || frame - rows.front().frame > 120)) {
+            const Row& r = rows.front();
+            if (csv) {
+                const auto& c = r.c;
+                std::fprintf(csv,
+                             "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f\n",
+                             (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
+                             c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
+                             c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
+                             c.load_frame, c.instances, c.want, c.switches, r.events[0],
+                             r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6);
+            }
+            rows.pop_front();
+        }
+        if (csv && frame % 60 == 0) {
+            std::fflush(csv);
+        }
+    }
     bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
     u64 scratch_bytes = 0, pool_cap = 0;
     float range = 50.0f, bias = 0.02f, max_dist = 500.0f, flip_y = 1.0f;
@@ -362,6 +404,8 @@ struct RayTracing::Impl {
         u32 expected = 0;
         bool pending = false;
         bool stage[Stages]{};
+        u64 frame = 0;
+        double units = 0; ///< budget cost units of the frame's builds and refits
     };
     std::array<TimingSlot, TimingSlots> timing;
     u32 timing_next = 0;
@@ -594,6 +638,21 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
     s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
     s.classify = !EnvOff("BB_RT_CLASSIFY");
+    s.budget_ms = std::max(0.0f, EnvFloat("BB_RT_BUDGET_MS", 1.0f));
+    s.build_weight = std::max(0.1f, EnvFloat("BB_RT_BUILD_WEIGHT", 6.5f));
+    if (const char* path = Env("BB_RT_CSV")) {
+        s.csv = std::fopen(path, "w");
+        if (s.csv) {
+            std::fprintf(s.csv,
+                         "rt_frame,unix_ms,blas_ms,tlas_ms,trace_ms,built_tris,refit_tris,"
+                         "char_refit_tris,builds,refits,misses,deferred,nopos,staggered,stale,"
+                         "over_budget,load_frame,instances,want,switches,variant_compiles,"
+                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit\n");
+            std::printf("Ray tracing: per-frame CSV %s\n", path);
+        } else {
+            std::printf("Ray tracing: cannot write %s\n", path);
+        }
+    }
     s.char_eps = EnvFloat("BB_RT_CHAR_EPS", 0.01f);
     s.char_hold = EnvU32("BB_RT_CHAR_HOLD", 90);
     const auto parse_list = [](const char* name, std::unordered_set<u32>& out) {
@@ -779,6 +838,15 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 g_off.load(), s.other_every,
                 s.classify ? "= single-instance skeletons whose model position moved (BB_RT_CLASSIFY=0: all)"
                            : "= all single-instance skeletons");
+    if (s.budget_ms > 0.0) {
+        std::printf("Ray tracing: build/refit budget %.2f ms per frame (characters first; cost = "
+                    "k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; "
+                    "BB_RT_BUDGET_MS=0: triangle budgets); motion variants %s\n",
+                    s.budget_ms, s.build_weight,
+                    std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
+                        ? "compiled on first want (BB_RT_WARM=0)"
+                        : "warmed in the background, used once ready");
+    }
     g_instance.store(this);
     g_active.store(true);
 }
@@ -790,7 +858,16 @@ RayTracing::~RayTracing() {
     }
     if (impl) {
         scheduler.Finish(); // completion handlers and recorded commands use impl
+        if (impl->csv) {
+            impl->WriteRows(true);
+            std::fclose(impl->csv);
+            impl->csv = nullptr;
+        }
     }
+}
+
+void RayTracing::NoteVariant(VariantEvent event) noexcept {
+    g_variant_events[event].fetch_add(1, std::memory_order_relaxed);
 }
 
 void RayTracing::Disable(const char* reason) {
@@ -807,6 +884,22 @@ void RayTracing::OnFrameStart() {
         return;
     }
     Impl& s = *impl;
+    // The finished frame's CSV row (GPU times filled when its timestamps resolve).
+    {
+        Impl::Row row{};
+        row.frame = s.frame;
+        row.unix_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        row.c = s.fc;
+        for (u32 k = 0; k < 3; ++k) {
+            row.events[k] = g_variant_events[k].exchange(0, std::memory_order_relaxed);
+        }
+        row.waiting = s.frame_timing != nullptr;
+        if (s.csv) {
+            s.rows.push_back(row);
+        }
+        s.fc = {};
+    }
     // Timings of completed frames.
     for (auto& t : s.timing) {
         if (!t.pending || t.done.load(std::memory_order_acquire) < t.expected) {
@@ -828,12 +921,27 @@ void RayTracing::OnFrameStart() {
         if (!ok) {
             continue;
         }
+        float ms[Impl::Stages];
         for (u32 k = 0; k < Impl::Stages; ++k) {
-            if (t.stage[k]) {
-                s.acc_ticks[k] += double(samples[k * 2 + 1] - samples[k * 2]);
-            }
+            const double ticks = t.stage[k] ? double(samples[k * 2 + 1] - samples[k * 2]) : 0.0;
+            s.acc_ticks[k] += ticks;
+            ms[k] = float(ticks * s.ns_per_tick / 1e6);
         }
         ++s.acc_timed;
+        // Learn the cost per budget unit from frames with enough work to measure.
+        if (t.stage[0] && t.units > 20000 && ms[0] > 0.0f) {
+            const double sample = double(ms[0]) / t.units;
+            s.k_ms = std::clamp(0.8 * s.k_ms + 0.2 * sample, 1e-8, 1e-4);
+        }
+        for (auto it = s.rows.rbegin(); it != s.rows.rend(); ++it) {
+            if (it->frame == t.frame) {
+                for (u32 k = 0; k < Impl::Stages; ++k) {
+                    it->gpu[k] = t.stage[k] ? ms[k] : 0.0f;
+                }
+                it->waiting = false;
+                break;
+            }
+        }
     }
     const bool shadows = ShadowsOn();
     if (shadows != s.shadows_logged) {
@@ -851,6 +959,7 @@ void RayTracing::OnFrameStart() {
             gpu > s.corr_gpu ? double(cpu - s.corr_cpu) / double(gpu - s.corr_gpu) : 1.0;
         s.corr_cpu = cpu;
         s.corr_gpu = gpu;
+        s.ns_per_tick = ns_per_tick;
         if (s.acc_frames) {
             const double n = double(s.acc_frames);
             const double timed = std::max<double>(1.0, double(s.acc_timed));
@@ -964,9 +1073,15 @@ void RayTracing::OnFrameStart() {
             }
         }
         s.stats.variant_ids += double(set->size());
+        s.fc.want = double(set->size());
+        for (const u64 id : *set) {
+            s.fc.switches += s.prev_variants && s.prev_variants->contains(id) ? 0 : 1;
+        }
+        s.prev_variants = set;
         std::scoped_lock lock{g_variants_mutex};
         g_variants = std::move(set);
     }
+    s.WriteRows(false);
     if (s.frame % 600 == 0) {
         std::erase_if(s.tracks, [&](const auto& t) { return s.frame - t.second.seen > 300; });
     }
@@ -1123,6 +1238,35 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     Impl::Slot& slot = s.slots[s.slot];
     auto& st = s.stats;
     const bool do_blas = (s.stages & 1u) != 0, do_tlas = (s.stages & 2u) != 0;
+    const auto st0 = st;
+    // Priorities under the time budget: character refits, other refits, misses, then the rest.
+    std::vector<u32> order(s.draws.size());
+    std::vector<u8> prio(s.draws.size(), 3);
+    u32 pre_misses = 0;
+    for (size_t i = 0; i < s.draws.size(); ++i) {
+        order[i] = u32(i);
+        const auto& fd = s.draws[i];
+        const auto it = s.cache.find(fd.key);
+        if (it == s.cache.end()) {
+            prio[i] = 2;
+            ++pre_misses;
+        } else if (fd.skinned || fd.palette != it->second.palette) {
+            prio[i] = fd.character ? 0 : 1;
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return prio[a] < prio[b]; });
+    // A load (empty cache or mostly misses) builds without the time budget once.
+    const bool load_frame = s.cache.empty() || u64(pre_misses) * 2 > s.draws.size();
+    const bool timed_budget = s.budget_ms > 0.0;
+    const double budget_units = timed_budget ? s.budget_ms / s.k_ms : 0.0;
+    double used_units = 0.0;
+    const auto afford = [&](double units) {
+        if (!timed_budget || load_frame || used_units + units <= budget_units) {
+            return true;
+        }
+        s.fc.over_budget += 1;
+        return false;
+    };
 
     // ---- Cache decisions: which draws gather into the soup and build or refit their BLAS.
     u32 soup_cursor = 0, gather_draws = 0, built_tris = 0, refit_tris = 0;
@@ -1144,7 +1288,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     };
     // A full build into a new BLAS (replacing the entry's). False: no room, entry unchanged.
     const auto build = [&](Impl::FrameDraw& fd, Impl::Entry& e, bool refittable) {
-        if (!room(fd)) {
+        if (!room(fd) || !afford(fd.tris * s.build_weight)) {
             return false;
         }
         MTLPrimitiveAccelerationStructureDescriptor* desc =
@@ -1177,12 +1321,13 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         e.inv_view_built = inv_view;
         e.palette = fd.palette;
         built_tris += fd.tris;
+        used_units += fd.tris * s.build_weight;
         st.built_tris += fd.tris;
         st.builds += 1;
         return true;
     };
     const auto refit = [&](Impl::FrameDraw& fd, Impl::Entry& e) {
-        if (!room(fd)) {
+        if (!room(fd) || !afford(fd.tris)) {
             return false;
         }
         const u64 scratch = Align(std::max<u64>(e.refit_scratch, 1), 256);
@@ -1196,6 +1341,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         e.inv_view_built = inv_view;
         e.palette = fd.palette;
         refit_tris += fd.tris;
+        used_units += fd.tris;
         st.refit_tris += fd.tris;
         st.refits += 1;
         (fd.character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
@@ -1205,11 +1351,11 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         return true;
     };
     const auto build_allowed = [&](const Impl::FrameDraw& fd) {
-        return built_tris == 0 || built_tris + fd.tris <= s.build_budget;
+        return timed_budget || built_tris == 0 || built_tris + fd.tris <= s.build_budget;
     };
     std::vector<u32> refresh_candidates;
     s.refit_log.clear();
-    for (size_t i = 0; i < s.draws.size(); ++i) {
+    for (const u32 i : order) {
         Impl::FrameDraw& fd = s.draws[i];
         st.positions += fd.has_positions ? 1 : 0;
         auto it = s.cache.find(fd.key);
@@ -1238,7 +1384,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 st.nopos += 1;
                 s.need_capture = true;
             } else if (e.refittable && e.tris == fd.tris) {
-                done = (refit_tris == 0 || refit_tris + fd.tris <= s.refit_budget) && refit(fd, e);
+                done = (timed_budget || refit_tris == 0 || refit_tris + fd.tris <= s.refit_budget) &&
+                       refit(fd, e);
             } else if (build_allowed(fd)) {
                 done = build(fd, e, true);
             }
@@ -1279,7 +1426,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         for (const u32 i : refresh_candidates) {
             Impl::Entry& e = *entry_of[i];
             if (s.frame - e.built_frame < s.refresh ||
-                built_tris + s.draws[i].tris > s.build_budget) {
+                (!timed_budget && built_tris + s.draws[i].tris > s.build_budget)) {
                 break;
             }
             if (build(s.draws[i], e, e.refittable)) {
@@ -1319,6 +1466,23 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     st.instance_tris += instance_tris;
     st.captures += s.capture_frame ? 1 : 0;
     ++s.acc_frames;
+    {
+        auto& c = s.fc;
+        c.built_tris = st.built_tris - st0.built_tris;
+        c.refit_tris = st.refit_tris - st0.refit_tris;
+        c.char_refit_tris = st.refit_char_tris - st0.refit_char_tris;
+        c.builds = st.builds - st0.builds;
+        c.refits = st.refits - st0.refits;
+        c.misses = st.misses - st0.misses;
+        c.deferred = st.deferred - st0.deferred;
+        c.nopos = st.nopos - st0.nopos;
+        c.staggered = st.staggered - st0.staggered;
+        c.stale = st.stale - st0.stale;
+        c.load_frame = load_frame ? 1 : 0;
+        c.instances = count;
+        c.budget_units = budget_units;
+        c.units = used_units;
+    }
     if (slot.jobs.empty() && !count) {
         ++s.empty_frames;
         return false;
@@ -1333,6 +1497,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         t.stage[0] = !slot.jobs.empty();
         t.stage[1] = count > 0;
         t.stage[2] = false;
+        t.frame = s.frame;
+        t.units = used_units;
         s.frame_timing = &t;
         s.frame_timing_index = s.timing_next;
         s.timing_next = (s.timing_next + 1) % Impl::TimingSlots;
