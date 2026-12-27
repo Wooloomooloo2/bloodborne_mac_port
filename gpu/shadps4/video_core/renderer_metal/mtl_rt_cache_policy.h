@@ -58,13 +58,21 @@ inline constexpr u64 RtPoolCap(u64 physical_bytes) noexcept {
     return std::min<u64>(u64(1536) << 20, physical_bytes / 25);
 }
 
+/// One kept candidate as the cap ranks it (RtCachePolicy::ChooseKept).
+struct RtKeepRank {
+    float coverage = 0.0f; ///< ScreenCoverage of its ShadowSweep
+    bool in_tlas = false;  ///< kept (in the TLAS) last frame
+    float distance = 0.0f; ///< camera to its box
+    u64 group = 0;         ///< its draw's identity without the occurrence (a stable tie-break)
+};
+
 class RtCachePolicy {
 public:
-    /// World units; 0 = persistence off. Off by default for now: it fixes the round 4 pop (a
-    /// caster behind the camera, the tower over the owner's courtyard, left the TLAS when the
-    /// camera turned) but cost 3.5x the trace time on the traversal route (FINDINGS round 4).
-    /// BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
-    static constexpr float DefaultKeepRadius = 0.0f;
+    /// World units; 0 = persistence off (BB_RT_KEEP_RADIUS=0). On by default (ruling W,
+    /// 2026-12-27): without it a caster behind the camera (the tower over the owner's courtyard)
+    /// left the TLAS when the camera turned and its shadow popped. With the coverage cap
+    /// (DefaultKeepMax) the traversal route stays at the round 3 cost (FINDINGS rounds 4-5).
+    static constexpr float DefaultKeepRadius = 200.0f;
     static constexpr float TunedKeepRadius = 200.0f;
     static constexpr u32 DefaultIdleFrames = 1800;     ///< 30 s at 60 FPS
     /// Kept (undrawn) TLAS instances, those with the largest shadow coverage. 256: the route's
@@ -74,13 +82,17 @@ public:
 
     /// `idle_frames`: how long an undrawn static entry stays in the TLAS; `evict_frames`: how
     /// long an entry that is not kept stays in the cache (BB_RT_EVICT_FRAMES).
-    /// `keep_max`: at most this many undrawn entries in the TLAS (the nearest; BB_RT_KEEP_MAX).
+    /// `keep_max`: at most this many undrawn entries in the TLAS (those with the largest shadow coverage: ChooseKept;
+    /// BB_RT_KEEP_MAX).
     RtCachePolicy(u64 pool_cap_, float keep_radius_, u32 idle_frames_, u32 evict_frames_ = 120,
                   size_t keep_max_ = DefaultKeepMax)
         : pool_cap{pool_cap_}, keep_radius{keep_radius_}, idle_frames{idle_frames_},
           evict_frames{evict_frames_}, keep_max{keep_max_} {}
     [[nodiscard]] size_t KeepMax() const noexcept {
         return keep_max;
+    }
+    [[nodiscard]] u32 IdleFrames() const noexcept {
+        return idle_frames;
     }
 
     /// Intersection over union of two world boxes; each is grown by 0.01 units per side first so
@@ -124,33 +136,6 @@ public:
             }
         }
         return true;
-    }
-
-    /// The kept candidate duplicates one of this frame's drawn entries (IoU >= OverlapIoU): another
-    /// LOD or an old occurrence of an object drawn at the same place. Not kept.
-    [[nodiscard]] static bool OverlapsDrawn(const RtShaders::RtBounds& box,
-                                            std::span<const RtShaders::RtBounds> drawn) noexcept {
-        for (const auto& d : drawn) {
-            if (BoxIoU(box, d) >= OverlapIoU) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Of the kept candidates (their distances), the indices of the keep_max nearest (all when
-    /// there are not more; unordered).
-    [[nodiscard]] std::vector<size_t> NearestKept(std::span<const float> distances) const {
-        std::vector<size_t> idx(distances.size());
-        for (size_t i = 0; i < idx.size(); ++i) {
-            idx[i] = i;
-        }
-        if (idx.size() > keep_max) {
-            std::nth_element(idx.begin(), idx.begin() + keep_max, idx.end(),
-                             [&](size_t a, size_t b) { return distances[a] < distances[b]; });
-            idx.resize(keep_max);
-        }
-        return idx;
     }
 
     /// The frame the following calls are about (the ray tracer's frame counter).
@@ -349,18 +334,38 @@ public:
         return w * h * 0.25f;
     }
 
-    /// Indices of the `n` largest coverages (all when there are not more; unordered).
-    [[nodiscard]] static std::vector<size_t> LargestCoverage(std::span<const float> coverage,
-                                                             size_t n) {
-        std::vector<size_t> idx(coverage.size());
+    /// The cap's order, a total one: coverage descending, then in the TLAS last frame (stays
+    /// kept while it ties: no churn on a still camera), then nearer, then the draw group. Indices
+    /// of the first `n` (all when there are not more), in that order. The cache's iteration
+    /// order no longer matters when coverages tie (every sweep that passes the camera scores 1).
+    [[nodiscard]] static std::vector<size_t> ChooseKept(std::span<const RtKeepRank> ranks,
+                                                        size_t n) {
+        std::vector<size_t> idx(ranks.size());
         for (size_t i = 0; i < idx.size(); ++i) {
             idx[i] = i;
         }
+        const auto before = [&](size_t a, size_t b) {
+            const RtKeepRank& x = ranks[a];
+            const RtKeepRank& y = ranks[b];
+            if (x.coverage != y.coverage) {
+                return x.coverage > y.coverage;
+            }
+            if (x.in_tlas != y.in_tlas) {
+                return x.in_tlas;
+            }
+            if (x.distance != y.distance) {
+                return x.distance < y.distance;
+            }
+            if (x.group != y.group) {
+                return x.group < y.group;
+            }
+            return a < b;
+        };
         if (idx.size() > n) {
-            std::nth_element(idx.begin(), idx.begin() + n, idx.end(),
-                             [&](size_t a, size_t b) { return coverage[a] > coverage[b]; });
+            std::nth_element(idx.begin(), idx.begin() + n, idx.end(), before);
             idx.resize(n);
         }
+        std::sort(idx.begin(), idx.end(), before);
         return idx;
     }
 

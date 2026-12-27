@@ -456,9 +456,8 @@ void TestCachePolicy() {
           (unsigned long long)(Vulkan::RtPoolCap(48ull << 30) / MiB));
     CHECK(Vulkan::RtPoolCap(16ull << 30) == (16ull << 30) / 25, "16 GB: cap 4%%");
     CHECK(Vulkan::RtPoolCap(8ull << 30) == (8ull << 30) / 25, "8 GB: cap 4%%");
-    // Persistence is off by default until its cost on the route is fixed (round 4);
-    // BB_RT_KEEP_RADIUS=200 (TunedKeepRadius) turns it on.
-    CHECK(RtCachePolicy::DefaultKeepRadius == 0.0f && RtCachePolicy::TunedKeepRadius == 200.0f &&
+    // Persistence is on by default (ruling W, rounds 4-5); BB_RT_KEEP_RADIUS=0 turns it off.
+    CHECK(RtCachePolicy::DefaultKeepRadius == 200.0f && RtCachePolicy::TunedKeepRadius == 200.0f &&
               RtCachePolicy::DefaultIdleFrames == 1800,
           "defaults: radius %g (tuned %g), idle %u", double(RtCachePolicy::DefaultKeepRadius),
           double(RtCachePolicy::TunedKeepRadius), RtCachePolicy::DefaultIdleFrames);
@@ -725,12 +724,30 @@ void TestCachePolicy() {
         const RtBounds across = RtBounds::FromBox({-3, -2, -8}, {3, 0, 29.5f});
         CHECK(RtCachePolicy::ScreenCoverage(across, view, 1.0f, 1.0f) == 1.0f,
               "a box from behind the camera into view: all of it");
-        // The cap: the n largest coverages.
-        auto top = RtCachePolicy::LargestCoverage(std::vector<float>{0.1f, 0.9f, 0.0f, 0.5f}, 2);
-        std::sort(top.begin(), top.end());
-        CHECK((top == std::vector<size_t>{1, 3}), "the 2 largest coverages (%zu)", top.size());
-        CHECK(RtCachePolicy::LargestCoverage(std::vector<float>{0.2f}, 5).size() == 1,
-              "under the cap: all");
+        // Edge cases: no moon (zero vector): no sweep, no coverage; a moon along one axis with
+        // the box outside the receivers' slab on another axis (the ray never changes it): none;
+        // a flat box (a roof quad above the ground) still sweeps onto it.
+        const float zero[3] = {0, 0, 0};
+        CHECK(!RtCachePolicy::ShadowSweep(tower, zero, 400.0f, &ground).Valid() &&
+                  !RtCachePolicy::ShadowSweep(tower, zero, 400.0f, nullptr).Valid() &&
+                  RtCachePolicy::ScreenCoverage(
+                      RtCachePolicy::ShadowSweep(tower, zero, 400.0f, &ground), view, 1.0f,
+                      1.0f) == 0.0f,
+              "zero moon: no sweep, no coverage");
+        const float up[3] = {0, 1, 0}; // straight overhead: x and z never change
+        const RtBounds beside = RtBounds::FromBox({40, 0, 10}, {42, 10, 12}); // x outside -30..30
+        CHECK(!RtCachePolicy::ShadowSweep(beside, up, 400.0f, &ground).Valid(),
+              "moon overhead, box outside the receivers in x: no sweep");
+        const RtBounds above = RtBounds::FromBox({-1, 5, 10}, {1, 6, 12});
+        const auto down = RtCachePolicy::ShadowSweep(above, up, 400.0f, &ground);
+        CHECK(down.Valid() && std::fabs(down.Min()[1] + 2.0f) < 0.05f &&
+                  std::fabs(down.Max()[1]) < 0.05f && std::fabs(down.Min()[0] + 1.0f) < 0.05f,
+              "moon overhead: the box's footprint on the ground (y %g..%g)",
+              double(down.Min()[1]), double(down.Max()[1]));
+        const RtBounds flat_roof = RtBounds::FromBox({-2, 4, 20}, {2, 4, 24}); // zero height
+        const auto roof = RtCachePolicy::ShadowSweep(flat_roof, moon, 400.0f, &ground);
+        CHECK(roof.Valid() && roof.Max()[2] > 24.0f && std::fabs(roof.Min()[1] + 2.0f) < 0.05f,
+              "flat box: swept onto the ground (z max %g)", double(roof.Max()[2]));
     }
 
     // Kept candidates that duplicate each other (old occurrences of one draw at the same place:
@@ -817,10 +834,6 @@ void TestCachePolicy() {
         CHECK(RtCachePolicy::BoxIoU(a, apart) == 0.0f, "IoU apart");
         CHECK(RtCachePolicy::BoxIoU(flat, flat2) > 0.9f, "flat boxes: IoU %g",
               double(RtCachePolicy::BoxIoU(flat, flat2)));
-        const std::vector<RtBounds> drawn{apart, a};
-        CHECK(RtCachePolicy::OverlapsDrawn(same, drawn), "LOD at the same place overlaps");
-        CHECK(!RtCachePolicy::OverlapsDrawn(half, drawn), "half overlap (IoU 1/3) is kept");
-        CHECK(!RtCachePolicy::OverlapsDrawn(a, {}), "nothing drawn: no overlap");
         // The prefilter: IoU >= 0.5 implies the candidate's centre lies in the drawn box.
         CHECK(RtCachePolicy::ContainsCentre(a, same) && !RtCachePolicy::ContainsCentre(a, apart),
               "centre containment");
@@ -833,16 +846,47 @@ void TestCachePolicy() {
             }
         }
     }
-    // At most keep_max kept entries, the nearest.
+    // The cap: at most keep_max kept entries, in a total order (coverage descending, then in the
+    // TLAS last frame, then nearer, then the draw group), so the choice does not depend on the
+    // cache's iteration order when coverages tie (many sweeps pass the camera: coverage 1).
     {
+        using Vulkan::RtKeepRank;
         RtCachePolicy q(100 * MiB, 200.0f, 1800, 120, 3);
         CHECK(q.KeepMax() == 3, "keep max %zu", q.KeepMax());
+        CHECK(q.IdleFrames() == 1800, "idle frames %u", q.IdleFrames());
         CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 256, "default keep max 256");
-        const std::vector<float> dist{50.0f, 5.0f, 120.0f, 1.0f, 30.0f};
-        auto nearest = q.NearestKept(dist);
-        std::sort(nearest.begin(), nearest.end());
-        CHECK((nearest == std::vector<size_t>{1, 3, 4}), "the 3 nearest (%zu)", nearest.size());
-        CHECK(q.NearestKept(std::vector<float>{7.0f, 2.0f}).size() == 2, "under the cap: all");
+        const std::vector<RtKeepRank> ranks{
+            {.coverage = 0.1f, .in_tlas = false, .distance = 5.0f, .group = 1},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 2},
+            {.coverage = 1.0f, .in_tlas = true, .distance = 50.0f, .group = 3},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 4},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 3.0f, .group = 5},
+            {.coverage = 0.5f, .in_tlas = true, .distance = 1.0f, .group = 6},
+        };
+        const auto groups_of = [&](const std::vector<RtKeepRank>& r, size_t n) {
+            std::vector<u64> g;
+            for (const size_t i : RtCachePolicy::ChooseKept(r, n)) {
+                g.push_back(r[i].group);
+            }
+            std::sort(g.begin(), g.end());
+            return g;
+        };
+        // Coverage 1 ties: in the TLAS last frame (3) first, then nearer (5), then group (2 < 4).
+        CHECK((groups_of(ranks, 3) == std::vector<u64>{2, 3, 5}),
+              "ties broken by in-TLAS, distance, group");
+        bool same = true;
+        std::vector<RtKeepRank> shuffled = ranks;
+        for (int perm = 0; perm < 120; ++perm) {
+            std::next_permutation(shuffled.begin(), shuffled.end(),
+                                  [](const RtKeepRank& x, const RtKeepRank& y) {
+                                      return x.group < y.group;
+                                  });
+            same = same && groups_of(shuffled, 3) == groups_of(ranks, 3) &&
+                   groups_of(shuffled, 4) == groups_of(ranks, 4);
+        }
+        CHECK(same, "the chosen set does not depend on the input order");
+        CHECK(RtCachePolicy::ChooseKept(std::vector<RtKeepRank>(2), 5).size() == 2,
+              "under the cap: all");
     }
 }
 
@@ -854,7 +898,7 @@ void TestRenderer() {
     using Vulkan::RayTracing;
     auto& settings = BbSettings::Get();
     settings.ray_tracing = BbSettings::RtOff; // start off: the scene must still be built
-    // The persistent scene is off by default; these cases turn it on as BB_RT_KEEP_RADIUS=200.
+    // The persistent scene is on by default (radius 200); set explicitly so the cases hold.
     setenv("BB_RT_KEEP_RADIUS", "200", 1);
     setenv("BB_RT_DISTINCT_EVERY", "1", 1); // the duplicate test every frame (counters below)
     settings.rt_quality = BbSettings::RtMedium;
@@ -1230,7 +1274,7 @@ void TestRenderer() {
           c.cached);
     CHECK(c.pool_cap > 0 && c.pool_cap <= (1536ull << 20), "pool cap %llu",
           (unsigned long long)c.pool_cap);
-    // Radius 0 (the default): the persistent-scene block does no work at all.
+    // Radius 0 (BB_RT_KEEP_RADIUS=0): the persistent-scene block does no work at all.
     frame(true, 0.0f, true, true, true);
     frame(false);
     c = rt.GetCounters();
@@ -1265,8 +1309,9 @@ void TestRenderer() {
     CHECK(c.keep_candidates == 1 && c.kept == 0 && c.kept_overlap == 1,
           "B's shadow reaches no drawn box: %u candidates (D only), kept %u, overlap %u, "
           "want 1 0 1", c.keep_candidates, c.kept, c.kept_overlap);
-    // A drawn entry without bounds yet (new this frame): the receivers are not known, so the
-    // plain sweep decides and B, whose shadow falls into the view, is kept.
+    // A drawn entry without bounds yet (new this frame): the previous frame's receivers stand in
+    // for its pixels, so the bound holds and B (whose shadow reaches no receiver) stays out:
+    // the kept set does not swap on such frames.
     rt.OnFrameStart();
     {
         std::array<float, 12> view = identity, inv_view = identity;
@@ -1288,7 +1333,8 @@ void TestRenderer() {
         scheduler.Finish();
     }
     c = rt.GetCounters();
-    CHECK(c.kept == 1, "a drawn entry without bounds: receivers unknown, B kept (%u)", c.kept);
+    CHECK(c.kept == 0, "a drawn entry without bounds: last frame's receivers, B not kept (%u)",
+          c.kept);
     rt.SetKeepRadius(0.0f);
 
     // Alpha-tested draws (Task 7): A, the blocker, with a discarding pixel shader. Its shadow

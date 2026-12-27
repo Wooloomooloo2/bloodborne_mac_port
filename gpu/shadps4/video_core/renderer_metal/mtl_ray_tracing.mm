@@ -354,7 +354,7 @@ struct RayTracing::Impl {
         u64 bytes = 0, refit_scratch = 0;
         u32 tris = 0;
         bool refittable = false;
-        u64 tlas_frame = ~0ull;       ///< the last frame it was a TLAS instance (CSV diagnostics)
+        u64 tlas_frame = ~0ull;       ///< the last frame it was a TLAS instance (the cap, CSV)
         u64 distinct_frame = ~0ull;   ///< the persistent scene's last duplicate test of it
         bool distinct = true;         ///< that test's verdict (DistinctKept)
         bool character = false;       ///< drawn last as a character: not kept while off screen
@@ -380,6 +380,7 @@ struct RayTracing::Impl {
     float shadow_light[3]{};
     float shadow_len = 400.0f;
     RtShaders::RtBounds receivers = RtShaders::RtBounds::Empty(); ///< union of the drawn boxes
+    RtShaders::RtBounds prev_receivers = RtShaders::RtBounds::Empty(); ///< the last frame's
     /// BB_RT_DISTINCT_EVERY: the kept candidates' duplicate test (DistinctKept, ~0.3-1 ms with
     /// ~700 candidates) runs every N frames; in between a candidate keeps its verdict, and one
     /// without a verdict of this period is kept (a duplicate costs trace time, never a shadow).
@@ -1977,21 +1978,35 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
 
     // The receivers: the union of this frame's drawn boxes (every visible pixel lies in one).
     // CanShadowView sweeps a kept candidate only as far as a shadow ray from them can reach.
-    // Unknown (Empty: the plain sweep) while any drawn entry has no box yet: its pixels could be
-    // anywhere.
+    // While a drawn entry has no box yet (new this frame: 28% of the route's frames), the boxed
+    // draws are unioned with the previous frame's receivers instead of dropping the bound for
+    // the whole frame (that swapped the kept set); with no previous receivers either, Empty: the
+    // plain sweep.
     s.receivers = RtShaders::RtBounds::Empty();
+    bool unboxed = false;
+    const auto grow = [&](const RtShaders::RtBounds& b) {
+        for (int c = 0; c < 3; ++c) {
+            s.receivers.lo[c] = std::min(s.receivers.lo[c], b.lo[c]);
+            s.receivers.hi[c] = std::max(s.receivers.hi[c], b.hi[c]);
+        }
+    };
     for (size_t i = 0; i < s.draws.size(); ++i) {
         const Impl::Entry* e = entry_of[i];
         if (!e || !e->has_bounds || !e->box.Valid()) {
-            s.receivers = RtShaders::RtBounds::Empty();
-            ++s.fc.unbounded;
-            break;
+            unboxed = true;
+            continue;
         }
-        for (int c = 0; c < 3; ++c) {
-            s.receivers.lo[c] = std::min(s.receivers.lo[c], e->box.lo[c]);
-            s.receivers.hi[c] = std::max(s.receivers.hi[c], e->box.hi[c]);
+        grow(e->box);
+    }
+    if (unboxed) {
+        ++s.fc.unbounded;
+        if (s.prev_receivers.Valid()) {
+            grow(s.prev_receivers);
+        } else {
+            s.receivers = RtShaders::RtBounds::Empty();
         }
     }
+    s.prev_receivers = s.receivers;
 
     // ---- TLAS instances: one per draw with a BLAS.
     MTLAccelerationStructureInstanceDescriptor* inst =
@@ -2049,12 +2064,12 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             }
         }
         std::vector<Impl::Entry*> keep;
-        std::vector<float> keep_cover; ///< shadow coverage of each candidate (the cap ranks by it)
+        std::vector<RtKeepRank> keep_rank; ///< how the cap ranks each candidate (ChooseKept)
         const float r2 = s.policy_radius * s.policy_radius;
         for (auto& [key, e] : s.cache) {
             // Cheap tests first (most of the cache fails one), then the policy's own.
             if (e.last_used >= s.frame || !e.blas || !e.has_bounds || e.character ||
-                s.frame - e.last_used > RtCachePolicy::DefaultIdleFrames) {
+                s.frame - e.last_used > s.policy.IdleFrames()) {
                 continue;
             }
             const auto lo = e.box.Min(), hi = e.box.Max();
@@ -2072,10 +2087,16 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             }
             ++candidates;
             keep.push_back(&e);
-            // The cap ranks by the screen share of the region its shadow can fall on.
-            keep_cover.push_back(RtCachePolicy::ScreenCoverage(
-                RtCachePolicy::ShadowSweep(e.box, s.shadow_light, s.shadow_len, &s.receivers),
-                view, s.build_proj[0], s.build_proj[1]));
+            // The cap ranks by the screen share of the region its shadow can fall on, then by
+            // a stable order (ChooseKept).
+            keep_rank.push_back({
+                .coverage = RtCachePolicy::ScreenCoverage(
+                    RtCachePolicy::ShadowSweep(e.box, s.shadow_light, s.shadow_len, &s.receivers),
+                    view, s.build_proj[0], s.build_proj[1]),
+                .in_tlas = e.tlas_frame + 1 == s.frame,
+                .distance = info.distance,
+                .group = DrawGroup(key),
+            });
             s.drawn_boxes.push_back(e.box);
             last.push_back(e.last_used);
             groups.push_back(DrawGroup(key));
@@ -2104,17 +2125,17 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                     continue;
                 }
                 keep[out] = e;
-                keep_cover[out] = keep_cover[k];
+                keep_rank[out] = keep_rank[k];
                 ++out;
             }
             keep.resize(out);
-            keep_cover.resize(out);
+            keep_rank.resize(out);
         }
         // The keep_max casters whose shadows can cover the most of the view (ScreenCoverage of
         // ShadowSweep).
         const size_t room_left = Impl::MaxInstances - count;
         auto chosen =
-            RtCachePolicy::LargestCoverage(keep_cover, std::min(s.policy.KeepMax(), room_left));
+            RtCachePolicy::ChooseKept(keep_rank, std::min(s.policy.KeepMax(), room_left));
         for (const size_t k : chosen) {
             Impl::Entry* e = keep[k];
             MTLAccelerationStructureInstanceDescriptor d{};
@@ -2161,7 +2182,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 }
                 continue;
             }
-            if (e.character || s.frame - e.last_used > RtCachePolicy::DefaultIdleFrames ||
+            if (e.character || s.frame - e.last_used > s.policy.IdleFrames() ||
                 (s.area_changes && e.last_used < s.last_area_change)) {
                 continue;
             }
