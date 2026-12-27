@@ -516,10 +516,11 @@ void TestRenderer() {
     void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
     const std::array<float, 12> identity = Identity3x4();
 
-    bool alpha_a = false; // draw A's pixel shader discards (alpha-tested)
+    bool alpha_a = false;       // draw A's pixel shader discards (alpha-tested)
+    u64 a_shader = 0xa11ce;     // draw A's shader (its key): a new value is a new cache entry
     const auto draw = [&](u64 shader, u32 store, bool skinned = false) {
         RayTracing::DrawInput in{};
-        in.alpha_tested = shader == 0xa11ce && alpha_a;
+        in.alpha_tested = shader == a_shader && alpha_a;
         in.key = {.shader = shader, .geometry = 1, .index_count = 6, .instances = 1,
                   .vertices = {0, 6}};
         in.triangle_list = true;
@@ -540,7 +541,7 @@ void TestRenderer() {
         inv_view[11] = cam_z;
         rt.OnFrameStart();
         if (draws) {
-            draw(0xa11ce, 1);
+            draw(a_shader, 1);
         }
         if (draws && with_b) {
             draw(0xb0b, 20);
@@ -720,6 +721,20 @@ void TestRenderer() {
     CHECK(opaque_dark > 0 && alpha_dark == 0 && alpha_written > 0,
           "alpha-tested blocker: %u pixels darker than the game's (opaque: %u), %u written",
           alpha_dark, opaque_dark, alpha_written);
+    // ... also in the frame its entry is first built (a new key, alpha-tested from its first draw).
+    alpha_a = true;
+    a_shader = 0xa11cf;
+    const u64 builds_before = rt.GetCounters().builds;
+    reset_mask();
+    frame(false);
+    const u32 fresh_dark = shadowed(), fresh_written = mask_changed();
+    const u32 fresh_built = u32(rt.GetCounters().builds - builds_before);
+    alpha_a = false;
+    a_shader = 0xa11ce;
+    CHECK(fresh_built > 0 && fresh_dark == 0 && fresh_written > 0,
+          "new alpha-tested entry, first frame: %u pixels darker than the game's, %u written, "
+          "%u built",
+          fresh_dark, fresh_written, fresh_built);
 
     // A failure: off for the rest of the session, and turning it on is refused.
     RayTracing::SetShadows(true);

@@ -1817,6 +1817,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         Impl::Entry fresh{};
         fresh.last_used = s.frame;
         fresh.character = fd.character;
+        fresh.alpha_tested = fd.alpha_tested; // its first TLAS already uses the alpha mask
         if (!build(fd, fresh, fd.skinned)) {
             st.deferred += 1;
             s.need_capture = true;
