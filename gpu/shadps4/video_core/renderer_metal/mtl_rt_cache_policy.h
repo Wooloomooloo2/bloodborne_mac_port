@@ -64,6 +64,7 @@ struct RtKeepRank {
     bool in_tlas = false;  ///< kept (in the TLAS) last frame
     float distance = 0.0f; ///< camera to its box
     u64 group = 0;         ///< its draw's identity without the occurrence (a stable tie-break)
+    u64 id = 0;            ///< its full draw key hash, occurrence included (the last tie-break)
 };
 
 class RtCachePolicy {
@@ -218,7 +219,8 @@ public:
     /// no moon known, false) by `length` (the shadow ray's length), i.e. the AABB of the box and
     /// the box moved by -light_dir * length, is not entirely outside any of the 6 `planes`
     /// (RtFrustumPlanes).
-    /// `receivers` (optional; this frame's drawn boxes, their union) bounds it further: a shadow
+    /// `receivers` (optional; the union of the drawn boxes, RtCachePolicy::Receivers) bounds it
+    /// further: a shadow
     /// ray starts at a visible point inside them and goes toward the moon, so it meets the box
     /// only after at most (box.hi - receivers.lo) / l on an axis where l > 0 (and
     /// (receivers.hi - box.lo) / -l where l < 0); the sweep stops there, and the swept box must
@@ -334,8 +336,35 @@ public:
         return w * h * 0.25f;
     }
 
+    /// The receivers bound for CanShadowView / ShadowSweep. `boxed`: the union of this frame's
+    /// drawn boxes; `unboxed`: some drawn entry has no box yet (then the visible pixels are not
+    /// all inside `boxed`). With every draw boxed, `boxed`. Otherwise `boxed` unioned with `prev`
+    /// (the last frame's receivers), unless `reset` (area change, camera cut or teleport: `prev`
+    /// belongs to another place, a wrong bound) or there is no `prev`: Empty, the plain sweep.
+    [[nodiscard]] static RtShaders::RtBounds Receivers(const RtShaders::RtBounds& boxed,
+                                                       bool unboxed,
+                                                       const RtShaders::RtBounds& prev,
+                                                       bool reset) noexcept {
+        if (!unboxed) {
+            return boxed;
+        }
+        if (reset || !prev.Valid()) {
+            return RtShaders::RtBounds::Empty();
+        }
+        RtShaders::RtBounds r = boxed;
+        for (int c = 0; c < 3; ++c) {
+            r.lo[c] = std::min(r.lo[c], prev.lo[c]);
+            r.hi[c] = std::max(r.hi[c], prev.hi[c]);
+        }
+        return r;
+    }
+    /// A camera move larger than this in one frame (world units) is a cut or a teleport:
+    /// the last frame's receivers are not used (Receivers' `reset`).
+    static constexpr float ReceiversJump = 50.0f;
+
     /// The cap's order, a total one: coverage descending, then in the TLAS last frame (stays
-    /// kept while it ties: no churn on a still camera), then the draw group, then nearer.
+    /// kept while it ties: no churn on a still camera), then the draw group, then nearer, then
+    /// the full draw key (occurrences of one draw).
     /// Indices of the first `n` (all when there are not more), in that order. The cache's
     /// iteration order no longer matters when coverages tie (every sweep that passes the camera
     /// scores 1). The group (a hash) comes before the distance: nearest first among the ties kept
@@ -360,6 +389,10 @@ public:
             }
             if (x.distance != y.distance) {
                 return x.distance < y.distance;
+            }
+            // Occurrences of one draw share the group and can share the distance: the full key.
+            if (x.id != y.id) {
+                return x.id < y.id;
             }
             return a < b;
         };

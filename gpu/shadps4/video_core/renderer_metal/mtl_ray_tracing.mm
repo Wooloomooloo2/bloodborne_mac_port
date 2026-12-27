@@ -382,6 +382,8 @@ struct RayTracing::Impl {
     float shadow_len = 400.0f;
     RtShaders::RtBounds receivers = RtShaders::RtBounds::Empty(); ///< union of the drawn boxes
     RtShaders::RtBounds prev_receivers = RtShaders::RtBounds::Empty(); ///< the last frame's
+    std::array<float, 3> prev_cam{}; ///< cam_pos at the last receivers (a jump resets them)
+    bool have_prev_cam = false;
     /// BB_RT_DISTINCT_EVERY: the kept candidates' duplicate test (DistinctKept, ~0.3-1 ms with
     /// ~700 candidates) runs every N frames; in between a candidate keeps its verdict, and one
     /// without a verdict of this period is kept (a duplicate costs trace time, never a shadow).
@@ -1977,37 +1979,41 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         s.fc.live = live ? 1 : 0;
     }
 
-    // The receivers: the union of this frame's drawn boxes (every visible pixel lies in one).
+    // The receivers: the union of the drawn boxes (every visible pixel lies in one).
     // CanShadowView sweeps a kept candidate only as far as a shadow ray from them can reach.
     // While a drawn entry has no box yet (new this frame: 28% of the route's frames), the boxed
     // draws are unioned with the previous frame's receivers instead of dropping the bound for
-    // the whole frame (that swapped the kept set); with no previous receivers either, Empty: the
-    // plain sweep.
-    s.receivers = RtShaders::RtBounds::Empty();
+    // the whole frame (that swapped the kept set). After an area change or a camera jump
+    // (a cut, a teleport) the previous receivers belong to another place: Empty, the plain
+    // sweep (RtCachePolicy::Receivers).
+    RtShaders::RtBounds boxed = RtShaders::RtBounds::Empty();
     bool unboxed = false;
-    const auto grow = [&](const RtShaders::RtBounds& b) {
-        for (int c = 0; c < 3; ++c) {
-            s.receivers.lo[c] = std::min(s.receivers.lo[c], b.lo[c]);
-            s.receivers.hi[c] = std::max(s.receivers.hi[c], b.hi[c]);
-        }
-    };
     for (size_t i = 0; i < s.draws.size(); ++i) {
         const Impl::Entry* e = entry_of[i];
         if (!e || !e->has_bounds || !e->box.Valid()) {
             unboxed = true;
             continue;
         }
-        grow(e->box);
-    }
-    if (unboxed) {
-        ++s.fc.unbounded;
-        if (s.prev_receivers.Valid()) {
-            grow(s.prev_receivers);
-        } else {
-            s.receivers = RtShaders::RtBounds::Empty();
+        for (int c = 0; c < 3; ++c) {
+            boxed.lo[c] = std::min(boxed.lo[c], e->box.lo[c]);
+            boxed.hi[c] = std::max(boxed.hi[c], e->box.hi[c]);
         }
     }
+    float jump2 = 0.0f;
+    for (int c = 0; c < 3; ++c) {
+        const float d = s.cam_pos[c] - s.prev_cam[c];
+        jump2 += d * d;
+    }
+    const bool reset = s.frame == s.last_area_change ||
+                       (s.have_prev_cam && jump2 > RtCachePolicy::ReceiversJump *
+                                                       RtCachePolicy::ReceiversJump);
+    if (unboxed) {
+        ++s.fc.unbounded;
+    }
+    s.receivers = RtCachePolicy::Receivers(boxed, unboxed, s.prev_receivers, reset);
     s.prev_receivers = s.receivers;
+    s.prev_cam = s.cam_pos;
+    s.have_prev_cam = true;
 
     // ---- TLAS instances: one per draw with a BLAS.
     MTLAccelerationStructureInstanceDescriptor* inst =
@@ -2097,6 +2103,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 .in_tlas = e.tlas_frame + 1 == s.frame,
                 .distance = info.distance,
                 .group = DrawGroup(key),
+                .id = DrawKeyHash{}(key),
             });
             s.drawn_boxes.push_back(e.box);
             last.push_back(e.last_used);

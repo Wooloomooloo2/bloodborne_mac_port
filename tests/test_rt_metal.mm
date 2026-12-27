@@ -855,39 +855,70 @@ void TestCachePolicy() {
         CHECK(q.KeepMax() == 3, "keep max %zu", q.KeepMax());
         CHECK(q.IdleFrames() == 1800, "idle frames %u", q.IdleFrames());
         CHECK(RtCachePolicy(MiB, 200.0f, 1800).KeepMax() == 256, "default keep max 256");
+        // ids 10, 11 and 12 are occurrences of one draw (group 2, same distance): only the full
+        // key (id) orders them.
         const std::vector<RtKeepRank> ranks{
-            {.coverage = 0.1f, .in_tlas = false, .distance = 5.0f, .group = 1},
-            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 2},
-            {.coverage = 1.0f, .in_tlas = true, .distance = 50.0f, .group = 3},
-            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 4},
-            {.coverage = 1.0f, .in_tlas = false, .distance = 3.0f, .group = 5},
-            {.coverage = 0.5f, .in_tlas = true, .distance = 1.0f, .group = 6},
+            {.coverage = 0.1f, .in_tlas = false, .distance = 5.0f, .group = 1, .id = 1},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 2, .id = 12},
+            {.coverage = 1.0f, .in_tlas = true, .distance = 50.0f, .group = 3, .id = 3},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 2, .id = 10},
+            {.coverage = 1.0f, .in_tlas = false, .distance = 9.0f, .group = 2, .id = 11},
+            {.coverage = 0.5f, .in_tlas = true, .distance = 1.0f, .group = 6, .id = 6},
         };
-        const auto groups_of = [&](const std::vector<RtKeepRank>& r, size_t n) {
+        const auto ids_of = [&](const std::vector<RtKeepRank>& r, size_t n) {
             std::vector<u64> g;
             for (const size_t i : RtCachePolicy::ChooseKept(r, n)) {
-                g.push_back(r[i].group);
+                g.push_back(r[i].id);
             }
-            std::sort(g.begin(), g.end());
-            return g;
+            return g; // in ChooseKept's order
         };
-        // Coverage 1 ties: in the TLAS last frame (3) first, then the group (2 < 4 < 5), not the
-        // distance (nearest first kept the heaviest buildings: trace 3x on the route).
-        CHECK((groups_of(ranks, 3) == std::vector<u64>{2, 3, 4}),
-              "ties broken by in-TLAS, then group");
+        // Coverage 1 ties: in the TLAS last frame (3) first, then the group, then the distance,
+        // then the full key (10 < 11 < 12).
+        CHECK((ids_of(ranks, 3) == std::vector<u64>{3, 10, 11}),
+              "ties broken by in-TLAS, group, distance, then the full key");
         bool same = true;
+        int perms = 0;
         std::vector<RtKeepRank> shuffled = ranks;
-        for (int perm = 0; perm < 120; ++perm) {
-            std::next_permutation(shuffled.begin(), shuffled.end(),
-                                  [](const RtKeepRank& x, const RtKeepRank& y) {
-                                      return x.group < y.group;
-                                  });
-            same = same && groups_of(shuffled, 3) == groups_of(ranks, 3) &&
-                   groups_of(shuffled, 4) == groups_of(ranks, 4);
-        }
-        CHECK(same, "the chosen set does not depend on the input order");
+        const auto by_id = [](const RtKeepRank& x, const RtKeepRank& y) { return x.id < y.id; };
+        std::sort(shuffled.begin(), shuffled.end(), by_id);
+        do {
+            ++perms;
+            for (size_t n = 1; n <= ranks.size(); ++n) {
+                same = same && ids_of(shuffled, n) == ids_of(ranks, n);
+            }
+        } while (std::next_permutation(shuffled.begin(), shuffled.end(), by_id));
+        CHECK(perms == 720, "all %d permutations", perms);
+        CHECK(same, "the chosen list does not depend on the input order (every n, 720 orders)");
         CHECK(RtCachePolicy::ChooseKept(std::vector<RtKeepRank>(2), 5).size() == 2,
               "under the cap: all");
+    }
+    // The receivers: last frame's receivers stand in while a drawn entry has no box, but not
+    // after a reset (area change, camera jump): a stale far box is a wrong bound.
+    {
+        using Vulkan::RtShaders::RtBounds;
+        const RtBounds here = RtBounds::FromBox({0, 0, 0}, {10, 10, 10});
+        const RtBounds far = RtBounds::FromBox({5000, 0, 5000}, {5010, 10, 5010});
+        const auto eq = [](const RtBounds& a, const RtBounds& b) {
+            return a.lo == b.lo && a.hi == b.hi;
+        };
+        CHECK(eq(RtCachePolicy::Receivers(here, false, far, false), here), "all boxed: boxed");
+        CHECK(eq(RtCachePolicy::Receivers(here, false, far, true), here), "all boxed, reset: boxed");
+        const RtBounds u = RtCachePolicy::Receivers(here, true, far, false);
+        CHECK(eq(u, RtBounds::FromBox({0, 0, 0}, {5010, 10, 5010})), "unboxed: union with prev");
+        CHECK(!RtCachePolicy::Receivers(here, true, far, true).Valid(),
+              "unboxed after a reset: Empty (plain sweep), not the stale far box");
+        CHECK(!RtCachePolicy::Receivers(here, true, RtBounds::Empty(), false).Valid(),
+              "unboxed, no prev: Empty");
+        // A caster near `here` whose shadow can only fall near `here`: with the stale far box as
+        // the bound, the sweep would be cut against the wrong place.
+        const RtBounds caster = RtBounds::FromBox({20, 0, 0}, {25, 30, 5});
+        const float moon[3] = {1.0f, 1.0f, 0.0f};
+        const auto stale = RtCachePolicy::ShadowSweep(caster, moon, 400.0f, &far);
+        const RtBounds none = RtCachePolicy::Receivers(here, true, far, true);
+        const auto plain = RtCachePolicy::ShadowSweep(caster, moon, 400.0f, &none);
+        CHECK(!eq(stale, plain), "the stale bound changes the sweep (what the reset avoids)");
+        CHECK(plain.Valid(), "the plain sweep after a reset is valid");
+        CHECK(RtCachePolicy::ReceiversJump == 50.0f, "jump threshold 50 units");
     }
 }
 
