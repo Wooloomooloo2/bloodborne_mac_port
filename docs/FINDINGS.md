@@ -2939,3 +2939,37 @@ over 30 ms); on 14.40/14.54 (39/42); the build before the fixes 13.71 (31). The 
 the old point-light directions, and each costs two rays. At the owner's spot the trace cost
 did not change (1.49 before, 1.25–1.37 after). Medium RT now costs about +2.8 ms GPU on the
 route against the sign-off's +1.4; the sign-off measured a trace whose result went nowhere.
+
+**Round 2: the near-black traced mask (ground clutter as solid casters).** After the two fixes
+the traced mask (debug view 4) was still almost black at the spot. Per-instance attribution
+(temporary: the first opaque TLAS instance each shadow ray hits, plus the primary ray's
+instance against the depth) on the lower half of the screen:
+- Top occluders were two meshes drawn with the ground-clutter pixel shader `1c3953c6` (1446 and 7641 indices) and a
+  ground layer (`3eaa5555`/`dbeccd9c`, 216492 indices): 29% of the lower screen.
+- For those instances alone, the TLAS surface was *nearer* than the game's depth on 80% of their visible
+  pixels (median error -8% to -33%). Every other instance matched the depth to 0.0%. So these are cards whose
+  pixels the game cuts away.
+- Their recompiled shaders carry no discard flag, but the game sets
+  `DB_SHADER_CONTROL.KILL_ENABLE` (0x60 vs 0x10 on opaque draws).
+- Fix 2ce93a9: such draws are alpha-tested casters (`RtAlphaTested`), deferring to the game's cascade.
+- Result at the same frames: the lit share of the lower screen rose from 39% to 66%.
+
+What still shadows the ground is real geometry the game renders:
+- The bare tree's trunk/branch mesh (`6a833138`/`bb10e440`, primary hits match the depth on 98% of its pixels).
+- A 39 m tower toward the moon (`7620368b`, top 2.0 vs ground -37.5, ~26 m away, its top 55° up vs the moon at 38°).
+- Facing-away pixels (written as 0) were tested as the cause of the darker frames: deferring them to the game changed
+  brightness within noise, so that change was dropped.
+
+The game's caster set does not help here. Its 4096x4096 shadow atlas (depth-only, ~73–115 draws
+a frame) only ever drew 137 meshes in a run: the character and small props, never the
+trees, the buildings or the ground. The ray-traced shadows of static geometry are therefore new,
+not a copy of the game's.
+
+Cost after the fix (route, alternating, simulator running):
+
+| quality | GPU off / on (ms) | frames > 30 ms off / on | trace (ms) |
+|---|---|---|---|
+| Medium | 11.65 / 14.55 | 11 / 35 | 1.27 |
+| Low | 12.24 / 13.48 | 13 / 28 | 0.81 |
+
+All passes ran at 59.7–59.9 FPS. Removing the bogus casters did not lower the cost (Medium on: 14.40–14.54 before).
