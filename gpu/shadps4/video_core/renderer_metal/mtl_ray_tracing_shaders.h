@@ -1,0 +1,341 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mark Hall
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport SPIKE: the ray tracing kernels (MSL, compiled at startup) and their records
+// (mtl_ray_tracing.h). A header of its own so tests/test_rt_metal.mm runs them on plain Metal.
+// The gather follows Joao vitor alves' rt_gather.comp / rt_geometry.h GatherTriangle (GPL-2.0,
+// github.com/Joaovitor404silva/bloodborne-pc-path-tracing).
+
+#pragma once
+
+#include <array>
+#include "common/types.h"
+
+namespace Vulkan::RtSpike {
+
+// GPU records (MSL structs of the same layout below).
+struct RtDraw {
+    u64 indices;   ///< GPU address of the first index (indexed draws)
+    u32 tri_base;  ///< first soup triangle
+    u32 tris;      ///< triangles per instance
+    u32 store;     ///< ObjectMotion store base (position slot of vertex first_vertex, instance 0)
+    s32 bias;      ///< slot = index + bias (index = vertex number for non-indexed draws)
+    u32 vertices;  ///< slots per instance
+    u32 instances;
+    u32 flags;     ///< 1 indexed, 2 16-bit indices, 4 primitive restart
+    u32 pad;
+};
+static_assert(sizeof(RtDraw) == 40);
+
+struct GatherParams {
+    u64 positions; ///< GPU address of ObjectMotion's positions (float4)
+    u32 draws;
+    u32 triangles;
+    float xs, ys, flip_y;
+    u32 pad;
+    /// View -> the acceleration structures' space (3x4 rows): the building frame's inverse view
+    /// (world-space BLASes), identity for view-space ones.
+    std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+};
+static_assert(sizeof(GatherParams) == 80);
+
+struct alignas(16) TraceParams {
+    std::array<float, 4> proj;  ///< x scale, y scale, z scale, z offset
+    std::array<float, 4> light; ///< view-space direction to the light, w = ray length
+    std::array<float, 2> size;  ///< scene pixels
+    std::array<float, 2> jitter;
+    std::array<u32, 2> trace_size;
+    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask)
+    float range, bias;
+    u32 frame, rays;  ///< soft shadow: noise frame, rays per pixel
+    float cone;       ///< soft shadow: tan of the light disc's angular radius
+    float depth_tol;  ///< mask filter: relative view-depth step that ends a surface
+    std::array<float, 2> mask_size; ///< mask target pixels (the filter maps them to the scene)
+    /// This frame's view -> the acceleration structures' space (3x4 rows; rays are made in view
+    /// space and moved there): the inverse view for world-space BLASes, identity otherwise.
+    std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    /// Shadow-ray length by distance: light.w near, growing with view depth (ray_per_depth units
+    /// per unit) up to ray_far; ray_far <= light.w: light.w everywhere.
+    float ray_far = 0.0f, ray_per_depth = 0.0f;
+    std::array<float, 2> pad2{};
+};
+static_assert(sizeof(TraceParams) == 160);
+
+inline constexpr const char* kSource = R"MSL(
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+struct RtDraw {
+    const device uchar* indices;
+    uint tri_base, tris, store;
+    int bias;
+    uint vertices, instances, flags, pad;
+};
+struct GatherParams {
+    const device float4* positions;
+    uint draws, triangles;
+    float xs, ys, flip_y;
+    uint pad;
+    float4 to_world[3];
+};
+static float3 ToWorld(constant float4* m, float3 v) {
+    return float3(dot(m[0].xyz, v) + m[0].w, dot(m[1].xyz, v) + m[1].w, dot(m[2].xyz, v) + m[2].w);
+}
+static float3 DirToWorld(constant float4* m, float3 v) {
+    return float3(dot(m[0].xyz, v), dot(m[1].xyz, v), dot(m[2].xyz, v));
+}
+struct TraceParams {
+    float4 proj;
+    float4 light;
+    float2 size;
+    float2 jitter;
+    uint2 trace_size;
+    uint mode, scale;
+    float range, bias;
+    uint frame, rays;
+    float cone, depth_tol;
+    float2 mask_size;
+    float4 to_world[3];
+    float ray_far, ray_per_depth;
+    float2 pad2;
+};
+
+// Kept for the tests (and as a no-op dispatch); the renderer runs the gather in its own encoder.
+kernel void rt_sync(device uint* d [[buffer(0)]]) { d[0] = 1u; }
+
+kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
+                      const device RtDraw* draws [[buffer(1)]],
+                      device float* soup [[buffer(2)]],
+                      uint tid [[thread_position_in_grid]]) {
+    if (tid >= p.triangles) {
+        return;
+    }
+    uint lo = 0u, hi = p.draws;
+    while (hi - lo > 1u) {
+        const uint mid = (lo + hi) / 2u;
+        if (draws[mid].tri_base <= tid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float3 v[3] = {float3(0.0), float3(0.0), float3(0.0)};
+    bool ok = p.draws > 0u;
+    const RtDraw d = draws[lo];
+    const uint local = tid - d.tri_base;
+    ok = ok && tid >= d.tri_base && d.tris > 0u && local < d.tris * d.instances;
+    if (ok) {
+        const uint inst = local / d.tris;
+        const uint prim = local - inst * d.tris;
+        for (uint k = 0u; k < 3u && ok; ++k) {
+            const uint i = prim * 3u + k;
+            uint index = i;
+            if ((d.flags & 1u) != 0u) {
+                if ((d.flags & 2u) != 0u) {
+                    index = uint(((const device ushort*)d.indices)[i]);
+                    ok = !((d.flags & 4u) != 0u && index == 0xffffu);
+                } else {
+                    index = ((const device uint*)d.indices)[i];
+                    ok = !((d.flags & 4u) != 0u && index == 0xffffffffu);
+                }
+            }
+            const long slot = long(index) + long(d.bias);
+            ok = ok && slot >= 0 && slot < long(d.vertices);
+            if (ok) {
+                const float4 c = p.positions[d.store + inst * d.vertices + uint(slot)];
+                // Clip -> view without the perspective divide: x = xs * vx, y = ys * vy, w = vz.
+                v[k] = ToWorld(p.to_world, float3(c.x / p.xs, p.flip_y * c.y / p.ys, c.w));
+                ok = all(isfinite(v[k]));
+            }
+        }
+    }
+    device float* out = soup + ulong(tid) * 9ul;
+    const float nan_value = as_type<float>(0x7fc00000u); // inactive triangle
+    for (uint k = 0u; k < 3u; ++k) {
+        const float3 w = ok ? v[k] : float3(nan_value);
+        out[k * 3u + 0u] = w.x;
+        out[k * 3u + 1u] = w.y;
+        out[k * 3u + 2u] = w.z;
+    }
+}
+
+// The scene depth's view position (as camera_motion.comp: depth = zs + zo / z, NDC y up).
+static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
+                     thread float& d) {
+    px = clamp(px, int2(0), int2(p.size) - 1);
+    d = depth.read(uint2(px)).r;
+    const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = p.proj.w / min(d - p.proj.z, -1e-8);
+    return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
+}
+
+kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
+                     instance_acceleration_structure accel [[buffer(1)]],
+                     texture2d<float, access::read> depth [[texture(0)]],
+                     texture2d<float, access::write> result [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 px = int2(gid * p.scale);
+    intersector<instancing> isect;
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    float value;
+    if (p.mode == 1u) {
+        // Primary ray: grey = exp(-distance / range), -1 = miss.
+        const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
+        const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        ray r(ToWorld(p.to_world, float3(0.0)),
+              DirToWorld(p.to_world, normalize(float3(ndc.x / p.proj.x, ndc.y / p.proj.y, 1.0))),
+              0.0, 1e7);
+        auto hit = isect.intersect(r, accel, 0xffu);
+        value = hit.type == intersection_type::triangle ? exp(-hit.distance / p.range) : -1.0;
+    } else {
+        // Shadow ray from the depth's surface toward the light: 1 lit, 0 shadowed.
+        float d, dl, dr, du, dd;
+        const float3 pos = ViewAt(depth, px, p, d);
+        if (d >= 1.0) {
+            value = 1.0; // sky
+        } else {
+            const float3 l = ViewAt(depth, px - int2(1, 0), p, dl);
+            const float3 rt = ViewAt(depth, px + int2(1, 0), p, dr);
+            const float3 u = ViewAt(depth, px - int2(0, 1), p, du);
+            const float3 dn = ViewAt(depth, px + int2(0, 1), p, dd);
+            // The neighbour on the same surface: the smaller depth step.
+            const float3 dx = abs(rt.z - pos.z) < abs(pos.z - l.z) ? rt - pos : pos - l;
+            const float3 dy = abs(dn.z - pos.z) < abs(pos.z - u.z) ? dn - pos : pos - u;
+            float3 n = normalize(cross(dx, dy));
+            if (!all(isfinite(n))) {
+                n = -normalize(pos);
+            }
+            if (dot(n, pos) > 0.0) {
+                n = -n; // face the camera (at the origin)
+            }
+            const float3 L = p.light.xyz;
+            if (dot(n, L) <= 0.0) {
+                value = 0.0; // facing away from the light
+            } else {
+                const float3 origin =
+                    ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
+                const float ray_len = p.ray_far > p.light.w
+                    ? clamp(pos.z * p.ray_per_depth, p.light.w, p.ray_far) : p.light.w;
+                isect.accept_any_intersection(true);
+                if (p.mode == 3u && p.cone > 0.0) {
+                    // Soft: rays spread over the light's disc (Vogel spiral, rotated per pixel
+                    // and frame by interleaved gradient noise).
+                    const float3 t = normalize(abs(L.y) < 0.99 ? cross(L, float3(0.0, 1.0, 0.0))
+                                                               : cross(L, float3(1.0, 0.0, 0.0)));
+                    const float3 b = cross(L, t);
+                    const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
+                    const float noise = fract(52.9829189 * fract(dot(q, float2(0.06711056, 0.00583715))));
+                    const uint count = max(p.rays, 1u);
+                    float lit = 0.0;
+                    for (uint i = 0u; i < count; ++i) {
+                        const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
+                        const float angle = (noise + float(i) * 0.381966) * 6.2831853;
+                        const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
+                        ray r(origin, DirToWorld(p.to_world, dir), 0.0, ray_len);
+                        lit += isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                    }
+                    value = lit / float(count);
+                } else {
+                    ray r(origin, DirToWorld(p.to_world, L), 0.0, ray_len);
+                    value = isect.intersect(r, accel, 0xffu).type == intersection_type::triangle ? 0.0 : 1.0;
+                }
+            }
+        }
+    }
+    result.write(float4(value), gid);
+}
+
+// Fullscreen composite into the scene colour (a render target: render pass with blending).
+// View 1: (grey | dark blue, alpha 0.5) blended over; view 2: multiplied (0.35 shadowed).
+struct FsOut {
+    float4 pos [[position]];
+};
+vertex FsOut rt_fs_vertex(uint vid [[vertex_id]]) {
+    const float2 uv = float2(float((vid << 1u) & 2u), float(vid & 2u));
+    FsOut o;
+    o.pos = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                             texture2d<float, access::read> result [[texture(0)]]) {
+    const uint2 px = uint2(in.pos.xy);
+    const uint2 rp = min(px / p.scale, p.trace_size - 1u);
+    const float v = result.read(rp).r;
+    if (p.mode == 1u) {
+        return float4(v < 0.0 ? float3(0.0, 0.0, 0.3) : float3(v), 0.5);
+    }
+    const float shade = mix(0.35, 1.0, v);
+    return float4(shade, shade, shade, 1.0);
+}
+
+// The moon shadow mask: the traced visibility (mode 3) into the mask's blue channel (.z, the
+// cascade shadow the game's DDirLightShadowed1 reads; the pipeline writes blue only), through a
+// 3x3 filter that stays on the pixel's surface (relative view-depth step under depth_tol).
+static float ViewZ(texture2d<float, access::read> depth, int2 px, constant TraceParams& p) {
+    px = clamp(px, int2(0), int2(p.size) - 1);
+    const float d = depth.read(uint2(px)).r;
+    return d >= 1.0 ? 1e9 : p.proj.w / min(d - p.proj.z, -1e-8);
+}
+fragment float4 rt_mask(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                        texture2d<float, access::read> result [[texture(0)]],
+                        texture2d<float, access::read> depth [[texture(1)]]) {
+    const float2 scene = floor(in.pos.xy) * p.size / p.mask_size;
+    const int2 c = min(int2(scene) / int(p.scale), int2(p.trace_size) - 1);
+    const float zc = ViewZ(depth, int2(scene), p);
+    float sum = 0.0, weight = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            const int2 q = clamp(c + int2(dx, dy), int2(0), int2(p.trace_size) - 1);
+            const float z = ViewZ(depth, q * int(p.scale), p);
+            const float w = (dx == 0 && dy == 0) || abs(z - zc) <= p.depth_tol * zc ? 1.0 : 0.0;
+            sum += w * result.read(uint2(q)).r;
+            weight += w;
+        }
+    }
+    const float v = sum / max(weight, 1.0);
+    return float4(v, v, v, v);
+}
+)MSL";
+
+/// a * b for 3x4 affine matrices (rows [R | t]), as CameraMotion's Multiply.
+inline std::array<float, 12> Multiply3x4(const std::array<float, 12>& a,
+                                         const std::array<float, 12>& b) {
+    std::array<float, 12> out{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float v = c == 3 ? a[r * 4 + 3] : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                v += a[r * 4 + k] * b[k * 4 + c];
+            }
+            out[r * 4 + c] = v;
+        }
+    }
+    return out;
+}
+
+/// A TLAS instance's transform (BLAS space = the view of the frame that built it, TLAS space =
+/// the current view): view_now * inverse(view_built), as MTLPackedFloat4x3 (four columns of
+/// three floats: the 3x3 part's columns, then the translation).
+inline constexpr std::array<float, 12> IdentityRows() {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+}
+
+inline std::array<float, 12> InstanceTransform(const std::array<float, 12>& view_now,
+                                               const std::array<float, 12>& inv_view_built) {
+    const auto m = Multiply3x4(view_now, inv_view_built);
+    std::array<float, 12> packed{};
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            packed[c * 3 + r] = m[r * 4 + c];
+        }
+    }
+    return packed;
+}
+
+} // namespace Vulkan::RtSpike

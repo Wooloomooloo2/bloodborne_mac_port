@@ -897,8 +897,8 @@ kernel void fill_u32(device uint* dst [[buffer(0)]], constant uint2& args [[buff
     }
 
     /// The open compute encoder, reopened when it was opened for less than `access` needs.
-    id<MTLComputeCommandEncoder> Compute(Access access, Lane lane) {
-        const OrderTracker::Accesses need = Need(access);
+    id<MTLComputeCommandEncoder> Compute(Access access, Lane lane, Access motion = Access::None) {
+        const OrderTracker::Accesses need = Need(access, motion);
         EndCause cause = last_end;
         if (compute && (!Covers(open_access, need) || (order && open_lane != lane))) {
             cause = Covers(open_access, need) ? CauseReopenLane : CauseReopenAccess;
@@ -1463,8 +1463,8 @@ void Encoder::DispatchIndirect(BufferRef args, Size3 threads_per_group) {
     impl->AfterCommand(impl->compute_access);
 }
 
-void* Encoder::ComputeEncoder(Access buffers) {
-    id<MTLComputeCommandEncoder> e = impl->Compute(buffers, Lane::Compute);
+void* Encoder::ComputeEncoder(Access buffers, Access motion) {
+    id<MTLComputeCommandEncoder> e = impl->Compute(buffers, Lane::Compute, motion);
     // The caller's kernels change the pipeline and slots: its next Dispatch applies them again.
     impl->compute_stage.Reapply();
     impl->compute_pipeline_dirty = impl->compute_pipeline != nullptr;

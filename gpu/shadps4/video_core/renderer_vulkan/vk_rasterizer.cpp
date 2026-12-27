@@ -71,7 +71,13 @@ Rasterizer::Rasterizer(Metal::Device& device_, Scheduler& scheduler_, Runtime& r
     BbSettings::ConfigureUpscalerSupport(BbMetalFx::Supported(device), FfxMetal::Supported(device),
                                          BbMetalFx::SpatialSupported(device));
     // Object motion first: it fixes the buffer addresses the motion shader variants embed.
+    // bbport RT spike: before object motion, which stores every G-buffer draw's positions
+    // while ray tracing is active.
+    ray_tracing = std::make_unique<RayTracing>(device, scheduler);
     object_motion = std::make_unique<ObjectMotion>(device, scheduler);
+    if (ray_tracing->Enabled() && !object_motion->Enabled()) {
+        ray_tracing->Disable("object motion is off: select an upscaler (BB_UPSCALER)");
+    }
     camera_motion = std::make_unique<CameraMotion>(device, scheduler, texture_cache, runtime);
     camera_motion->SetObjectMotion(object_motion.get());
     upscaler = std::make_unique<TemporalUpscaler>(device, scheduler, texture_cache, runtime,
@@ -1066,14 +1072,18 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         camera_motion->SetJitter(upscaler->Jitter());
         object_motion->OnFrameStart();
+        ray_tracing->OnFrameStart();
         NoteFrameStart();
         static const char* scene_debug = std::getenv("BB_SCENE_DEBUG");
         scene_debug_frame = scene_debug && std::remove(scene_debug) == 0;
         scene_targets->debug = scene_debug_frame;
     }
     bind_prepared = used_prepared;
-    motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+    motion_draw = pipeline->GetGraphicsKey().motion_vectors != 0;
     motion_geometry = 0;
+    rt_gbuffer = !motion_draw && ray_tracing->Enabled() &&
+                 !RayTracing::Off(RayTracing::OffPlainDraws | RayTracing::OffDraws) &&
+                 PipelineCache::MotionCapable(Regs());
 
     SetDrawEncoders(*pipeline);
     PrepareRenderState(pipeline);
@@ -1110,7 +1120,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     push_data.xoffset *= target_scale[0];
     push_data.yscale *= target_scale[1];
     push_data.yoffset *= target_scale[1];
-    if (motion_draw && motion_geometry) {
+    if ((motion_draw || rt_gbuffer) && motion_geometry) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto [base_vertex, first_instance] =
             GetDrawOffsets(regs, vs, pipeline->GetFetchShader());
@@ -1127,32 +1137,56 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }();
         bool gated = !all_motion;
         u64 palette = 0;
+        u32 bones = 0;
+        bool skinned = false; // a character-size bone palette (RT spike: refit every frame)
+        std::array<float, 12> model{};
+        bool has_model = false; // RT spike: the model translation tells characters from trees
+        const bool rt_on = ray_tracing->Enabled();
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
             const u32 size = buffer.GetSize();
             if (!buffer.Valid() || buffer.GetStride() != 16) continue;
+            if (rt_on && size == 416 && !has_model &&
+                memory->IsValidGpuMapping(buffer.base_address, 0) &&
+                memory->ClampRangeSize(buffer.base_address, 48) == 48) {
+                std::memcpy(model.data(), reinterpret_cast<const void*>(buffer.base_address), 48);
+                has_model = true;
+                continue;
+            }
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Skeleton) {
                 gated = false;
-                break;
+                skinned = true;
+                bones = size / 48;
+                if (!rt_on) break;
+                continue;
             }
             const VAddr address = buffer.base_address;
-            if (role == Motion::BufferRole::SmallSkeleton &&
+            if (role == Motion::BufferRole::SmallSkeleton && !skinned &&
                 memory->IsValidGpuMapping(address, 0) &&
                 memory->ClampRangeSize(address, size) == size) {
+                bones += size / 48;
                 palette = XXH3_64bits_withSeed(reinterpret_cast<const void*>(address), size,
                                                palette);
             }
         }
         push_data.motion_param = 0;
-        if (!gated || object_motion->Moving({.shader = vs.pgm_hash,
-                                             .geometry = motion_geometry,
-                                             .indices = index_address,
-                                             .index_count = regs.num_indices,
-                                             .instances = regs.num_instances.NumInstances(),
-                                             .first_instance = first_instance},
-                                            palette)) {
+        // bbport RT spike: every G-buffer draw gets its key (the BLAS cache); positions are
+        // stored only where object motion wants them or the ray tracer does.
+        const bool rt = ray_tracing->Enabled() && !RayTracing::Off(RayTracing::OffDraws);
+        // Positions only for the ray tracer (menu object motion off): no vectors, so object
+        // motion's own stores are not needed.
+        const bool vectors = !RayTracing::PositionsOnly();
+        const bool moving = motion_draw &&
+                            (!gated || object_motion->Moving({.shader = vs.pgm_hash,
+                                                              .geometry = motion_geometry,
+                                                              .indices = index_address,
+                                                              .index_count = regs.num_indices,
+                                                              .instances = regs.num_instances.NumInstances(),
+                                                              .first_instance = first_instance},
+                                                             palette));
+        if (moving || rt) {
             Motion::VertexRange range{base_vertex, regs.num_indices};
             u64 topology = 0;
             if (is_indexed) {
@@ -1180,7 +1214,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     topology = scanned.topology;
                 }
             }
-            push_data.motion_param = object_motion->PrepareDraw({
+            const Motion::Draw motion_key{
                 .shader = vs.pgm_hash,
                 .geometry = motion_geometry,
                 .indices = index_address,
@@ -1189,6 +1223,80 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .instances = regs.num_instances.NumInstances(),
                 .first_instance = first_instance,
                 .vertices = range,
+            };
+            bool rt_wants = false;
+            if (rt) {
+                for (u32 i = 0; i < state.num_colors; ++i) {
+                    ray_tracing->NoteGBufferTarget(state.colors[i].texture);
+                }
+                rt_wants = ray_tracing->AddDraw({
+                    .key = motion_key,
+                    .skinned = skinned,
+                    .palette = palette,
+                    .triangle_list = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList,
+                    .indexed = is_indexed,
+                    .index16 = index_size == 2,
+                    .restart = regs.enable_primitive_restart != 0,
+                    .index_count = regs.num_indices,
+                    .base_vertex = s32(base_vertex),
+                    .indices = index_bind.buffer,
+                    .index_base = regs.index_base_address.Address<VAddr>(),
+                    .bones = bones,
+                    .model = has_model ? model.data() : nullptr,
+                    .inv_view = camera_motion->HasCamera()
+                                    ? camera_motion->CurrentInvView().data() : nullptr,
+                });
+            }
+            if (RayTracing::Off(RayTracing::OffStores)) {
+                rt_wants = false;
+            }
+            if (motion_draw && ((moving && vectors) || rt_wants)) {
+                push_data.motion_param = object_motion->PrepareDraw(motion_key);
+                if (rt_wants && push_data.motion_param) {
+                    ray_tracing->SetPositions(object_motion->LastParam());
+                }
+            }
+        }
+    }
+    // bbport RT spike: the game's light accumulation draws (moon direction; the traced moon
+    // shadow goes into the mask the shadowed directional light samples, before its pass).
+    if (ray_tracing->Enabled() && camera_motion->HasCamera() &&
+        !RayTracing::Off(RayTracing::OffLightHook)) {
+        const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (ps && RayTracing::IsLightVs(vs.pgm_hash)) {
+            std::array<std::pair<u32, const void*>, 16> buffers{};
+            u32 num_buffers = 0;
+            for (const auto& resource : ps->buffers) {
+                if (resource.IsSpecial() || num_buffers == buffers.size()) continue;
+                const auto buffer = resource.GetSharp(*ps);
+                const u32 size = buffer.GetSize();
+                const VAddr address = buffer.base_address;
+                if (buffer.Valid() && size && memory->IsValidGpuMapping(address, 0) &&
+                    memory->ClampRangeSize(address, size) == size) {
+                    buffers[num_buffers++] = {size, reinterpret_cast<const void*>(address)};
+                }
+            }
+            std::array<void*, Shader::NUM_IMAGES> textures{};
+            u32 num_textures = 0;
+            for (const auto& info : image_infos) {
+                if (info.texture && num_textures < textures.size()) {
+                    textures[num_textures++] = info.texture;
+                }
+            }
+            const auto& viewport = regs.viewports[0];
+            ray_tracing->OnLightDraw({
+                .ps_hash = ps->pgm_hash,
+                .buffers = buffers.data(),
+                .num_buffers = num_buffers,
+                .textures = textures.data(),
+                .num_textures = num_textures,
+                .width = u32(std::abs(viewport.xscale * 2.0f * target_scale[0]) + 0.5f),
+                .height = u32(std::abs(viewport.yscale * 2.0f * target_scale[1]) + 0.5f),
+                .proj = camera_motion->CurrentProjection(),
+                .view = camera_motion->CurrentView(),
+                .inv_view = camera_motion->CurrentInvView(),
+                .jitter = upscaler->Jitter(),
             });
         }
     }
@@ -1296,6 +1404,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
+    rt_gbuffer = false;
     motion_geometry = 0;
     // (The count clamp and the indirect geometry kernels read the records in compute encoders.)
     SetDrawEncoders(*pipeline, true);
@@ -1864,7 +1973,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         // If there are no streams, there is nothing further to do.
         return;
     }
-    if (motion_draw) {
+    if (motion_draw || rt_gbuffer) {
         // Include every stream: identical position buffers can be paired with different
         // skinning/instance data. Index topology and base offsets are matched separately.
         motion_geometry = ready ? ready->buffers_hash
@@ -3151,7 +3260,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         FrameCapture::BeginPass(colors.data(), state.num_colors, depth);
     }
     // bbport: object motion vector attachment of G-buffer pipelines.
-    if (key.motion_vectors) {
+    if (key.motion_vectors == 1) {
         object_motion->Attach(state, state.width, state.height);
     }
     // bbport: draws with no pixel shader and no attachments (vertex shaders that only write

@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 
 namespace Vulkan {
@@ -192,7 +193,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 ? regs.aa_config.NumSamples()
                 : 1;
         info.hw.fs.z_export_format = regs.z_export_format;
-        info.hw.fs.motion_vectors = sel.motion;
+        info.hw.fs.motion_vectors = sel.motion && !RayTracing::PositionsOnly();
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
         info.hw.fs.mrtz_mask = regs.depth_shader_control.z_export_enable |
@@ -407,7 +408,16 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         }
     }
     const auto it = graphics_pipelines.find(prepared.key);
-    return it != graphics_pipelines.end() ? Drawable(it->second.get()) : nullptr;
+    if (it == graphics_pipelines.end()) {
+        return nullptr;
+    }
+    // bbport RT spike: a motion variant still compiling: the regular path falls back to the
+    // baseline pipeline instead of waiting (or skipping the draw).
+    if (prepared.key.motion_vectors == 2 && RayTracing::PerDrawVariants() &&
+        (!it->second->IsReady() || it->second->Failed())) {
+        return nullptr;
+    }
+    return Drawable(it->second.get());
 }
 
 namespace {
@@ -464,9 +474,16 @@ const GraphicsPipeline* PipelineCache::Drawable(const GraphicsPipeline* pipeline
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared) {
     used_prepared = nullptr;
+    const bool per_draw = RayTracing::PerDrawVariants();
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
+            if (per_draw && prepared->key.motion_vectors == 0 &&
+                Shader::MotionVectors::positions_address != 0 &&
+                MotionCapable(liverpool->regs)) {
+                sel.draw_indirect_params = params;
+                WarmVariant(prepared->key);
+            }
             return pipeline;
         }
     }
@@ -474,8 +491,54 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (!RefreshGraphicsKey(sel)) {
         return nullptr;
     }
+    if (per_draw && sel.variant_possible) {
+        if (sel.graphics_key.motion_vectors == 2) {
+            // The ray tracer wants this draw's positions: only once its variant is ready, else
+            // the baseline pipeline this frame (the variant keeps compiling).
+            GraphicsPipeline* variant = EmplaceGraphicsPipeline(sel);
+            if (variant->IsReady() && !variant->Failed()) {
+                return variant;
+            }
+            RayTracing::NoteVariant(RayTracing::VariantFallback);
+            sel.variant_override = 2;
+            const bool ok = RefreshGraphicsKey(sel);
+            sel.variant_override = 0;
+            if (!ok) {
+                return nullptr;
+            }
+            return Drawable(EmplaceGraphicsPipeline(sel));
+        }
+        GraphicsPipeline* baseline = EmplaceGraphicsPipeline(sel);
+        WarmVariant(sel.graphics_key);
+        return Drawable(baseline);
+    }
+    return Drawable(EmplaceGraphicsPipeline(sel));
+}
+
+void PipelineCache::WarmVariant(const GraphicsPipelineKey& baseline) {
+    static const bool warm = [] {
+        const char* value = std::getenv("BB_RT_WARM");
+        return !(value && value[0] == '0');
+    }();
+    if (!warm || !warmed_variants.insert(std::hash<GraphicsPipelineKey>{}(baseline)).second) {
+        return;
+    }
+    sel.variant_override = 1;
+    if (RefreshGraphicsKey(sel) && sel.graphics_key.motion_vectors == 2) {
+        if (!graphics_pipelines.contains(sel.graphics_key)) {
+            RayTracing::NoteVariant(RayTracing::VariantWarm);
+        }
+        EmplaceGraphicsPipeline(sel);
+    }
+    sel.variant_override = 0;
+}
+
+GraphicsPipeline* PipelineCache::EmplaceGraphicsPipeline(PipelineSelection& sel) {
     const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
     if (is_new) {
+        if (sel.graphics_key.motion_vectors == 2 && sel.variant_override != 1) {
+            RayTracing::NoteVariant(RayTracing::VariantCompile);
+        }
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
         CompileTimer timer;
@@ -489,7 +552,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         ++num_new_pipelines;
         sel.fetch_shader.reset();
     }
-    return Drawable(it->second.get());
+    return it->second.get();
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
@@ -509,6 +572,20 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         ++num_new_pipelines;
     }
     return it->second.get();
+}
+
+bool PipelineCache::MotionCapable(const AmdGpu::Regs& regs) {
+    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable) {
+        return false;
+    }
+    u32 bound = 0;
+    for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+    }
+    return bound >= 5 && !regs.color_buffers[Shader::MotionVectors::Output] &&
+           BoundDepthAttachment(regs).HasDepth() && regs.depth_buffer.NumSamples() == 1 &&
+           !regs.IsClipDisabled() &&
+           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
 }
 
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
@@ -542,19 +619,10 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 
     // Only potentially animated G-buffer draws may use the extra motion attachment. The
     // ordinary stage variant is needed first to inspect the vertex shader's resources.
-    bool motion_possible = false;
-    {
-        u32 bound = 0;
-        for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
-        }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 5 &&
-                          !regs.color_buffers[Shader::MotionVectors::Output] &&
-                          depth_attachment.HasDepth() &&
-                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
-                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
-    }
+    const bool motion_possible =
+        Shader::MotionVectors::positions_address != 0 && MotionCapable(regs);
     sel.motion = false;
+    sel.variant_possible = motion_possible;
 
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
@@ -628,8 +696,21 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        if (all_motion) {
+        // bbport RT spike: every G-buffer draw on capture frames (RayTracing::CaptureAll).
+        if (all_motion || RayTracing::CaptureAll()) {
             sel.motion = true;
+        }
+        // bbport RT spike: the variant only for draws whose positions the ray tracer wants now.
+        if (RayTracing::PerDrawVariants()) {
+            sel.motion = vs && RayTracing::WantsVariant(vs->pgm_hash,
+                                                        regs.index_base_address.Address<VAddr>(),
+                                                        regs.num_indices,
+                                                        regs.num_instances.NumInstances());
+        }
+        if (sel.variant_override == 1) {
+            sel.motion = true;
+        } else if (sel.variant_override == 2) {
+            sel.motion = false;
         }
         if (sel.motion && !RefreshGraphicsStages(sel)) {
             return false;
@@ -666,7 +747,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         key.num_samples = std::max(key.num_samples, color_samples);
     }
 
-    if (sel.motion) {
+    if (sel.motion && RayTracing::PositionsOnly()) {
+        key.motion_vectors = 2; // bbport RT spike: vertex stores only, no attachment
+    } else if (sel.motion) {
         constexpr u32 mv = Shader::MotionVectors::Output;
         key.motion_vectors = 1;
         key.mrt_mask |= 1u << mv;

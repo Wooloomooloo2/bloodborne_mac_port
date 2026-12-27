@@ -1,0 +1,740 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mark Hall
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport RT spike (docs/spikes/RT_METAL_SPIKE.md): the ray tracing kernels on plain Metal. Compiles
+// the MSL the renderer compiles at startup, gathers a hand-built frame (16-bit indices with a
+// base-vertex bias and a restart marker, a non-indexed instanced draw) from clip positions,
+// checks the soup against clip -> view on the CPU, builds the acceleration structure and runs
+// the primary-ray view, the shadow view and the render-pass composite through a one-instance
+// TLAS (as the BLAS cache does), and the cache's instance transform maths on the CPU.
+//
+//   clang++ -std=c++20 -fobjc-arc -Igpu/shim -Igpu/shadps4 tests/test_rt_metal.mm \
+//       -framework Metal -framework Foundation -o out/rt-metal-test && out/rt-metal-test
+
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
+
+using namespace Vulkan::RtSpike;
+
+static int failures = 0;
+#define CHECK(cond, ...)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                                       \
+            std::printf(__VA_ARGS__);                                                              \
+            std::printf("\n");                                                                     \
+            ++failures;                                                                            \
+        }                                                                                          \
+    } while (0)
+
+namespace {
+
+constexpr float xs = 1.5f, ys = 2.0f, zs = 1.0f, zo = -0.1f; // depth = zs + zo / z
+constexpr u32 W = 64, H = 64;
+
+std::array<float, 4> Clip(float x, float y, float z) {
+    return {xs * x, ys * y, zs * z + zo, z};
+}
+
+id<MTLTexture> Texture(id<MTLDevice> dev, MTLPixelFormat format, MTLTextureUsage usage) {
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                width:W
+                                                                               height:H
+                                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = usage;
+    return [dev newTextureWithDescriptor:d];
+}
+
+float ResultAt(id<MTLTexture> t, u32 x, u32 y) {
+    __fp16 v = 0;
+    [t getBytes:&v bytesPerRow:W * 2 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+    return float(v);
+}
+
+/// A TLAS of one instance of `blas` (MTLPackedFloat4x3 `packed`), as the renderer builds it.
+struct Tlas {
+    id<MTLAccelerationStructure> as;
+    id<MTLBuffer> scratch, instances;
+    MTLInstanceAccelerationStructureDescriptor* desc;
+};
+Tlas MakeTlas(id<MTLDevice> dev, id<MTLAccelerationStructure> blas,
+              const std::array<float, 12>& packed) {
+    Tlas t{};
+    MTLAccelerationStructureInstanceDescriptor d{};
+    std::memcpy(&d.transformationMatrix, packed.data(), sizeof(packed));
+    d.options = MTLAccelerationStructureInstanceOptionOpaque;
+    d.mask = 0xff;
+    d.accelerationStructureIndex = 0;
+    t.instances = [dev newBufferWithBytes:&d length:sizeof(d) options:MTLResourceStorageModeShared];
+    // Sized as the renderer does: for many instances, with no BLAS list yet.
+    MTLInstanceAccelerationStructureDescriptor* sizing =
+        [MTLInstanceAccelerationStructureDescriptor descriptor];
+    sizing.instanceCount = 8192;
+    sizing.instancedAccelerationStructures = @[];
+    sizing.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:sizing];
+    CHECK(sizes.accelerationStructureSize > 0, "TLAS sizes for 8192 instances");
+    t.as = [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    t.scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                 options:MTLResourceStorageModePrivate];
+    t.desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    t.desc.instancedAccelerationStructures = @[ blas ];
+    t.desc.instanceCount = 1;
+    t.desc.instanceDescriptorBuffer = t.instances;
+    t.desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+    t.desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    return t;
+}
+
+std::array<float, 12> Identity3x4() {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+}
+
+/// Rotation about an axis (unit) by `angle`, then translation `t`: rows [R | t].
+std::array<float, 12> Rigid(std::array<float, 3> a, float angle, std::array<float, 3> t) {
+    const float c = std::cos(angle), s = std::sin(angle), k = 1 - c;
+    return {c + a[0] * a[0] * k,        a[0] * a[1] * k - a[2] * s, a[0] * a[2] * k + a[1] * s, t[0],
+            a[1] * a[0] * k + a[2] * s, c + a[1] * a[1] * k,        a[1] * a[2] * k - a[0] * s, t[1],
+            a[2] * a[0] * k - a[1] * s, a[2] * a[1] * k + a[0] * s, c + a[2] * a[2] * k,        t[2]};
+}
+std::array<float, 12> InverseRigid(const std::array<float, 12>& m) {
+    std::array<float, 12> r{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            r[i * 4 + j] = m[j * 4 + i];
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        r[i * 4 + 3] = -(r[i * 4 + 0] * m[3] + r[i * 4 + 1] * m[7] + r[i * 4 + 2] * m[11]);
+    }
+    return r;
+}
+std::array<float, 3> Apply(const std::array<float, 12>& m, std::array<float, 3> p) {
+    return {m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+            m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+            m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]};
+}
+/// The packed (column-major 4x3) instance transform applied to a point.
+std::array<float, 3> ApplyPacked(const std::array<float, 12>& c, std::array<float, 3> p) {
+    return {c[0] * p[0] + c[3] * p[1] + c[6] * p[2] + c[9],
+            c[1] * p[0] + c[4] * p[1] + c[7] * p[2] + c[10],
+            c[2] * p[0] + c[5] * p[1] + c[8] * p[2] + c[11]};
+}
+
+/// BLAS cache maths: a point stored in the view of the frame that built the BLAS, moved by
+/// view_now * inverse(view_built), is the point seen with the current view.
+void TestInstanceTransform() {
+    const auto built = Rigid({0.0f, 1.0f, 0.0f}, 0.4f, {3.0f, -1.0f, 12.0f});
+    const auto now = Rigid({0.6f, 0.8f, 0.0f}, -1.1f, {-7.0f, 2.5f, 4.0f});
+    const auto m = InstanceTransform(now, InverseRigid(built));
+    for (const auto world : {std::array<float, 3>{1, 2, 3}, {-40, 5, 100}, {0, 0, 0}}) {
+        const auto got = ApplyPacked(m, Apply(built, world));
+        const auto want = Apply(now, world);
+        for (int k = 0; k < 3; ++k) {
+            CHECK(std::fabs(got[k] - want[k]) < 1e-3f, "instance transform %d: %g, want %g", k,
+                  got[k], want[k]);
+        }
+    }
+}
+
+} // namespace
+
+// --bench: a synthetic frame for a first cost estimate (not the game's geometry): `tris` random
+// small triangles over the view volume (z 2..200), a fast build, then the shadow view at
+// 2560x1440 against a depth plane at z 40. GPU times from the command buffers, median of runs.
+static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> trace,
+                  u32 tris) {
+    id<MTLBuffer> soup = [dev newBufferWithLength:u64(tris) * 36 options:MTLResourceStorageModeShared];
+    float* v = static_cast<float*>(soup.contents);
+    u32 seed = 12345;
+    const auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return float(seed >> 8) / float(1u << 24);
+    };
+    for (u32 t = 0; t < tris; ++t) {
+        const float z = 2.0f + rnd() * 198.0f;
+        const float cx = (rnd() * 2 - 1) * z / xs, cy = (rnd() * 2 - 1) * z / ys;
+        const float size = 0.02f * z + 0.05f;
+        for (u32 k = 0; k < 3; ++k) {
+            v[t * 9 + k * 3 + 0] = cx + (rnd() - 0.5f) * size;
+            v[t * 9 + k * 3 + 1] = cy + (rnd() - 0.5f) * size;
+            v[t * 9 + k * 3 + 2] = z + (rnd() - 0.5f) * size;
+        }
+    }
+    MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = soup;
+    geometry.vertexStride = 12;
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.triangleCount = tris;
+    geometry.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ geometry ];
+    desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> accel =
+        [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev newBufferWithLength:sizes.buildScratchBufferSize
+                                             options:MTLResourceStorageModePrivate];
+    constexpr u32 BW = 2560, BH = 1440;
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                width:BW
+                                                                               height:BH
+                                                                            mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> depth = [dev newTextureWithDescriptor:d];
+    std::vector<float> depth_data(BW * BH, zs + zo / 40.0f);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, BW, BH) mipmapLevel:0 withBytes:depth_data.data()
+             bytesPerRow:BW * 4];
+    d.pixelFormat = MTLPixelFormatR16Float;
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> result = [dev newTextureWithDescriptor:d];
+    std::vector<double> build_ms, trace_ms, soft_ms;
+    Tlas tlas = MakeTlas(dev, accel, InstanceTransform(Identity3x4(), Identity3x4()));
+    for (int run = 0; run < 7; ++run) {
+        id<MTLCommandBuffer> b = [queue commandBuffer];
+        id<MTLAccelerationStructureCommandEncoder> a = [b accelerationStructureCommandEncoder];
+        [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+        [a endEncoding];
+        a = [b accelerationStructureCommandEncoder];
+        [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                  scratchBufferOffset:0];
+        [a endEncoding];
+        [b commit];
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        TraceParams tp{};
+        tp.proj = {xs, ys, zs, zo};
+        tp.light = {0.3f, 0.8f, -0.5f, 500.0f};
+        const float len = std::sqrt(0.09f + 0.64f + 0.25f);
+        tp.light[0] /= len, tp.light[1] /= len, tp.light[2] /= len;
+        tp.size = {float(BW), float(BH)};
+        tp.trace_size = {BW, BH};
+        tp.mode = 2;
+        tp.scale = 1;
+        tp.range = 50.0f;
+        tp.bias = 0.02f;
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t setComputePipelineState:trace];
+        [t setBytes:&tp length:sizeof(tp) atIndex:0];
+        [t useResource:accel usage:MTLResourceUsageRead];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:result atIndex:1];
+        [t dispatchThreads:MTLSizeMake(BW, BH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        // The moon shadow: 2 rays over a 1.5 degree disc.
+        id<MTLCommandBuffer> d = [queue commandBuffer];
+        tp.mode = 3;
+        tp.rays = 2;
+        tp.cone = std::tan(0.75f * 3.14159265f / 180.0f);
+        tp.frame = u32(run);
+        t = [d computeCommandEncoder];
+        [t setComputePipelineState:trace];
+        [t setBytes:&tp length:sizeof(tp) atIndex:0];
+        [t useResource:accel usage:MTLResourceUsageRead];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:result atIndex:1];
+        [t dispatchThreads:MTLSizeMake(BW, BH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [d commit];
+        [d waitUntilCompleted];
+        build_ms.push_back((b.GPUEndTime - b.GPUStartTime) * 1e3);
+        trace_ms.push_back((c.GPUEndTime - c.GPUStartTime) * 1e3);
+        soft_ms.push_back((d.GPUEndTime - d.GPUStartTime) * 1e3);
+    }
+    // Refit cost (skinned draws): a refittable BLAS over the same triangles.
+    desc.usage = MTLAccelerationStructureUsagePreferFastBuild | MTLAccelerationStructureUsageRefit;
+    const MTLAccelerationStructureSizes rs = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> refittable =
+        [dev newAccelerationStructureWithSize:rs.accelerationStructureSize];
+    id<MTLBuffer> rscratch = [dev newBufferWithLength:std::max(rs.buildScratchBufferSize,
+                                                               rs.refitScratchBufferSize)
+                                              options:MTLResourceStorageModePrivate];
+    std::vector<double> refit_ms;
+    for (int run = 0; run < 8; ++run) {
+        id<MTLCommandBuffer> b = [queue commandBuffer];
+        id<MTLAccelerationStructureCommandEncoder> a = [b accelerationStructureCommandEncoder];
+        if (run == 0) {
+            [a buildAccelerationStructure:refittable descriptor:desc scratchBuffer:rscratch
+                      scratchBufferOffset:0];
+        } else {
+            [a refitAccelerationStructure:refittable descriptor:desc destination:nil
+                            scratchBuffer:rscratch scratchBufferOffset:0];
+        }
+        [a endEncoding];
+        [b commit];
+        [b waitUntilCompleted];
+        if (run > 0) {
+            refit_ms.push_back((b.GPUEndTime - b.GPUStartTime) * 1e3);
+        }
+    }
+    std::sort(refit_ms.begin(), refit_ms.end());
+    std::sort(build_ms.begin(), build_ms.end());
+    std::sort(trace_ms.begin(), trace_ms.end());
+    std::sort(soft_ms.begin(), soft_ms.end());
+    std::printf("rt-metal-test bench: %u random triangles: build %.2f ms (AS %.0f MB, scratch %.0f "
+                "MB), refit %.2f ms; through a 1-instance TLAS at 2560x1440: hard shadow %.2f ms, "
+                "moon shadow (2 rays, 1.5 deg) %.2f ms (medians)\n",
+                tris, build_ms[3], sizes.accelerationStructureSize / 1048576.0,
+                sizes.buildScratchBufferSize / 1048576.0, refit_ms[3], trace_ms[3], soft_ms[3]);
+}
+
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev || !dev.supportsRaytracing) {
+            std::printf("rt-metal-test: no Metal ray tracing on this device, skipped\n");
+            return 0;
+        }
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        options.mathMode = MTLMathModeSafe;
+        NSError* error = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:@(kSource) options:options error:&error];
+        if (!lib) {
+            std::printf("FAIL: MSL does not compile: %s\n", error.localizedDescription.UTF8String);
+            return 1;
+        }
+        const auto pso = [&](const char* name) {
+            id<MTLComputePipelineState> p =
+                [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(name)]
+                                                   error:nil];
+            CHECK(p != nil, "pipeline %s", name);
+            return p;
+        };
+        id<MTLComputePipelineState> gather = pso("rt_gather"), trace = pso("rt_trace"),
+                                    sync = pso("rt_sync");
+        if (!gather || !trace || !sync) {
+            return 1;
+        }
+        TestInstanceTransform();
+        // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
+        MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];
+        rpd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        rpd.fragmentFunction = [lib newFunctionWithName:@"rt_composite"];
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        rpd.colorAttachments[0].blendingEnabled = YES;
+        rpd.colorAttachments[0].writeMask =
+            MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorZero;
+        rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+        rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        id<MTLRenderPipelineState> composite = [dev newRenderPipelineStateWithDescriptor:rpd
+                                                                                   error:&error];
+        CHECK(composite != nil, "composite pipeline: %s",
+              error ? error.localizedDescription.UTF8String : "");
+        if (!composite) {
+            return 1;
+        }
+
+        // Positions as object motion stores them (element 0 reserved).
+        // Draw 0: blocker quad at z = 5, x, y in [-1, 1]; indices 5..8, base vertex 10, first
+        // vertex 15 (lowest index + base vertex): slot = index - 5. Three triangles, the last one
+        // with a restart marker.
+        // Draw 1: non-indexed, one triangle, two instances: at z = 20 (x 5..6, beside the quad's
+        // silhouette) and z = 30.
+        std::vector<std::array<float, 4>> positions(64, {0, 0, 0, 0});
+        const u32 store0 = 1, store1 = 20;
+        const std::array<std::array<float, 3>, 4> quad{
+            {{-1, -1, 5}, {1, -1, 5}, {-1, 1, 5}, {1, 1, 5}}};
+        for (u32 i = 0; i < 4; ++i) {
+            positions[store0 + i] = Clip(quad[i][0], quad[i][1], quad[i][2]);
+        }
+        const std::array<std::array<float, 3>, 6> tri{
+            {{5, -0.5f, 20}, {6, -0.5f, 20}, {5.5f, 0.5f, 20},
+             {5, -0.5f, 30}, {6, -0.5f, 30}, {5.5f, 0.5f, 30}}};
+        for (u32 i = 0; i < 6; ++i) {
+            positions[store1 + i] = Clip(tri[i][0], tri[i][1], tri[i][2]);
+        }
+        const std::vector<u16> indices{5, 6, 7, 7, 6, 8, 5, 0xffff, 6};
+        id<MTLBuffer> pos_buf = [dev newBufferWithBytes:positions.data()
+                                                 length:positions.size() * 16
+                                                options:MTLResourceStorageModeShared];
+        id<MTLBuffer> idx_buf = [dev newBufferWithBytes:indices.data()
+                                                 length:indices.size() * 2
+                                                options:MTLResourceStorageModeShared];
+        const std::array<RtDraw, 2> draws{{
+            {idx_buf.gpuAddress, 0, 3, store0, 10 - 15, 4, 1, 1 | 2 | 4, 0},
+            {0, 3, 1, store1, 0, 3, 2, 0, 0},
+        }};
+        const u32 triangles = 5;
+        id<MTLBuffer> rec_buf = [dev newBufferWithBytes:draws.data()
+                                                 length:sizeof(draws)
+                                                options:MTLResourceStorageModeShared];
+        id<MTLBuffer> soup = [dev newBufferWithLength:triangles * 36
+                                              options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        // The gather into the soup, moved by `to_world` (view -> the structures' space).
+        const auto do_gather = [&](const std::array<float, 12>& to_world) {
+            GatherParams gp{pos_buf.gpuAddress, 2, triangles, xs, ys, 1.0f, 0};
+            gp.to_world = to_world;
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> g = [cb computeCommandEncoder];
+            [g useResource:pos_buf usage:MTLResourceUsageRead];
+            [g useResource:idx_buf usage:MTLResourceUsageRead];
+            [g setComputePipelineState:gather];
+            [g setBytes:&gp length:sizeof(gp) atIndex:0];
+            [g setBuffer:rec_buf offset:0 atIndex:1];
+            [g setBuffer:soup offset:0 atIndex:2];
+            [g dispatchThreads:MTLSizeMake(triangles, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [g endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        do_gather(Identity3x4());
+
+        // Expected soup: view positions; triangle 2 (restart marker) all NaN.
+        const float* out = static_cast<const float*>(soup.contents);
+        const std::array<std::array<int, 3>, 5> expect{
+            {{0, 1, 2}, {2, 1, 3}, {-1, -1, -1}, {100, 101, 102}, {103, 104, 105}}};
+        for (u32 t = 0; t < triangles; ++t) {
+            for (u32 k = 0; k < 3; ++k) {
+                const int e = expect[t][k];
+                for (u32 c = 0; c < 3; ++c) {
+                    const float got = out[t * 9 + k * 3 + c];
+                    if (e < 0) {
+                        CHECK(std::isnan(got), "triangle %u vertex %u: %g, want NaN", t, k, got);
+                    } else {
+                        const float want = e >= 100 ? tri[e - 100][c] : quad[e][c];
+                        CHECK(std::fabs(got - want) < 1e-5f, "triangle %u vertex %u.%u: %g, want %g",
+                              t, k, c, got, want);
+                    }
+                }
+            }
+        }
+
+        // Acceleration structure.
+        MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
+            [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+        geometry.vertexBuffer = soup;
+        geometry.vertexStride = 12;
+        geometry.vertexFormat = MTLAttributeFormatFloat3;
+        geometry.triangleCount = triangles;
+        geometry.opaque = YES;
+        MTLPrimitiveAccelerationStructureDescriptor* desc =
+            [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+        desc.geometryDescriptors = @[ geometry ];
+        desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+        const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+        id<MTLAccelerationStructure> accel =
+            [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                                 options:MTLResourceStorageModePrivate];
+
+        // Depth: a plane at z = 10 facing the camera.
+        id<MTLTexture> depth = Texture(dev, MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+        std::vector<float> depth_data(W * H, zs + zo / 10.0f);
+        [depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:depth_data.data()
+                 bytesPerRow:W * 4];
+        id<MTLTexture> result = Texture(dev, MTLPixelFormatR16Float,
+                                        MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        // The live scene colour: RGBA8, ShaderRead | RenderTarget (not shader-writable).
+        id<MTLTexture> color = Texture(dev, MTLPixelFormatRGBA8Unorm,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        std::vector<u8> white(W * H * 4, 255);
+        [color replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:white.data()
+                 bytesPerRow:W * 4];
+
+        // The moon shadow mask pass (RGBA8 mask, blue only, replace by the blend colour).
+        MTLRenderPipelineDescriptor* mpd = [MTLRenderPipelineDescriptor new];
+        mpd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        mpd.fragmentFunction = [lib newFunctionWithName:@"rt_mask"];
+        mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        mpd.colorAttachments[0].blendingEnabled = YES;
+        mpd.colorAttachments[0].writeMask = MTLColorWriteMaskBlue;
+        mpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor;
+        mpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+        mpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        mpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        id<MTLRenderPipelineState> mask_pso = [dev newRenderPipelineStateWithDescriptor:mpd
+                                                                                  error:&error];
+        CHECK(mask_pso != nil, "mask pipeline: %s",
+              error ? error.localizedDescription.UTF8String : "");
+        if (!mask_pso) {
+            return 1;
+        }
+        id<MTLTexture> mask = Texture(dev, MTLPixelFormatRGBA8Unorm,
+                                      MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        std::vector<u8> mask_init(W * H * 4);
+        for (u32 i = 0; i < W * H; ++i) {
+            mask_init[i * 4 + 0] = 10, mask_init[i * 4 + 1] = 20, mask_init[i * 4 + 2] = 30,
+                         mask_init[i * 4 + 3] = 40;
+        }
+        [mask replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mask_init.data()
+                bytesPerRow:W * 4];
+
+        const auto run = [&](u32 mode, bool do_blend,
+                             std::array<float, 12> view_now = Identity3x4(), float cone = 0.0f,
+                             u32 rays = 1, std::array<float, 12> to_world = Identity3x4()) {
+            Tlas tlas = MakeTlas(dev, accel, InstanceTransform(view_now, Identity3x4()));
+            TraceParams tp{};
+            tp.cone = cone;
+            tp.rays = rays;
+            tp.frame = 3;
+            tp.depth_tol = 0.02f;
+            tp.mask_size = {float(W), float(H)};
+            tp.proj = {xs, ys, zs, zo};
+            tp.light = {0.0f, 0.0f, -1.0f, 500.0f}; // toward the camera
+            tp.size = {float(W), float(H)};
+            tp.jitter = {0.0f, 0.0f};
+            tp.trace_size = {W, H};
+            tp.mode = mode;
+            tp.scale = 1;
+            tp.range = 50.0f;
+            tp.bias = 0.02f;
+            tp.to_world = to_world;
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+            [t useResource:accel usage:MTLResourceUsageRead];
+            [t setComputePipelineState:trace];
+            [t setBytes:&tp length:sizeof(tp) atIndex:0];
+            [t setAccelerationStructure:tlas.as atBufferIndex:1];
+            [t setTexture:depth atIndex:0];
+            [t setTexture:result atIndex:1];
+            [t dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            if (do_blend) {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = color;
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                if (mode == 3) {
+                    rp.colorAttachments[0].texture = mask;
+                }
+                id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rp];
+                [r setRenderPipelineState:mode == 3 ? mask_pso : composite];
+                [r setViewport:MTLViewport{0, 0, double(W), double(H), 0, 1}];
+                [r setBlendColorRed:1 green:1 blue:1 alpha:1];
+                [r setFragmentBytes:&tp length:sizeof(tp) atIndex:0];
+                [r setFragmentTexture:result atIndex:0];
+                [r setFragmentTexture:depth atIndex:1];
+                [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [r endEncoding];
+            }
+            [c commit];
+            [c waitUntilCompleted];
+            CHECK(c.status == MTLCommandBufferStatusCompleted, "mode %u: command buffer status %ld",
+                  mode, (long)c.status);
+        };
+
+        // Mode 1: the centre ray hits the quad at distance 5, the corner misses, the pixel of
+        // draw 1's first instance hits it at z = 20.
+        run(1, false);
+        const float centre = ResultAt(result, 32, 32);
+        CHECK(std::fabs(centre - std::exp(-5.0f / 50.0f)) < 0.01f, "mode 1 centre %g", centre);
+        CHECK(ResultAt(result, 0, 0) < 0.0f, "mode 1 corner %g, want a miss", ResultAt(result, 0, 0));
+        // Pixel 45, row 31: the ray reaches z = 20 at x 5.63, y 0.16, inside draw 1's triangle.
+        const float side = ResultAt(result, 45, 31);
+        CHECK(side > 0.0f && std::fabs(side - std::exp(-20.78f / 50.0f)) < 0.01f, "mode 1 side %g",
+              side);
+
+        // Mode 2: the plane at z = 10 is shadowed by the quad in the centre, lit at the corner.
+        run(2, true);
+        CHECK(ResultAt(result, 32, 32) == 0.0f, "mode 2 centre %g, want shadowed",
+              ResultAt(result, 32, 32));
+        CHECK(ResultAt(result, 2, 2) == 1.0f, "mode 2 corner %g, want lit", ResultAt(result, 2, 2));
+        u8 px[4];
+        [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
+        CHECK(std::abs(int(px[0]) - 89) <= 1 && px[3] == 255, "composite centre %u alpha %u, want 89 255",
+              px[0], px[3]);
+        [color getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 255, "composite corner %u, want 255", px[0]);
+
+        // World space (the renderer's default): the soup gathered through a camera-to-world
+        // transform, identity instances, rays moved by the same transform: the same shadow.
+        {
+            const auto to_world = Rigid({0.6f, 0.8f, 0.0f}, 0.7f, {12.0f, -4.0f, 250.0f});
+            do_gather(to_world);
+            const float* ws = static_cast<const float*>(soup.contents);
+            const auto moved = Apply(to_world, {quad[0][0], quad[0][1], quad[0][2]});
+            CHECK(std::fabs(ws[0] - moved[0]) < 1e-3f && std::fabs(ws[1] - moved[1]) < 1e-3f &&
+                      std::fabs(ws[2] - moved[2]) < 1e-3f,
+                  "world gather %g %g %g, want %g %g %g", ws[0], ws[1], ws[2], moved[0], moved[1],
+                  moved[2]);
+            run(2, false, Identity3x4(), 0.0f, 1, to_world);
+            CHECK(ResultAt(result, 32, 32) == 0.0f, "world mode 2 centre %g, want shadowed",
+                  ResultAt(result, 32, 32));
+            CHECK(ResultAt(result, 2, 2) == 1.0f, "world mode 2 corner %g, want lit",
+                  ResultAt(result, 2, 2));
+            run(1, false, Identity3x4(), 0.0f, 1, to_world);
+            const float wc = ResultAt(result, 32, 32);
+            CHECK(std::fabs(wc - std::exp(-5.0f / 50.0f)) < 0.01f, "world mode 1 centre %g", wc);
+            do_gather(Identity3x4());
+        }
+
+        // Mode 3 (moon shadow): with no disc it is the hard shadow; with a wide disc and 8 rays
+        // the shadow's edge gets a penumbra (values between 0 and 1), the centre stays dark and
+        // the corner lit. The mask pass writes blue only.
+        run(3, false, Identity3x4(), 0.0f, 4);
+        CHECK(ResultAt(result, 32, 32) == 0.0f && ResultAt(result, 2, 2) == 1.0f,
+              "mode 3 without disc: centre %g corner %g", ResultAt(result, 32, 32),
+              ResultAt(result, 2, 2));
+        run(3, true, Identity3x4(), std::tan(4.0f * 3.14159265f / 180.0f), 8);
+        CHECK(ResultAt(result, 32, 32) == 0.0f, "mode 3 centre %g, want shadowed",
+              ResultAt(result, 32, 32));
+        CHECK(ResultAt(result, 2, 2) == 1.0f, "mode 3 corner %g, want lit", ResultAt(result, 2, 2));
+        u32 partial = 0;
+        for (u32 x = 0; x < W; ++x) {
+            const float v = ResultAt(result, x, 32);
+            partial += v > 0.0f && v < 1.0f ? 1 : 0;
+        }
+        CHECK(partial >= 2, "mode 3: %u penumbra pixels on the centre row, want some", partial);
+        [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(32, 32, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 10 && px[1] == 20 && px[2] == 0 && px[3] == 40,
+              "mask centre %u %u %u %u, want 10 20 0 40", px[0], px[1], px[2], px[3]);
+        [mask getBytes:px bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
+        CHECK(px[0] == 10 && px[2] == 255 && px[3] == 40, "mask corner %u %u %u %u, want 10 20 255 40",
+              px[0], px[1], px[2], px[3]);
+
+        // A cached BLAS seen from a camera 5 units further back: the TLAS instance moves it.
+        run(1, false, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5});
+        const float moved = ResultAt(result, 32, 32);
+        CHECK(std::fabs(moved - std::exp(-10.0f / 50.0f)) < 0.01f, "instance-moved centre %g, want %g",
+              moved, std::exp(-10.0f / 50.0f));
+        // Refit in place (skinned draws): a refittable BLAS, the soup's quad moved to z = 8.
+        {
+            desc.usage = MTLAccelerationStructureUsagePreferFastBuild |
+                         MTLAccelerationStructureUsageRefit;
+            const MTLAccelerationStructureSizes rs = [dev accelerationStructureSizesWithDescriptor:desc];
+            id<MTLAccelerationStructure> refittable =
+                [dev newAccelerationStructureWithSize:rs.accelerationStructureSize];
+            id<MTLBuffer> rscratch =
+                [dev newBufferWithLength:std::max<u64>(std::max<u64>(rs.buildScratchBufferSize,
+                                                                     rs.refitScratchBufferSize), 16)
+                                 options:MTLResourceStorageModePrivate];
+            id<MTLCommandBuffer> c = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:refittable descriptor:desc scratchBuffer:rscratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            float* v = static_cast<float*>(soup.contents);
+            for (u32 t = 0; t < 2; ++t) {
+                for (u32 k = 0; k < 3; ++k) {
+                    v[t * 9 + k * 3 + 2] = 8.0f;
+                }
+            }
+            c = [queue commandBuffer];
+            a = [c accelerationStructureCommandEncoder];
+            [a refitAccelerationStructure:refittable descriptor:desc destination:nil
+                            scratchBuffer:rscratch scratchBufferOffset:0];
+            [a endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            CHECK(c.status == MTLCommandBufferStatusCompleted, "refit status %ld", (long)c.status);
+            // The refit result, traced through a TLAS.
+            Tlas tlas = MakeTlas(dev, refittable, InstanceTransform(Identity3x4(), Identity3x4()));
+            TraceParams tp{};
+            tp.proj = {xs, ys, zs, zo};
+            tp.light = {0.0f, 0.0f, -1.0f, 500.0f};
+            tp.size = {float(W), float(H)};
+            tp.trace_size = {W, H};
+            tp.mode = 1;
+            tp.scale = 1;
+            tp.range = 50.0f;
+            c = [queue commandBuffer];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+            [t useResource:refittable usage:MTLResourceUsageRead];
+            [t setComputePipelineState:trace];
+            [t setBytes:&tp length:sizeof(tp) atIndex:0];
+            [t setAccelerationStructure:tlas.as atBufferIndex:1];
+            [t setTexture:depth atIndex:0];
+            [t setTexture:result atIndex:1];
+            [t dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            const float refit_centre = ResultAt(result, 32, 32);
+            CHECK(std::fabs(refit_centre - std::exp(-8.0f / 50.0f)) < 0.01f,
+                  "refit centre %g, want %g", refit_centre, std::exp(-8.0f / 50.0f));
+            desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+        }
+        // The renderer samples GPU timestamps at the start and end of its gather, build and trace
+        // encoders (pass descriptors' sample buffer attachments): the build encoder's must work.
+        if ([dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            id<MTLCounterSet> set = nil;
+            for (id<MTLCounterSet> c in dev.counterSets) {
+                if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                    set = c;
+                }
+            }
+            MTLCounterSampleBufferDescriptor* sd = [MTLCounterSampleBufferDescriptor new];
+            sd.counterSet = set;
+            sd.storageMode = MTLStorageModeShared;
+            sd.sampleCount = 256;
+            id<MTLCounterSampleBuffer> sb = set ? [dev newCounterSampleBufferWithDescriptor:sd
+                                                                                      error:nil]
+                                                : nil;
+            CHECK(sb != nil, "timestamp sample buffer");
+            if (sb) {
+                id<MTLCommandBuffer> c = [queue commandBuffer];
+                MTLAccelerationStructurePassDescriptor* apd =
+                    [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+                apd.sampleBufferAttachments[0].sampleBuffer = sb;
+                apd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2;
+                apd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 3;
+                id<MTLAccelerationStructureCommandEncoder> a =
+                    [c accelerationStructureCommandEncoderWithDescriptor:apd];
+                [a buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch
+                          scratchBufferOffset:0];
+                [a endEncoding];
+                MTLComputePassDescriptor* cpd = [MTLComputePassDescriptor computePassDescriptor];
+                cpd.sampleBufferAttachments[0].sampleBuffer = sb;
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 4;
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 5;
+                id<MTLComputeCommandEncoder> e = [c computeCommandEncoderWithDescriptor:cpd];
+                [e setComputePipelineState:sync];
+                [e setBuffer:soup offset:0 atIndex:0];
+                [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [e endEncoding];
+                [c commit];
+                [c waitUntilCompleted];
+                NSData* data = [sb resolveCounterRange:NSMakeRange(2, 4)];
+                const auto* ts = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                CHECK(data && ts[0].timestamp && ts[1].timestamp >= ts[0].timestamp &&
+                          ts[3].timestamp >= ts[2].timestamp,
+                      "build/compute timestamps");
+            }
+        }
+        if (bench) {
+            for (u32 n : {500000u, 1u << 20, 2u << 20, 4u << 20}) {
+                Bench(dev, queue, trace, n);
+            }
+        }
+    }
+    if (failures) {
+        std::printf("rt-metal-test: %d failures\n", failures);
+        return 1;
+    }
+    std::printf("rt-metal-test: OK\n");
+    return 0;
+}

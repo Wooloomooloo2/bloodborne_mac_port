@@ -1,0 +1,2087 @@
+// SPDX-FileCopyrightText: Copyright 2026 Mark Hall
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport SPIKE: hardware ray tracing in the native Metal renderer (mtl_ray_tracing.h,
+// docs/spikes/RT_METAL_SPIKE.md). Adapted from Joao vitor alves' Vulkan path tracer for the
+// Windows port (GPL-2.0, github.com/Joaovitor404silva/bloodborne-pc-path-tracing): the gather
+// maths (rt/rt_geometry.h GatherTriangle, host_shaders/rt_gather.comp), the BLAS cache design
+// (rt/rt_blas_cache.h: draws keyed by object motion's identity, BLAS kept in the view space of
+// the frame that built it, TLAS instance transform view_now * inverse(view_built), eviction of
+// unused entries) and the light data (rt_lights.h: cbLight's 288-byte LightSetParam sets, float4
+// [0] the world-space light direction; the shadowed directional draw's screen-space mask). The
+// Metal plumbing, refits, capture on demand and the budget here are our own.
+
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "bbport_settings.h"
+#include "shader_recompiler/runtime_info.h"
+#include "video_core/renderer_metal/mtl_counters.h"
+#include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_device_impl.h"
+#include "video_core/renderer_metal/mtl_encoder.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
+#include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+
+namespace Vulkan {
+
+using namespace RtSpike;
+
+namespace {
+
+std::atomic<bool> g_active{false};
+std::atomic<RayTracing*> g_instance{nullptr};
+std::atomic<bool> g_capture_all{false};
+std::atomic<bool> g_shadows{false};
+std::atomic<u32> g_off{0};
+std::atomic<bool> g_positions_only{false};
+std::atomic<bool> g_per_draw{false};
+std::atomic<u32> g_variant_events[3]{}; ///< RayTracing::VariantEvent counts since the last frame
+/// Draw identities (WantsVariant) whose positions the ray tracer wants this frame, published at
+/// each frame start; pipeline selection reads it on any thread.
+std::mutex g_variants_mutex;
+std::shared_ptr<const std::unordered_set<u64>> g_variants;
+
+u64 VariantId(u64 vs, u64 index_base, u32 index_count, u32 instances) {
+    u64 h = 0;
+    const auto mix = [&](u64 v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+    mix(vs); mix(index_base); mix(index_count); mix(instances);
+    return h;
+}
+
+const char* Env(const char* name) {
+    const char* value = std::getenv(name);
+    return value && value[0] ? value : nullptr;
+}
+bool EnvOn(const char* name) {
+    const char* value = Env(name);
+    return value && value[0] == '1';
+}
+bool EnvOff(const char* name) {
+    const char* value = Env(name);
+    return value && value[0] == '0';
+}
+u32 EnvU32(const char* name, u32 fallback) {
+    const char* value = Env(name);
+    return value ? u32(std::strtoul(value, nullptr, 0)) : fallback;
+}
+float EnvFloat(const char* name, float fallback) {
+    const char* value = Env(name);
+    return value ? std::strtof(value, nullptr) : fallback;
+}
+bool EnvVec3(const char* name, std::array<float, 3>& out) {
+    const char* value = Env(name);
+    float x, y, z;
+    if (!value || std::sscanf(value, "%f,%f,%f", &x, &y, &z) != 3) {
+        return false;
+    }
+    out = {x, y, z};
+    return true;
+}
+std::array<float, 3> Normalize(std::array<float, 3> v) {
+    const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!(len > 0.0f)) {
+        return {0.0f, 1.0f, 0.0f};
+    }
+    return {v[0] / len, v[1] / len, v[2] / len};
+}
+/// World direction -> view direction (the rotation rows of the 3x4 world -> view matrix).
+std::array<float, 3> RotateToView(const std::array<float, 12>& view, const std::array<float, 3>& d) {
+    return Normalize({view[0] * d[0] + view[1] * d[1] + view[2] * d[2],
+                      view[4] * d[0] + view[5] * d[1] + view[6] * d[2],
+                      view[8] * d[0] + view[9] * d[1] + view[10] * d[2]});
+}
+u64 Align(u64 value, u64 alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+bool IsDepthFormat(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatDepth32Float_Stencil8:
+        return true;
+    default:
+        return false;
+    }
+}
+/// A colour format with a blue channel (the mask's .z).
+bool HasBlue(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10A2Unorm:
+    case MTLPixelFormatRG11B10Float:
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRGBA32Float:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Object motion's draw identity plus the occurrence of that identity in the frame.
+struct DrawKey {
+    Motion::Draw draw;
+    u32 occurrence{};
+    bool operator==(const DrawKey&) const = default;
+};
+struct DrawKeyHash {
+    size_t operator()(const DrawKey& key) const {
+        u64 h = 0;
+        const auto mix = [&](u64 v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        const auto& d = key.draw;
+        mix(d.shader); mix(d.geometry); mix(d.indices); mix(d.topology);
+        mix(d.index_count); mix(d.instances); mix(d.first_instance);
+        mix(d.vertices.first); mix(d.vertices.count); mix(key.occurrence);
+        return size_t(h);
+    }
+};
+
+MTLPrimitiveAccelerationStructureDescriptor* BlasDescriptor(id<MTLBuffer> soup, u64 offset,
+                                                            u32 tris, bool refittable) {
+    MTLAccelerationStructureTriangleGeometryDescriptor* geometry =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = soup;
+    geometry.vertexBufferOffset = offset;
+    geometry.vertexStride = 12;
+    geometry.vertexFormat = MTLAttributeFormatFloat3;
+    geometry.triangleCount = tris;
+    geometry.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ geometry ];
+    desc.usage = MTLAccelerationStructureUsagePreferFastBuild |
+                 (refittable ? MTLAccelerationStructureUsageRefit : 0);
+    return desc;
+}
+
+} // namespace
+
+struct RayTracing::Impl {
+    static constexpr u32 DrawSlots = 8;
+    static constexpr u32 MaxDraws = 32768;     ///< gathered (built/refit) draws per frame
+    static constexpr u32 MaxInstances = 8192;  ///< TLAS instances per frame
+    static constexpr u32 TimingSlots = 40;
+    static constexpr u32 Stages = 3;           ///< BLAS, TLAS, first trace: start and end each
+    static constexpr u32 SamplesPerFrame = Stages * 2;
+    static constexpr u64 RetireFrames = DrawSlots + 2;
+
+    id<MTLDevice> dev;
+    id<MTLLibrary> library;
+    id<MTLComputePipelineState> gather_pso, trace_pso;
+    struct Composite {
+        id<MTLRenderPipelineState> over, multiply, mask_replace, mask_min;
+    };
+    std::unordered_map<u64, Composite> composites; ///< by colour pixel format
+    id<MTLBuffer> soup, scratch, records, instances, tlas_scratch;
+    id<MTLAccelerationStructure> tlas;
+    id<MTLFence> fence;
+    struct Target {
+        id<MTLTexture> texture;
+        u32 width = 0, height = 0;
+    };
+    Target debug_result, shadow_result;
+    RtDraw* records_mapped = nullptr;
+    MTLAccelerationStructureInstanceDescriptor* instances_mapped = nullptr;
+
+    // Settings.
+    u32 capacity = 0, mode = 2, scale = 1, capture = 2, capture_every = 0, stages = 7;
+    u32 build_budget = 0, refit_budget = 0, refresh = 0, evict_frames = 120;
+    u32 other_every = 4;      ///< BB_RT_FOLIAGE_EVERY: refit cadence of non-character draws
+    // Character classification (BB_RT_CLASSIFY): a single-instance skeleton draw is a character
+    // only while its model position moves (trees sway in place: wind animates their bones).
+    bool classify = true;
+    float char_eps = 0.01f;   ///< BB_RT_CHAR_EPS: model translation change that counts as moving
+    u32 char_hold = 90;       ///< BB_RT_CHAR_HOLD: frames a draw stays a character after moving
+    std::unordered_set<u32> force_foliage, force_character; ///< BB_RT_FOLIAGE_VS / _CHARACTER_VS
+    struct Track {
+        std::array<float, 3> a{}, b{}; ///< model translation as read, and through inv_view
+        u64 seen = 0, moved_frame = 0;
+        float delta = 0.0f;            ///< last per-frame change in the chosen space
+    };
+    std::unordered_map<DrawKey, Track, DrawKeyHash> tracks;
+    std::array<float, 12> cam_cur{}, cam_prev{};
+    u64 cam_frame = ~0ull;
+    bool cam_moved = false;
+    u64 votes_raw = 0, votes_view = 0; ///< static-looking draws per space while the camera moved
+    bool per_draw = false;            ///< BB_RT_PERDRAW (default on with positions-only)
+    // Time budget (BB_RT_BUDGET_MS) across builds and refits: cost = k * (built tris * weight +
+    // refit tris), k learned from the BLAS timestamps of earlier frames.
+    double budget_ms = 1.0, build_weight = 6.5, k_ms = 1.4e-6, ns_per_tick = 1.0;
+    // Per-frame CSV (BB_RT_CSV).
+    struct FrameCounters {
+        double built_tris = 0, refit_tris = 0, char_refit_tris = 0, builds = 0, refits = 0,
+               misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
+               load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
+               oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
+               too_large = 0, missing_tris = 0, blend = 0;
+    } fc;
+    struct Row {
+        u64 frame = 0;
+        double unix_ms = 0;
+        FrameCounters c;
+        u32 events[3]{};
+        float gpu[3]{-1.0f, -1.0f, -1.0f};
+        bool waiting = false;
+    };
+    std::deque<Row> rows;
+    FILE* csv = nullptr;
+    std::shared_ptr<const std::unordered_set<u64>> prev_variants;
+    void WriteRows(bool all) {
+        while (!rows.empty() && (all || !rows.front().waiting || frame - rows.front().frame > 120)) {
+            const Row& r = rows.front();
+            if (csv) {
+                const auto& c = r.c;
+                std::fprintf(csv,
+                             "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f\n",
+                             (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
+                             c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
+                             c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
+                             c.load_frame, c.instances, c.want, c.switches, r.events[0],
+                             r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
+                             c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
+                             c.too_large, c.missing_tris, c.blend);
+            }
+            rows.pop_front();
+        }
+        if (csv && frame % 60 == 0) {
+            std::fflush(csv);
+        }
+    }
+    bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
+    u64 scratch_bytes = 0, pool_cap = 0;
+    float range = 50.0f, bias = 0.02f, max_dist = 150.0f, flip_y = 1.0f;
+    /// BB_RT_SPACE: BLASes in world space (default; every instance has the identity transform
+    /// and rays move to world space) or the view space of the frame that built them ("view").
+    bool world = true;
+    u32 oversize_every = 8;  ///< BB_RT_OVERSIZE_EVERY: one build over the budget per N frames
+    u64 last_oversize = 0;
+    // While the cache fills (more than fill_misses misses last frame): fill_ms instead of
+    // budget_ms; an oversized build may cost up to oversize_ms.
+    double fill_ms = 4.0, oversize_ms = 6.0;
+    u32 fill_misses = 8;
+    double prev_misses = 0;
+    // Fade toward the game's own mask while geometry is missing (BB_RT_MISS_TRIS: missing
+    // triangles at which the traced shadow is fully faded out), so nothing pops in.
+    double miss_tris = 300000.0, blend = 0.0;
+    float ray_far = 400.0f, ray_per_depth = 1.0f; ///< BB_RT_SHADOW_RAY_FAR / _PER_DEPTH
+    bool key_by_place = false; ///< BB_RT_KEY=place: static draws keyed by model translation
+    // Miss reasons.
+    std::unordered_map<DrawKey, u64, DrawKeyHash> seen;      ///< last frame each key was drawn
+    std::unordered_set<DrawKey, DrawKeyHash> evicted_keys;
+    std::unordered_map<u64, u32> cached_base;                ///< cache entries per draw (no place)
+    static u64 BaseHash(const DrawKey& key) { return DrawKeyHash{}(DrawKey{key.draw, 0}); }
+    std::array<float, 3> light{};
+    bool light_world = false, light_env = false;
+    // Moon shadow (BB_RT_SHADOWS).
+    bool shadows_env = false, shadow_min = false, use_game_light = true, negate_light = false,
+         log_light = false;
+    u32 rays = 2, light_set = 0, light_ps = 0xd92266b9u, scale_shadow = 1;
+    s32 mask_override = -1;
+    float cone = 0.0f, depth_tol = 0.02f, strength = 1.0f;
+    std::unordered_set<u64> logged_light;
+    std::array<float, 3> game_light{}; ///< world direction toward the moon (cbLight set)
+    u64 game_light_frame = 0;
+    bool mask_warned = false, mask_logged = false, shadows_logged = false;
+
+    // The cache.
+    struct Entry {
+        id<MTLAccelerationStructure> blas;
+        std::array<float, 12> inv_view_built{}; ///< view to world of the frame that built it
+        u64 palette = 0;
+        u64 last_used = 0, built_frame = 0;
+        u64 bytes = 0, refit_scratch = 0;
+        u32 tris = 0;
+        bool refittable = false;
+    };
+    std::unordered_map<DrawKey, Entry, DrawKeyHash> cache;
+    u64 pool_bytes = 0;
+    std::vector<std::pair<u64, id<MTLAccelerationStructure>>> retired;
+
+    // This frame's draws (decided at Build).
+    struct FrameDraw {
+        DrawKey key;
+        RtDraw record; ///< tri_base filled when gathered
+        u32 tris = 0;  ///< per draw (all instances)
+        s32 base_vertex = 0;
+        void* index_buffer = nullptr;
+        bool skinned = false, has_positions = false;
+        u64 palette = 0;
+        u64 vs = 0; ///< vertex shader hash (refit log)
+        u64 variant_id = 0;    ///< WantsVariant identity
+        u32 bones = 0;
+        float delta = -1.0f;   ///< model translation change (classified draws), -1: unknown
+        bool character = false, changing = false;
+    };
+    /// Characters (a character-size skeleton, one instance) refit every frame; other changing
+    /// draws (wind-animated foliage, small palettes, instanced skinning) every other_every frames,
+    /// spread over the frames by their key.
+    bool RefitDue(const DrawKey& key, bool character, u64 f) const {
+        if (character || other_every <= 1) {
+            return true;
+        }
+        return (f + (DrawKeyHash{}(key) >> 7)) % other_every == 0;
+    }
+    bool RefitDue(const DrawKey& key, bool character) const {
+        return RefitDue(key, character, frame);
+    }
+    /// Character or foliage (see classify); updates the draw's track.
+    bool Classify(const DrawKey& key, u32 vs, const float* model, const float* inv_view,
+                  float& delta) {
+        delta = -1.0f;
+        if (force_foliage.contains(vs)) {
+            return false;
+        }
+        if (!classify || force_character.contains(vs) || !model) {
+            return true;
+        }
+        const std::array<float, 3> a{model[3], model[7], model[11]};
+        std::array<float, 3> b = a;
+        if (inv_view) {
+            const float* m = inv_view;
+            for (int r = 0; r < 3; ++r) {
+                b[r] = m[r * 4] * a[0] + m[r * 4 + 1] * a[1] + m[r * 4 + 2] * a[2] + m[r * 4 + 3];
+            }
+        }
+        auto [it, fresh] = tracks.try_emplace(key);
+        Track& t = it->second;
+        if (fresh || t.seen + 1 != frame) {
+            if (fresh) {
+                t.moved_frame = frame; // a character until it has held still
+            }
+        } else {
+            const auto dist = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+                const float dx = x[0] - y[0], dy = x[1] - y[1], dz = x[2] - y[2];
+                return std::sqrt(dx * dx + dy * dy + dz * dz);
+            };
+            const float da = dist(a, t.a), db = dist(b, t.b);
+            if (cam_moved && inv_view) {
+                votes_raw += da < char_eps ? 1 : 0;
+                votes_view += db < char_eps ? 1 : 0;
+                if (votes_raw + votes_view > (1u << 20)) {
+                    votes_raw >>= 1;
+                    votes_view >>= 1;
+                }
+            }
+            t.delta = votes_view > votes_raw ? db : da;
+            if (t.delta > char_eps) {
+                t.moved_frame = frame;
+            }
+            delta = t.delta;
+        }
+        t.a = a;
+        t.b = b;
+        t.seen = frame;
+        return frame - t.moved_frame <= char_hold;
+    }
+    std::vector<std::pair<u32, const FrameDraw*>> refit_log;
+    std::vector<FrameDraw> draws;
+    std::unordered_map<DrawKey, u32, DrawKeyHash> occurrences;
+    std::vector<void*> gbuffer_targets;
+    std::array<float, 4> build_proj{};
+    u64 frame = 0;
+    u32 slot = 0;
+    u32 skipped_topology = 0;
+    bool built = false, light_done = false, need_capture = false, capture_frame = false;
+    bool traced_debug = false;
+
+    // Per draw slot (the GPU reads it until its tick): gathered records, build jobs, instances.
+    struct Job {
+        id<MTLAccelerationStructure> target;
+        MTLPrimitiveAccelerationStructureDescriptor* desc;
+        u64 scratch_offset = 0;
+        bool refit = false;
+    };
+    struct Slot {
+        u64 tick = 0;
+        std::vector<Job> jobs;
+        std::vector<void*> handles;
+        NSMutableArray<id<MTLAccelerationStructure>>* instanced;
+        u32 gather_draws = 0, gather_tris = 0, instance_count = 0;
+    };
+    std::array<Slot, DrawSlots> slots;
+
+    // Timing: per frame up to six timestamps; each sampled command buffer's completion counts.
+    std::unique_ptr<Metal::TimestampBuffer> timestamps;
+    struct TimingSlot {
+        std::atomic<u32> done{0};
+        u32 expected = 0;
+        bool pending = false;
+        bool stage[Stages]{};
+        u64 frame = 0;
+        double units = 0; ///< budget cost units of the frame's builds and refits
+    };
+    std::array<TimingSlot, TimingSlots> timing;
+    u32 timing_next = 0;
+    TimingSlot* frame_timing = nullptr; ///< this frame's, null: not timed
+    u32 frame_timing_index = 0;
+
+    // Per-frame statistics, accumulated since the last log line.
+    struct Stats {
+        double draws = 0, instances = 0, instance_tris = 0, skipped = 0, deferred = 0, hits = 0,
+               misses = 0, stale = 0, nopos = 0, built_tris = 0, builds = 0, refit_tris = 0,
+               refits = 0, refreshed = 0, evicted = 0, failed = 0, positions = 0, captures = 0,
+               shadow_frames = 0, game_light = 0, refit_char_tris = 0, refit_other_tris = 0,
+               staggered = 0, characters = 0, foliage = 0, variant_ids = 0;
+    } stats;
+    u64 acc_frames = 0, acc_timed = 0;
+    double acc_ticks[Stages]{};
+    u64 empty_frames = 0;
+    std::chrono::steady_clock::time_point last_log{};
+    u64 corr_cpu = 0, corr_gpu = 0;
+    bool composite_warned = false, camera_checked = false;
+
+    void Retire(id<MTLAccelerationStructure> blas) {
+        if (blas) {
+            retired.emplace_back(frame, blas);
+        }
+    }
+    void Evict(std::unordered_map<DrawKey, Entry, DrawKeyHash>::iterator it) {
+        pool_bytes -= it->second.bytes;
+        Retire(it->second.blas);
+        evicted_keys.insert(it->first);
+        if (auto b = cached_base.find(BaseHash(it->first)); b != cached_base.end() && --b->second == 0) {
+            cached_base.erase(b);
+        }
+        cache.erase(it);
+        stats.evicted += 1;
+    }
+    /// Frees pool space for `bytes` by evicting the least recently used entries not used this
+    /// frame. False when that is not enough.
+    bool MakeRoom(u64 bytes) {
+        while (pool_bytes + bytes > pool_cap) {
+            auto oldest = cache.end();
+            for (auto it = cache.begin(); it != cache.end(); ++it) {
+                if (it->second.last_used < frame &&
+                    (oldest == cache.end() || it->second.last_used < oldest->second.last_used)) {
+                    oldest = it;
+                }
+            }
+            if (oldest == cache.end()) {
+                return false;
+            }
+            Evict(oldest);
+        }
+        return true;
+    }
+    const Composite& CompositePipelines(MTLPixelFormat format);
+    id<MTLTexture> EnsureTarget(Target& t, u32 w, u32 h, const char* label, Scheduler& scheduler);
+    /// The light toward which shadows are traced, in this frame's view space: the game's moon
+    /// when a directional light draw gave it lately, else BB_RT_LIGHT_DIR / BB_RT_LIGHT_WORLD.
+    std::array<float, 3> ViewLight(const std::array<float, 12>& view) const {
+        if (use_game_light && game_light_frame && game_light_frame + 2 >= frame) {
+            return RotateToView(view, game_light);
+        }
+        return light_world ? RotateToView(view, light) : light;
+    }
+};
+
+const RayTracing::Impl::Composite& RayTracing::Impl::CompositePipelines(MTLPixelFormat format) {
+    auto it = composites.find(u64(format));
+    if (it != composites.end()) {
+        return it->second;
+    }
+    Composite c{};
+    for (int m = 0; m < 4; ++m) {
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [library newFunctionWithName:@"rt_fs_vertex"];
+        d.fragmentFunction = [library newFunctionWithName:m < 2 ? @"rt_composite" : @"rt_mask"];
+        MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+        a.pixelFormat = format;
+        a.blendingEnabled = YES;
+        a.rgbBlendOperation = MTLBlendOperationAdd;
+        a.alphaBlendOperation = MTLBlendOperationAdd;
+        a.sourceAlphaBlendFactor = MTLBlendFactorZero;
+        a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        if (m < 2) {
+            // RGB only: the scene colour's alpha carries data for the post.
+            a.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+            if (m == 0) { // over: src * a + dst * (1 - a)
+                a.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            } else { // multiply: dst * src
+                a.sourceRGBBlendFactor = MTLBlendFactorZero;
+                a.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+            }
+        } else {
+            // The mask's blue channel (.z, cascade shadow) only; .x SSAO and .w stay.
+            a.writeMask = MTLColorWriteMaskBlue;
+            if (m == 2) { // replace, by the blend colour (strength): src * k + dst * (1 - k)
+                a.sourceRGBBlendFactor = MTLBlendFactorBlendColor;
+                a.destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
+            } else { // min(game cascade, traced)
+                a.rgbBlendOperation = MTLBlendOperationMin;
+                a.sourceRGBBlendFactor = MTLBlendFactorOne;
+                a.destinationRGBBlendFactor = MTLBlendFactorOne;
+            }
+        }
+        NSError* error = nil;
+        id<MTLRenderPipelineState> state = [dev newRenderPipelineStateWithDescriptor:d error:&error];
+        if (!state) {
+            std::printf("Ray tracing: composite pipeline %d for format %lu: %s\n", m,
+                        (unsigned long)format, error ? error.localizedDescription.UTF8String : "?");
+        }
+        (m == 0 ? c.over : m == 1 ? c.multiply : m == 2 ? c.mask_replace : c.mask_min) = state;
+    }
+    return composites.emplace(u64(format), c).first->second;
+}
+
+id<MTLTexture> RayTracing::Impl::EnsureTarget(Target& t, u32 w, u32 h, const char* label,
+                                              Scheduler& scheduler) {
+    if (t.texture && t.width == w && t.height == h) {
+        return t.texture;
+    }
+    if (t.texture) {
+        scheduler.Finish(); // the old texture may be in flight (unretained references)
+    }
+    MTLTextureDescriptor* d =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                           width:w
+                                                          height:h
+                                                       mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    t.texture = [dev newTextureWithDescriptor:d];
+    t.texture.label = @(label);
+    t.width = w;
+    t.height = h;
+    std::printf("Ray tracing: %s target %ux%u\n", label, w, h);
+    return t.texture;
+}
+
+bool RayTracing::Active() noexcept {
+    return g_active.load(std::memory_order_relaxed);
+}
+
+RayTracing* RayTracing::Instance() noexcept {
+    return g_active.load(std::memory_order_relaxed) ? g_instance.load(std::memory_order_relaxed)
+                                                    : nullptr;
+}
+
+bool RayTracing::Off(u32 bits) noexcept {
+    return (g_off.load(std::memory_order_relaxed) & bits) != 0;
+}
+
+bool RayTracing::PositionsOnly() noexcept {
+    return g_active.load(std::memory_order_relaxed) &&
+           g_positions_only.load(std::memory_order_relaxed);
+}
+
+bool RayTracing::PerDrawVariants() noexcept {
+    return g_active.load(std::memory_order_relaxed) && g_per_draw.load(std::memory_order_relaxed);
+}
+
+bool RayTracing::WantsVariant(u64 vs, u64 index_base, u32 index_count, u32 instances) {
+    if (g_capture_all.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    std::shared_ptr<const std::unordered_set<u64>> set;
+    {
+        std::scoped_lock lock{g_variants_mutex};
+        set = g_variants;
+    }
+    return set && set->contains(VariantId(vs, index_base, index_count, instances));
+}
+
+bool RayTracing::CaptureAll() noexcept {
+    return g_active.load(std::memory_order_relaxed) &&
+           g_capture_all.load(std::memory_order_relaxed);
+}
+
+void RayTracing::ToggleShadows() noexcept {
+    g_shadows.store(!g_shadows.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+void RayTracing::SetShadows(bool on) noexcept {
+    g_shadows.store(on, std::memory_order_relaxed);
+}
+
+bool RayTracing::ShadowsOn() noexcept {
+    return g_shadows.load(std::memory_order_relaxed);
+}
+
+static bool DefaultCapacities() {
+    const char* cap = Env("BB_RT_CAP");
+    return cap && std::strcmp(cap, "default") == 0;
+}
+
+u32 RayTracing::PositionsPerFrame(u32 normal) {
+    return Active() && !DefaultCapacities() ? std::max(normal, EnvU32("BB_RT_POSITIONS", 8u << 20))
+                                            : normal;
+}
+
+u32 RayTracing::ParamsPerFrame(u32 normal) {
+    return Active() && !DefaultCapacities() ? std::max(normal, 32768u) : normal;
+}
+
+RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
+    : device{device_}, scheduler{scheduler_} {
+    if (!EnvOn("BB_RT")) {
+        return;
+    }
+    impl = std::make_unique<Impl>();
+    Impl& s = *impl;
+    s.dev = device.GetImpl().device;
+    if (![s.dev supportsRaytracing]) {
+        std::printf("Ray tracing: off (%s has no Metal ray tracing)\n", device.Name().c_str());
+        impl.reset();
+        return;
+    }
+    const bool apple9 = [s.dev supportsFamily:MTLGPUFamilyApple9];
+    if (!apple9 && !EnvOn("BB_RT_FORCE")) {
+        std::printf("Ray tracing: off (%s is not an Apple9 GPU: hardware ray tracing needs M3 or "
+                    "newer; BB_RT_FORCE=1 runs it anyway)\n",
+                    device.Name().c_str());
+        impl.reset();
+        return;
+    }
+
+    s.capacity = std::clamp(EnvU32("BB_RT_TRIANGLES", 4u << 20), 1024u, 64u << 20);
+    s.build_budget = EnvU32("BB_RT_BUILD_BUDGET", 250000);
+    s.refit_budget = EnvU32("BB_RT_REFIT_BUDGET", 2u << 20);
+    s.refresh = EnvU32("BB_RT_REFRESH", 0);
+    s.evict_frames = std::max(EnvU32("BB_RT_EVICT_FRAMES", 120), 2u);
+    s.scratch_bytes = u64(std::max(EnvU32("BB_RT_SCRATCH_MB", 256), 16u)) << 20;
+    s.pool_cap = u64(std::max(EnvU32("BB_RT_BLAS_MB", 1536), 64u)) << 20;
+    s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
+    s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
+    s.classify = !EnvOff("BB_RT_CLASSIFY");
+    s.budget_ms = std::max(0.0f, EnvFloat("BB_RT_BUDGET_MS", 1.0f));
+    s.build_weight = std::max(0.1f, EnvFloat("BB_RT_BUILD_WEIGHT", 6.5f));
+    if (const char* path = Env("BB_RT_CSV")) {
+        s.csv = std::fopen(path, "w");
+        if (s.csv) {
+            std::fprintf(s.csv,
+                         "rt_frame,unix_ms,blas_ms,tlas_ms,trace_ms,built_tris,refit_tris,"
+                         "char_refit_tris,builds,refits,misses,deferred,nopos,staggered,stale,"
+                         "over_budget,load_frame,instances,want,switches,variant_compiles,"
+                         "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
+                         "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
+                         "blend\n");
+            std::printf("Ray tracing: per-frame CSV %s\n", path);
+        } else {
+            std::printf("Ray tracing: cannot write %s\n", path);
+        }
+    }
+    s.char_eps = EnvFloat("BB_RT_CHAR_EPS", 0.01f);
+    s.char_hold = EnvU32("BB_RT_CHAR_HOLD", 90);
+    const auto parse_list = [](const char* name, std::unordered_set<u32>& out) {
+        if (const char* value = Env(name)) {
+            std::string list = value;
+            size_t pos = 0;
+            while (pos < list.size()) {
+                const size_t end = std::min(list.find(',', pos), list.size());
+                const std::string item = list.substr(pos, end - pos);
+                if (!item.empty()) {
+                    out.insert(u32(std::strtoul(item.c_str(), nullptr, 16)));
+                }
+                pos = end + 1;
+            }
+        }
+    };
+    parse_list("BB_RT_FOLIAGE_VS", s.force_foliage);
+    parse_list("BB_RT_CHARACTER_VS", s.force_character);
+    s.log_refits = EnvOn("BB_RT_LOG_REFITS");
+    g_off.store(EnvU32("BB_RT_OFF", 0));
+    g_positions_only.store(!BbSettings::Get().object_motion && !EnvOn("BB_RT_VECTORS"));
+    s.capture_every = EnvU32("BB_RT_CAPTURE_EVERY", 0);
+    s.per_draw = s.capture == 2 && g_positions_only.load() && !EnvOff("BB_RT_PERDRAW");
+    g_per_draw.store(s.per_draw);
+    s.stages = EnvU32("BB_RT_STAGES", 7) & 7u;
+    s.shadows_env = EnvOn("BB_RT_SHADOWS");
+    s.mode = std::min(EnvU32("BB_RT_DEBUG", s.shadows_env ? 0 : 2), 2u);
+    s.scale = std::clamp(EnvU32("BB_RT_SCALE", 1), 1u, 4u);
+    s.scale_shadow = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 2), 1u, 4u);
+    s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
+    s.bias = EnvFloat("BB_RT_BIAS", 0.02f);
+    s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
+    s.world = !(Env("BB_RT_SPACE") && std::strcmp(Env("BB_RT_SPACE"), "view") == 0);
+    s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
+    s.fill_ms = std::max(0.0f, EnvFloat("BB_RT_FILL_MS", 4.0f));
+    s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
+    s.fill_misses = EnvU32("BB_RT_FILL_MISSES", 8);
+    s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
+    s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
+    s.ray_per_depth = EnvFloat("BB_RT_SHADOW_RAY_PER_DEPTH", 1.0f);
+    s.key_by_place = Env("BB_RT_KEY") && std::strcmp(Env("BB_RT_KEY"), "place") == 0;
+    s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
+    s.rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
+    // The moon's disc: 1.5 degrees across by default (angular radius 0.75 degrees).
+    s.cone = std::tan(std::clamp(EnvFloat("BB_RT_SHADOW_DISC", 1.5f), 0.0f, 20.0f) * 0.5f *
+                      3.14159265f / 180.0f);
+    s.depth_tol = std::max(EnvFloat("BB_RT_SHADOW_DEPTH_TOL", 0.02f), 0.0f);
+    s.strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
+    s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
+    s.mask_override = Env("BB_RT_SHADOW_MASK") ? s32(EnvU32("BB_RT_SHADOW_MASK", 0)) : -1;
+    s.light_set = EnvU32("BB_RT_LIGHT_SET", 0);
+    s.light_ps = EnvU32("BB_RT_LIGHT_PS", 0xd92266b9u);
+    s.negate_light = EnvOn("BB_RT_LIGHT_NEGATE");
+    s.use_game_light = !EnvOff("BB_RT_LIGHT_GAME");
+    s.log_light = EnvOn("BB_RT_LOG_LIGHT");
+    std::array<float, 3> dir{0.25f, 0.9f, 0.35f}; // view space: above, a little right and ahead
+    if (EnvVec3("BB_RT_LIGHT_WORLD", dir)) {
+        s.light_world = s.light_env = true;
+    } else if (EnvVec3("BB_RT_LIGHT_DIR", dir)) {
+        s.light_env = true;
+    }
+    s.light = Normalize(dir);
+
+    @autoreleasepool {
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        options.mathMode = MTLMathModeSafe; // NaN/finite tests must not be folded
+        NSError* error = nil;
+        s.library = [s.dev newLibraryWithSource:@(kSource) options:options error:&error];
+        if (!s.library) {
+            std::printf("Ray tracing: off (kernels do not compile: %s)\n",
+                        error ? error.localizedDescription.UTF8String : "?");
+            impl.reset();
+            return;
+        }
+        const auto pso = [&](const char* name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> function = [s.library newFunctionWithName:@(name)];
+            NSError* e = nil;
+            id<MTLComputePipelineState> state =
+                function ? [s.dev newComputePipelineStateWithFunction:function error:&e] : nil;
+            if (!state) {
+                std::printf("Ray tracing: kernel %s: %s\n", name,
+                            e ? e.localizedDescription.UTF8String : "missing");
+            }
+            return state;
+        };
+        s.gather_pso = pso("rt_gather");
+        s.trace_pso = pso("rt_trace");
+        if (!s.gather_pso || !s.trace_pso) {
+            std::printf("Ray tracing: off (pipeline creation failed)\n");
+            impl.reset();
+            return;
+        }
+
+        const MTLResourceOptions private_tracked =
+            MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked;
+        const MTLResourceOptions shared_wc = MTLResourceStorageModeShared |
+                                             MTLResourceCPUCacheModeWriteCombined |
+                                             MTLResourceHazardTrackingModeTracked;
+        s.soup = [s.dev newBufferWithLength:u64(s.capacity) * 36 options:private_tracked];
+        s.scratch = [s.dev newBufferWithLength:s.scratch_bytes options:private_tracked];
+        s.records = [s.dev newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxDraws * sizeof(RtDraw)
+                                       options:shared_wc];
+        s.instances = [s.dev
+            newBufferWithLength:u64(Impl::DrawSlots) * Impl::MaxInstances *
+                                sizeof(MTLAccelerationStructureInstanceDescriptor)
+                        options:shared_wc];
+        s.fence = [s.dev newFence];
+        if (!s.soup || !s.scratch || !s.records || !s.instances || !s.fence) {
+            std::printf("Ray tracing: off (buffer creation failed)\n");
+            impl.reset();
+            return;
+        }
+        s.soup.label = @"RtSoup";
+        s.scratch.label = @"RtBlasScratch";
+        s.records.label = @"RtDraws";
+        s.instances.label = @"RtInstances";
+        s.records_mapped = static_cast<RtDraw*>(s.records.contents);
+        s.instances_mapped =
+            static_cast<MTLAccelerationStructureInstanceDescriptor*>(s.instances.contents);
+        for (auto& slot : s.slots) {
+            slot.instanced = [NSMutableArray array];
+        }
+
+        // The TLAS, sized once for MaxInstances, rebuilt every frame.
+        MTLInstanceAccelerationStructureDescriptor* tdesc =
+            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        tdesc.instanceCount = Impl::MaxInstances;
+        tdesc.instancedAccelerationStructures = @[];
+        tdesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+        tdesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+        const MTLAccelerationStructureSizes tsizes =
+            [s.dev accelerationStructureSizesWithDescriptor:tdesc];
+        s.tlas = [s.dev newAccelerationStructureWithSize:tsizes.accelerationStructureSize];
+        s.tlas_scratch = [s.dev newBufferWithLength:std::max<u64>(tsizes.buildScratchBufferSize, 16)
+                                            options:private_tracked];
+        if (!s.tlas || !s.tlas_scratch) {
+            std::printf("Ray tracing: off (TLAS not created)\n");
+            impl.reset();
+            return;
+        }
+        s.tlas.label = @"RtTLAS";
+
+        if (!EnvOff("BB_RT_TIMING")) {
+            s.timestamps = std::make_unique<Metal::TimestampBuffer>(
+                device, std::max<u32>(512, Impl::TimingSlots * Impl::SamplesPerFrame));
+            if (!s.timestamps->Valid() ||
+                s.timestamps->Count() < Impl::TimingSlots * Impl::SamplesPerFrame) {
+                std::printf("Ray tracing: GPU timestamps unavailable, no timings\n");
+                s.timestamps.reset();
+            }
+        }
+        Metal::TimestampBuffer::Correlate(device, s.corr_cpu, s.corr_gpu);
+        s.last_log = std::chrono::steady_clock::now();
+
+        std::printf("Ray tracing: on (%s%s; debug view %u, scale 1/%u; capture %s%s; stages %u; "
+                    "timing %s; BLAS cache: pool %llu MB, build budget %u tris/frame, refit "
+                    "budget %u, refresh %u frames, eviction after %u frames; soup %u tris "
+                    "(%.0f MB), scratch %llu MB, TLAS %u instances (%.1f MB))\n",
+                    device.Name().c_str(), apple9 ? "" : ", forced without Apple9", s.mode, s.scale,
+                    s.capture == 0   ? "every draw every frame"
+                    : s.capture == 1 ? "on demand, motion variants always"
+                                     : "on demand",
+                    s.capture_every ? " + periodic" : "", s.stages, s.timestamps ? "on" : "off",
+                    (unsigned long long)(s.pool_cap >> 20), s.build_budget, s.refit_budget,
+                    s.refresh, s.evict_frames, s.capacity, s.capacity * 36.0 / 1048576.0,
+                    (unsigned long long)(s.scratch_bytes >> 20), Impl::MaxInstances,
+                    tsizes.accelerationStructureSize / 1048576.0);
+        std::printf("Ray tracing: light %s (fallback %s %.3f,%.3f,%.3f%s), set %u%s; shadow ray "
+                    "%.0f, bias %.3f; moon shadow %s (F10 toggles; %u rays over a %.2f degree "
+                    "disc, scale 1/%u, %s strength %.2f, filter depth step %.3f)\n",
+                    s.use_game_light ? "from the game's cbLight" : "from the environment",
+                    s.light_world ? "world" : "view", s.light[0], s.light[1], s.light[2],
+                    s.light_env ? "" : ", default", s.light_set, s.negate_light ? ", negated" : "",
+                    s.max_dist, s.bias, s.shadows_env ? "on" : "off (BB_RT_SHADOWS=1)", s.rays,
+                    2.0 * std::atan(s.cone) * 180.0 / 3.14159265, s.scale_shadow,
+                    s.shadow_min ? "min," : "replace,", s.strength, s.depth_tol);
+    }
+    enabled = true;
+    g_shadows.store(s.shadows_env);
+    s.shadows_logged = s.shadows_env;
+    g_capture_all.store(s.capture < 2 && !Off(OffCaptureFrames));
+    std::printf("Ray tracing: object motion %s; pipelines %s; capacities %s; off bits 0x%x; "
+                "non-character refits every %u frames; characters %s\n",
+                PositionsOnly() ? "stores positions only (no vectors: menu object motion off)"
+                                : "with vectors",
+                s.per_draw ? "per draw (the vertex-only variant only where positions are "
+                             "wanted this frame; BB_RT_PERDRAW=0: old)"
+                           : "old (every bone-palette draw, capture frames: all)",
+                DefaultCapacities() ? "default (BB_RT_CAP=default)"
+                                    : "raised (8M positions, 32768 draws)",
+                g_off.load(), s.other_every,
+                s.classify ? "= single-instance skeletons whose model position moved (BB_RT_CLASSIFY=0: all)"
+                           : "= all single-instance skeletons");
+    if (s.budget_ms > 0.0) {
+        std::printf("Ray tracing: build/refit budget %.2f ms per frame (characters first; cost = "
+                    "k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; "
+                    "BB_RT_BUDGET_MS=0: triangle budgets; one oversized build per %u frames); "
+                    "fill budget %.1f ms while more than %u misses, oversized builds up to %.1f ms; "
+                    "acceleration structures in %s space, shadow rays %.0f units near, x%.2f of "
+                    "the view depth up to %.0f far; keys %s; fade over %.0f missing tris; motion "
+                    "variants %s\n",
+                    s.budget_ms, s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses,
+                    s.oversize_ms, s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
+                    s.ray_per_depth, s.ray_far,
+                    s.key_by_place ? "by place for static draws (BB_RT_KEY=place)" : "by order",
+                    s.miss_tris,
+                    std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
+                        ? "compiled on first want (BB_RT_WARM=0)"
+                        : "warmed in the background, used once ready");
+    }
+    g_instance.store(this);
+    g_active.store(true);
+}
+
+RayTracing::~RayTracing() {
+    if (g_instance.load() == this) {
+        g_active.store(false);
+        g_instance.store(nullptr);
+    }
+    if (impl) {
+        scheduler.Finish(); // completion handlers and recorded commands use impl
+        if (impl->csv) {
+            impl->WriteRows(true);
+            std::fclose(impl->csv);
+            impl->csv = nullptr;
+        }
+    }
+}
+
+void RayTracing::NoteVariant(VariantEvent event) noexcept {
+    g_variant_events[event].fetch_add(1, std::memory_order_relaxed);
+}
+
+void RayTracing::Disable(const char* reason) {
+    if (!enabled) {
+        return;
+    }
+    std::printf("Ray tracing: off (%s)\n", reason);
+    enabled = false;
+    g_active.store(false);
+}
+
+void RayTracing::OnFrameStart() {
+    if (!enabled) {
+        return;
+    }
+    Impl& s = *impl;
+    // The finished frame's CSV row (GPU times filled when its timestamps resolve).
+    {
+        Impl::Row row{};
+        row.frame = s.frame;
+        row.unix_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+        row.c = s.fc;
+        for (u32 k = 0; k < 3; ++k) {
+            row.events[k] = g_variant_events[k].exchange(0, std::memory_order_relaxed);
+        }
+        row.waiting = s.frame_timing != nullptr;
+        if (s.csv) {
+            s.rows.push_back(row);
+        }
+        s.fc = {};
+    }
+    // Timings of completed frames.
+    for (auto& t : s.timing) {
+        if (!t.pending || t.done.load(std::memory_order_acquire) < t.expected) {
+            continue;
+        }
+        t.pending = false;
+        if (!s.timestamps || !t.expected) {
+            continue;
+        }
+        const u32 index = u32(&t - s.timing.data());
+        std::vector<u64> samples;
+        s.timestamps->Resolve(index * Impl::SamplesPerFrame, Impl::SamplesPerFrame, samples);
+        bool ok = samples.size() >= Impl::SamplesPerFrame;
+        for (u32 k = 0; k < Impl::Stages && ok; ++k) {
+            if (t.stage[k]) {
+                ok = samples[k * 2] && samples[k * 2 + 1] && samples[k * 2 + 1] >= samples[k * 2];
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        float ms[Impl::Stages];
+        for (u32 k = 0; k < Impl::Stages; ++k) {
+            const double ticks = t.stage[k] ? double(samples[k * 2 + 1] - samples[k * 2]) : 0.0;
+            s.acc_ticks[k] += ticks;
+            ms[k] = float(ticks * s.ns_per_tick / 1e6);
+        }
+        ++s.acc_timed;
+        // Learn the cost per budget unit from frames with enough work to measure.
+        if (t.stage[0] && t.units > 20000 && ms[0] > 0.0f) {
+            const double sample = double(ms[0]) / t.units;
+            s.k_ms = std::clamp(0.8 * s.k_ms + 0.2 * sample, 1e-8, 1e-4);
+        }
+        for (auto it = s.rows.rbegin(); it != s.rows.rend(); ++it) {
+            if (it->frame == t.frame) {
+                for (u32 k = 0; k < Impl::Stages; ++k) {
+                    it->gpu[k] = t.stage[k] ? ms[k] : 0.0f;
+                }
+                it->waiting = false;
+                break;
+            }
+        }
+    }
+    const bool shadows = ShadowsOn();
+    if (shadows != s.shadows_logged) {
+        s.shadows_logged = shadows;
+        std::printf("Ray tracing: shadows %s%s\n", shadows ? "on" : "off",
+                    shadows && !s.shadows_env ? " (needs BB_RT_SHADOWS=1 at start: no effect)"
+                                              : "");
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - s.last_log >= std::chrono::seconds(5)) {
+        s.last_log = now;
+        u64 cpu = 0, gpu = 0;
+        Metal::TimestampBuffer::Correlate(device, cpu, gpu);
+        const double ns_per_tick =
+            gpu > s.corr_gpu ? double(cpu - s.corr_cpu) / double(gpu - s.corr_gpu) : 1.0;
+        s.corr_cpu = cpu;
+        s.corr_gpu = gpu;
+        s.ns_per_tick = ns_per_tick;
+        if (s.acc_frames) {
+            const double n = double(s.acc_frames);
+            const double timed = std::max<double>(1.0, double(s.acc_timed));
+            const double ms = ns_per_tick / 1e6;
+            // Per timed frame (a stage that did not run counts as 0 ms).
+            const double blas = s.acc_ticks[0] / timed * ms, tlas = s.acc_ticks[1] / timed * ms,
+                         trace = s.acc_ticks[2] / timed * ms;
+            const auto& st = s.stats;
+            std::printf("Ray tracing: %.0f tris in %.0f TLAS instances (%.0f draws, %.0f skipped, "
+                        "%.0f deferred, %.1f without positions); cache %zu entries (%llu MB), %.0f "
+                        "hits, %.1f misses, %.1f stale, rebuilt %.0f tris (%.1f builds), refit "
+                        "%.0f tris (%.1f; characters %.0f, other %.0f, %.1f staggered), %.1f "
+                        "refreshed, %.1f evicted, %.1f failed; positions "
+                        "stored for %.1f draws, %.0f%% capture frames; BLAS+TLAS %.2f ms (BLAS "
+                        "%.2f, TLAS %.2f), trace %.2f ms; moon shadow %.0f%% of frames, game light "
+                        "%.0f%%; %llu frames (%llu timed), %llu without geometry\n",
+                        st.instance_tris / n, st.instances / n, st.draws / n, st.skipped / n,
+                        st.deferred / n, st.nopos / n, s.cache.size(),
+                        (unsigned long long)(s.pool_bytes >> 20), st.hits / n, st.misses / n,
+                        st.stale / n, st.built_tris / n, st.builds / n, st.refit_tris / n,
+                        st.refits / n, st.refit_char_tris / n, st.refit_other_tris / n,
+                        st.staggered / n, st.refreshed / n, st.evicted / n, st.failed / n,
+                        st.positions / n, 100.0 * st.captures / n, blas + tlas, blas, tlas, trace,
+                        100.0 * st.shadow_frames / n, 100.0 * st.game_light / n,
+                        (unsigned long long)s.acc_frames, (unsigned long long)s.acc_timed,
+                        (unsigned long long)s.empty_frames);
+            if (s.log_refits && !s.refit_log.empty()) {
+                // The last built frame's largest refits (draw pointers are this frame's: the
+                // log runs before the frame's draws are cleared).
+                std::sort(s.refit_log.begin(), s.refit_log.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::string line;
+                for (size_t i = 0; i < std::min<size_t>(8, s.refit_log.size()); ++i) {
+                    const auto* fd = s.refit_log[i].second;
+                    char item[160];
+                    std::snprintf(item, sizeof(item), " vs %08x %u tris x%u %s %u bones %s d=%.3g;",
+                                  u32(fd->vs), fd->record.tris, fd->key.draw.instances,
+                                  fd->skinned ? "skeleton" : "palette", fd->bones,
+                                  fd->character ? "CHARACTER" : "foliage", double(fd->delta));
+                    line += item;
+                }
+                std::printf("Ray tracing: largest refits of a frame (%zu):%s\n", s.refit_log.size(),
+                            line.c_str());
+                std::printf("Ray tracing: classification per frame: %.1f character, %.1f foliage "
+                            "skeleton draws; model translation space %s (votes raw %llu, through "
+                            "inv_view %llu); %.0f draws want positions (per-draw variants)\n",
+                            st.characters / n, st.foliage / n,
+                            s.votes_view > s.votes_raw ? "view (through inv_view)" : "as read",
+                            (unsigned long long)s.votes_raw, (unsigned long long)s.votes_view,
+                            st.variant_ids / n);
+            }
+        } else {
+            std::printf("Ray tracing: no frame built in 5 s (%llu frames without geometry)\n",
+                        (unsigned long long)s.empty_frames);
+        }
+        s.acc_frames = s.acc_timed = 0;
+        for (u32 k = 0; k < Impl::Stages; ++k) {
+            s.acc_ticks[k] = 0;
+        }
+        s.stats = {};
+        s.empty_frames = 0;
+    }
+
+    ++s.frame;
+    s.slot = u32(s.frame % Impl::DrawSlots);
+    Impl::Slot& slot = s.slots[s.slot];
+    if (slot.tick) {
+        scheduler.Wait(slot.tick); // the GPU may still read this slot's records and jobs
+        slot.tick = 0;
+    }
+    slot.jobs.clear();
+    slot.handles.clear();
+    [slot.instanced removeAllObjects];
+    slot.gather_draws = slot.gather_tris = slot.instance_count = 0;
+    // Retired BLASes: free once no frame in flight can use them.
+    std::erase_if(s.retired, [&](const auto& r) { return s.frame - r.first > Impl::RetireFrames; });
+    // Eviction of entries unused for a while (area changes, loading screens).
+    for (auto it = s.cache.begin(); it != s.cache.end();) {
+        auto next = std::next(it);
+        if (s.frame - it->second.last_used > s.evict_frames) {
+            s.Evict(it);
+        }
+        it = next;
+    }
+    // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
+    // without a bone palette) after a frame that missed positions, and periodically if asked.
+    const bool periodic = s.capture_every && s.frame % s.capture_every == 0;
+    s.capture_frame = !Off(OffCaptureFrames) &&
+                      (s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic));
+    g_capture_all.store(s.capture_frame, std::memory_order_relaxed);
+    s.need_capture = false;
+    if (s.per_draw) {
+        // Per draw: last frame's draws decide which take the vertex-only variant this frame
+        // (misses and draws that went without positions, changing ones on their refit frame,
+        // refresh due); a new draw is first seen without it and gets it the frame after.
+        auto set = std::make_shared<std::unordered_set<u64>>();
+        if (s.stages & 1u) {
+            for (const auto& fd : s.draws) {
+                const auto it = s.cache.find(fd.key);
+                bool want;
+                if (it == s.cache.end()) {
+                    want = true;
+                } else if (fd.changing) {
+                    want = s.RefitDue(fd.key, fd.character, s.frame);
+                } else {
+                    want = s.refresh && s.frame - it->second.built_frame >= s.refresh;
+                }
+                if (want) {
+                    set->insert(fd.variant_id);
+                }
+            }
+        }
+        s.stats.variant_ids += double(set->size());
+        s.fc.want = double(set->size());
+        for (const u64 id : *set) {
+            s.fc.switches += s.prev_variants && s.prev_variants->contains(id) ? 0 : 1;
+        }
+        s.prev_variants = set;
+        std::scoped_lock lock{g_variants_mutex};
+        g_variants = std::move(set);
+    }
+    s.WriteRows(false);
+    if (s.frame % 600 == 0) {
+        std::erase_if(s.tracks, [&](const auto& t) { return s.frame - t.second.seen > 300; });
+        std::erase_if(s.seen, [&](const auto& k) { return s.frame - k.second > 3600; });
+        std::erase_if(s.evicted_keys, [&](const DrawKey& k) { return !s.seen.contains(k); });
+    }
+    s.draws.clear();
+    s.occurrences.clear();
+    s.gbuffer_targets.clear();
+    s.skipped_topology = 0;
+    s.built = s.light_done = s.traced_debug = false;
+    s.frame_timing = nullptr;
+}
+
+bool RayTracing::AddDraw(const DrawInput& in) {
+    if (!enabled) {
+        return false;
+    }
+    Impl& s = *impl;
+    if (s.built) {
+        return false; // after this frame's build (UI, post)
+    }
+    const u32 tris = in.index_count / 3;
+    if (!in.triangle_list || !tris) {
+        ++s.skipped_topology;
+        return false;
+    }
+    void* index_buffer = nullptr;
+    u64 address = 0;
+    if (in.indexed) {
+        id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)in.indices.buffer;
+        if (!buffer) {
+            ++s.skipped_topology;
+            return false;
+        }
+        address = buffer.gpuAddress + in.indices.offset;
+        index_buffer = in.indices.buffer;
+    }
+    const u32 instances = std::max(in.key.instances, 1u);
+    if (u64(tris) * instances > s.capacity) {
+        ++s.skipped_topology;
+        return false;
+    }
+    DrawKey key{in.key, 0};
+    if (s.key_by_place && !in.skinned && in.model) {
+        // Static draws: the place (model translation, world space as read) instead of the order
+        // in the frame, which shifts as other draws are culled; the order only among draws of
+        // the same mesh at the same place.
+        u64 h = 0;
+        for (const int c : {3, 7, 11}) {
+            h = h * 0x100000001b3ULL ^ u64(s64(std::llround(double(in.model[c]) * 64.0)));
+        }
+        key.occurrence = u32(h ^ (h >> 32)) | 0x80000000u;
+        DrawKey dup = key;
+        key.occurrence = (key.occurrence & ~0xffu) | (s.occurrences[dup]++ & 0xffu);
+    } else {
+        key.occurrence = s.occurrences[key]++ & 0x7fffffffu;
+    }
+    if (in.inv_view && s.cam_frame != s.frame) {
+        s.cam_frame = s.frame;
+        s.cam_prev = s.cam_cur;
+        std::memcpy(s.cam_cur.data(), in.inv_view, sizeof(s.cam_cur));
+        float diff = 0.0f;
+        for (size_t i = 0; i < 12; ++i) {
+            diff = std::max(diff, std::fabs(s.cam_cur[i] - s.cam_prev[i]));
+        }
+        s.cam_moved = diff > 1e-4f;
+    }
+    float delta = -1.0f;
+    const bool character = in.skinned && in.key.instances <= 1 &&
+                           s.Classify(key, u32(in.key.shader), in.model, in.inv_view, delta);
+    if (in.skinned && in.key.instances <= 1) {
+        (character ? s.stats.characters : s.stats.foliage) += 1;
+    }
+    s.draws.push_back(Impl::FrameDraw{
+        .key = key,
+        .record =
+            RtDraw{
+                .indices = address,
+                .tri_base = 0,
+                .tris = tris,
+                .store = 0,
+                .bias = 0,
+                .vertices = 0,
+                .instances = 0,
+                .flags = (in.indexed ? 1u : 0u) | (in.indexed && in.index16 ? 2u : 0u) |
+                         (in.restart ? 4u : 0u),
+                .pad = 0,
+            },
+        .tris = tris * instances,
+        .base_vertex = in.base_vertex,
+        .index_buffer = index_buffer,
+        .skinned = in.skinned,
+        .has_positions = false,
+        .palette = in.palette,
+        .vs = in.key.shader,
+        .variant_id = VariantId(in.key.shader, in.index_base, in.key.index_count,
+                                in.key.instances),
+        .bones = in.bones,
+        .delta = delta,
+        .character = character,
+        .changing = in.skinned,
+    });
+    if (s.capture == 0) {
+        return true;
+    }
+    const auto it = s.cache.find(key);
+    const auto seen = s.seen.find(key);
+    const bool seen_before = seen != s.seen.end() && seen->second < s.frame;
+    if (seen != s.seen.end()) {
+        seen->second = s.frame;
+    } else {
+        s.seen.emplace(key, s.frame);
+    }
+    if (it == s.cache.end()) {
+        if (s.evicted_keys.contains(key)) {
+            s.fc.miss_evicted += 1;
+        } else if (seen_before) {
+            s.fc.miss_waiting += 1;
+        } else if (s.cached_base.contains(Impl::BaseHash(key))) {
+            s.fc.miss_moved += 1; // the same mesh cached under another order/place
+        } else {
+            s.fc.miss_new += 1;
+        }
+        return (s.stages & 1u) != 0; // a miss: build it
+    }
+    const auto& e = it->second;
+    if (in.skinned || in.palette != e.palette) {
+        s.draws.back().changing = true;
+        return (s.stages & 1u) && s.RefitDue(key, character);
+    }
+    return (s.stages & 1u) && s.refresh && s.frame - e.built_frame >= s.refresh;
+}
+
+void RayTracing::SetPositions(const u32* p) {
+    if (!enabled || impl->draws.empty() || impl->built) {
+        return;
+    }
+    Impl::FrameDraw& fd = impl->draws.back();
+    const u32 store = p[0], vertices = p[2], first_vertex = p[4], instances = p[6];
+    if (!store || !vertices || !instances) {
+        return;
+    }
+    fd.record.store = store;
+    fd.record.vertices = vertices;
+    fd.record.instances = instances;
+    fd.record.bias = s32(s64(fd.base_vertex) - s64(first_vertex));
+    fd.tris = fd.record.tris * instances;
+    fd.has_positions = fd.tris <= impl->capacity;
+}
+
+void RayTracing::NoteGBufferTarget(void* texture) {
+    if (!enabled || !texture) {
+        return;
+    }
+    auto& t = impl->gbuffer_targets;
+    if (std::find(t.begin(), t.end(), texture) == t.end() && t.size() < 32) {
+        t.push_back(texture);
+    }
+}
+
+bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float, 12>& inv_view) {
+    Impl& s = *impl;
+    if (s.built) {
+        return s.slots[s.slot].instance_count > 0;
+    }
+    s.built = true;
+    if (s.draws.empty()) {
+        ++s.empty_frames;
+        return false;
+    }
+    if (!s.camera_checked) {
+        // Is the game's inverse view the inverse of its view? (Instance transforms rely on it.)
+        s.camera_checked = true;
+        const auto m = Multiply3x4(view, inv_view);
+        float err = 0.0f;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                err = std::max(err, std::fabs(m[r * 4 + c] - (r == c ? 1.0f : 0.0f)));
+            }
+        }
+        std::printf("Ray tracing: camera check: |view * inv_view - I| max %.2e (translation of "
+                    "the view %.1f %.1f %.1f)\n",
+                    err, view[3], view[7], view[11]);
+    }
+    Impl::Slot& slot = s.slots[s.slot];
+    auto& st = s.stats;
+    const bool do_blas = (s.stages & 1u) != 0, do_tlas = (s.stages & 2u) != 0;
+    const auto st0 = st;
+    // Priorities under the time budget: character refits, other refits, misses, then the rest.
+    std::vector<u32> order(s.draws.size());
+    std::vector<u8> prio(s.draws.size(), 3);
+    u32 pre_misses = 0;
+    for (size_t i = 0; i < s.draws.size(); ++i) {
+        order[i] = u32(i);
+        const auto& fd = s.draws[i];
+        const auto it = s.cache.find(fd.key);
+        if (it == s.cache.end()) {
+            prio[i] = 2;
+            ++pre_misses;
+        } else if (fd.skinned || fd.palette != it->second.palette) {
+            prio[i] = fd.character ? 0 : 1;
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) { return prio[a] < prio[b]; });
+    // While the cache fills (misses outstanding last frame) a larger but bounded budget.
+    const bool load_frame = s.prev_misses > s.fill_misses;
+    s.prev_misses = pre_misses;
+    const bool timed_budget = s.budget_ms > 0.0;
+    const double budget_units =
+        timed_budget ? std::max(s.budget_ms, load_frame ? s.fill_ms : 0.0) / s.k_ms : 0.0;
+    double used_units = 0.0;
+    const auto afford = [&](double units, bool can_oversize = false) {
+        if (!timed_budget || used_units + units <= budget_units) {
+            return true;
+        }
+        // A build that does not fit what is left would wait for ever behind the refits: one
+        // such build every oversize_every frames, up to oversize_ms on its own.
+        if (can_oversize && units * s.k_ms > s.oversize_ms) {
+            s.fc.too_large += 1;
+            return false;
+        }
+        if (can_oversize && s.oversize_every && s.frame - s.last_oversize >= s.oversize_every) {
+            s.last_oversize = s.frame;
+            s.fc.oversize += 1;
+            return true;
+        }
+        s.fc.over_budget += 1;
+        return false;
+    };
+
+    // ---- Cache decisions: which draws gather into the soup and build or refit their BLAS.
+    u32 soup_cursor = 0, gather_draws = 0, built_tris = 0, refit_tris = 0;
+    u64 scratch_cursor = 0;
+    std::vector<Impl::Entry*> entry_of(s.draws.size(), nullptr);
+    const auto gather = [&](Impl::FrameDraw& fd) -> u64 { // soup byte offset
+        fd.record.tri_base = soup_cursor;
+        s.records_mapped[u64(s.slot) * Impl::MaxDraws + gather_draws++] = fd.record;
+        if (fd.index_buffer) {
+            slot.handles.push_back(fd.index_buffer);
+        }
+        const u64 offset = u64(soup_cursor) * 36;
+        soup_cursor += fd.tris;
+        return offset;
+    };
+    const auto room = [&](const Impl::FrameDraw& fd) {
+        return do_blas && fd.has_positions && gather_draws < Impl::MaxDraws &&
+               soup_cursor + u64(fd.tris) <= s.capacity;
+    };
+    // A full build into a new BLAS (replacing the entry's). False: no room, entry unchanged.
+    const auto build = [&](Impl::FrameDraw& fd, Impl::Entry& e, bool refittable) {
+        if (!room(fd) || !afford(fd.tris * s.build_weight, true)) {
+            return false;
+        }
+        MTLPrimitiveAccelerationStructureDescriptor* desc =
+            BlasDescriptor(s.soup, u64(soup_cursor) * 36, fd.tris, refittable);
+        const MTLAccelerationStructureSizes sizes =
+            [s.dev accelerationStructureSizesWithDescriptor:desc];
+        const u64 scratch = Align(std::max<u64>(sizes.buildScratchBufferSize, 1), 256);
+        if (scratch_cursor + scratch > s.scratch_bytes ||
+            !s.MakeRoom(sizes.accelerationStructureSize)) {
+            return false;
+        }
+        id<MTLAccelerationStructure> blas =
+            [s.dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+        if (!blas) {
+            st.failed += 1;
+            return false;
+        }
+        gather(fd);
+        slot.jobs.push_back({blas, desc, scratch_cursor, false});
+        scratch_cursor += scratch;
+        s.pool_bytes -= e.bytes;
+        s.Retire(e.blas);
+        e.blas = blas;
+        e.bytes = sizes.accelerationStructureSize;
+        s.pool_bytes += e.bytes;
+        e.refit_scratch = sizes.refitScratchBufferSize;
+        e.tris = fd.tris;
+        e.refittable = refittable;
+        e.built_frame = s.frame;
+        e.inv_view_built = inv_view;
+        e.palette = fd.palette;
+        built_tris += fd.tris;
+        used_units += fd.tris * s.build_weight;
+        st.built_tris += fd.tris;
+        st.builds += 1;
+        return true;
+    };
+    const auto refit = [&](Impl::FrameDraw& fd, Impl::Entry& e) {
+        if (!room(fd) || !afford(fd.tris)) {
+            return false;
+        }
+        const u64 scratch = Align(std::max<u64>(e.refit_scratch, 1), 256);
+        if (scratch_cursor + scratch > s.scratch_bytes) {
+            return false;
+        }
+        MTLPrimitiveAccelerationStructureDescriptor* desc =
+            BlasDescriptor(s.soup, gather(fd), fd.tris, true);
+        slot.jobs.push_back({e.blas, desc, scratch_cursor, true});
+        scratch_cursor += scratch;
+        e.inv_view_built = inv_view;
+        e.palette = fd.palette;
+        refit_tris += fd.tris;
+        used_units += fd.tris;
+        st.refit_tris += fd.tris;
+        st.refits += 1;
+        (fd.character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
+        if (s.log_refits) {
+            s.refit_log.emplace_back(fd.tris, &fd);
+        }
+        return true;
+    };
+    const auto build_allowed = [&](const Impl::FrameDraw& fd) {
+        return timed_budget || built_tris == 0 || built_tris + fd.tris <= s.build_budget;
+    };
+    std::vector<u32> refresh_candidates;
+    s.refit_log.clear();
+    for (const u32 i : order) {
+        Impl::FrameDraw& fd = s.draws[i];
+        st.positions += fd.has_positions ? 1 : 0;
+        auto it = s.cache.find(fd.key);
+        if (it != s.cache.end()) {
+            Impl::Entry& e = it->second;
+            e.last_used = s.frame;
+            entry_of[i] = &e;
+            if (!fd.skinned && fd.palette == e.palette) {
+                st.hits += 1;
+                if (fd.has_positions) {
+                    refresh_candidates.push_back(u32(i));
+                } else if (s.refresh && s.frame - e.built_frame >= s.refresh) {
+                    s.need_capture = true;
+                }
+                continue;
+            }
+            // Positions changed in world space (bones): refit, or a first refittable build.
+            if (!s.RefitDue(fd.key, fd.character)) {
+                st.staggered += 1; // the old BLAS until its refit frame
+                continue;
+            }
+            bool done = false;
+            if (!do_blas) {
+                // nothing is built (BB_RT_STAGES): keep the old BLAS
+            } else if (!fd.has_positions) {
+                st.nopos += 1;
+                s.need_capture = true;
+            } else if (e.refittable && e.tris == fd.tris) {
+                done = (timed_budget || refit_tris == 0 || refit_tris + fd.tris <= s.refit_budget) &&
+                       refit(fd, e);
+            } else if (build_allowed(fd)) {
+                done = build(fd, e, true);
+            }
+            if (!done) {
+                st.stale += 1; // the old BLAS this frame
+            }
+            continue;
+        }
+        st.misses += 1;
+        if (!do_blas) {
+            continue; // nothing is built (BB_RT_STAGES): no capture frames either
+        }
+        if (!fd.has_positions) {
+            st.nopos += 1;
+            s.need_capture = true;
+            continue;
+        }
+        if (!build_allowed(fd)) {
+            st.deferred += 1;
+            s.need_capture = true;
+            continue;
+        }
+        Impl::Entry fresh{};
+        fresh.last_used = s.frame;
+        if (!build(fd, fresh, fd.skinned)) {
+            st.deferred += 1;
+            s.need_capture = true;
+            continue;
+        }
+        entry_of[i] = &s.cache.emplace(fd.key, std::move(fresh)).first->second;
+        s.evicted_keys.erase(fd.key);
+        ++s.cached_base[Impl::BaseHash(fd.key)];
+    }
+    // Refresh: the oldest cached BLASes are rebuilt with the budget left (moving props that no
+    // palette reports: doors, lifts). Off with BB_RT_REFRESH=0.
+    if (s.refresh) {
+        std::sort(refresh_candidates.begin(), refresh_candidates.end(), [&](u32 a, u32 b) {
+            return entry_of[a]->built_frame < entry_of[b]->built_frame;
+        });
+        for (const u32 i : refresh_candidates) {
+            Impl::Entry& e = *entry_of[i];
+            if (s.frame - e.built_frame < s.refresh ||
+                (!timed_budget && built_tris + s.draws[i].tris > s.build_budget)) {
+                break;
+            }
+            if (build(s.draws[i], e, e.refittable)) {
+                st.refreshed += 1;
+            }
+        }
+    }
+
+    // Geometry still missing: fade the traced shadow toward the game's mask (no pop-in).
+    {
+        double missing = 0.0;
+        for (size_t i = 0; i < s.draws.size(); ++i) {
+            missing += entry_of[i] ? 0.0 : double(s.draws[i].tris);
+        }
+        const double target = 1.0 - std::min(1.0, missing / s.miss_tris);
+        s.blend += std::clamp(target - s.blend, -1.0 / 15.0, 1.0 / 15.0);
+        s.fc.missing_tris = missing;
+        s.fc.blend = s.blend;
+    }
+
+    // ---- TLAS instances: one per draw with a BLAS.
+    MTLAccelerationStructureInstanceDescriptor* inst =
+        s.instances_mapped + u64(s.slot) * Impl::MaxInstances;
+    u32 count = 0;
+    double instance_tris = 0;
+    for (size_t i = 0; do_tlas && i < s.draws.size() && count < Impl::MaxInstances; ++i) {
+        Impl::Entry* e = entry_of[i];
+        if (!e || !e->blas) {
+            continue;
+        }
+        const auto m = s.world ? InstanceTransform(IdentityRows(), IdentityRows())
+                               : InstanceTransform(view, e->inv_view_built);
+        MTLAccelerationStructureInstanceDescriptor d{};
+        std::memcpy(&d.transformationMatrix, m.data(), sizeof(m));
+        d.options = MTLAccelerationStructureInstanceOptionOpaque;
+        d.mask = 0xff;
+        d.intersectionFunctionTableOffset = 0;
+        d.accelerationStructureIndex = count;
+        inst[count++] = d;
+        [slot.instanced addObject:e->blas];
+        instance_tris += e->tris;
+    }
+    slot.gather_draws = gather_draws;
+    slot.gather_tris = soup_cursor;
+    slot.instance_count = count;
+    slot.tick = scheduler.CurrentTick();
+    st.draws += double(s.draws.size());
+    st.skipped += s.skipped_topology;
+    st.instances += count;
+    st.instance_tris += instance_tris;
+    st.captures += s.capture_frame ? 1 : 0;
+    ++s.acc_frames;
+    {
+        auto& c = s.fc;
+        c.built_tris = st.built_tris - st0.built_tris;
+        c.refit_tris = st.refit_tris - st0.refit_tris;
+        c.char_refit_tris = st.refit_char_tris - st0.refit_char_tris;
+        c.builds = st.builds - st0.builds;
+        c.refits = st.refits - st0.refits;
+        c.misses = st.misses - st0.misses;
+        c.deferred = st.deferred - st0.deferred;
+        c.nopos = st.nopos - st0.nopos;
+        c.staggered = st.staggered - st0.staggered;
+        c.stale = st.stale - st0.stale;
+        c.load_frame = load_frame ? 1 : 0;
+        c.instances = count;
+        c.budget_units = budget_units;
+        c.units = used_units;
+    }
+    if (slot.jobs.empty() && !count) {
+        ++s.empty_frames;
+        return false;
+    }
+
+    // Timing slot of this frame.
+    Impl::TimingSlot& t = s.timing[s.timing_next];
+    if (s.timestamps && !t.pending) {
+        t.done.store(0, std::memory_order_relaxed);
+        t.expected = 1;
+        t.pending = true;
+        t.stage[0] = !slot.jobs.empty();
+        t.stage[1] = count > 0;
+        t.stage[2] = false;
+        t.frame = s.frame;
+        t.units = used_units;
+        s.frame_timing = &t;
+        s.frame_timing_index = s.timing_next;
+        s.timing_next = (s.timing_next + 1) % Impl::TimingSlots;
+    }
+
+    struct Frame {
+        Impl* s;
+        Impl::Slot* slot;
+        Impl::TimingSlot* timing;
+        void* sample_buffer;
+        u64 records_offset;
+        u64 instances_offset;
+        u32 sample_base;
+        GatherParams gather;
+    };
+    const Frame f{
+        .s = &s,
+        .slot = &slot,
+        .timing = s.frame_timing,
+        .sample_buffer = s.frame_timing ? s.timestamps->Native() : nullptr,
+        .records_offset = u64(s.slot) * Impl::MaxDraws * sizeof(RtDraw),
+        .instances_offset =
+            u64(s.slot) * Impl::MaxInstances * sizeof(MTLAccelerationStructureInstanceDescriptor),
+        .sample_base = s.frame_timing_index * Impl::SamplesPerFrame,
+        .gather =
+            GatherParams{
+                .positions = Shader::MotionVectors::positions_address,
+                .draws = gather_draws,
+                .triangles = soup_cursor,
+                .xs = s.build_proj[0],
+                .ys = s.build_proj[1],
+                .flip_y = s.flip_y,
+                .pad = 0,
+                .to_world = s.world ? inv_view : IdentityRows(),
+            },
+    };
+    scheduler.EndRendering();
+    scheduler.Record([f](Metal::Encoder& e) {
+        Impl& s = *f.s;
+        Impl::Slot& slot = *f.slot;
+        @autoreleasepool {
+            id<MTLCounterSampleBuffer> samples =
+                (__bridge id<MTLCounterSampleBuffer>)f.sample_buffer;
+            if (f.gather.draws) {
+                // Gather in the renderer's own compute encoder, ordered after the passes that
+                // stored this frame's positions only (an OrderBarrier on object motion's class:
+                // the encoder waits for the end of those passes, not for everything before it;
+                // iteration 2's isolated write drained the GPU twice), reading guest index
+                // buffers as any dispatch does. Our fence orders the BLAS encoder after it.
+                e.OrderBarrier(Metal::HazardClass::MotionHistory);
+                id<MTLComputeCommandEncoder> g = (__bridge id<MTLComputeCommandEncoder>)
+                    e.ComputeEncoder(Metal::Access::Read, Metal::Access::Read);
+                for (void* handle : slot.handles) {
+                    [g useResource:(__bridge id<MTLBuffer>)handle usage:MTLResourceUsageRead];
+                }
+                [g setComputePipelineState:s.gather_pso];
+                [g setBytes:&f.gather length:sizeof(f.gather) atIndex:0];
+                [g setBuffer:s.records offset:f.records_offset atIndex:1];
+                [g setBuffer:s.soup offset:0 atIndex:2];
+                [g dispatchThreads:MTLSizeMake(f.gather.triangles, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [g updateFence:s.fence];
+            }
+            e.EndEncoding();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+
+            // BLAS builds and refits (each with its own scratch range).
+            if (!slot.jobs.empty()) {
+                MTLAccelerationStructurePassDescriptor* apd =
+                    [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+                if (samples) {
+                    apd.sampleBufferAttachments[0].sampleBuffer = samples;
+                    apd.sampleBufferAttachments[0].startOfEncoderSampleIndex = f.sample_base + 0;
+                    apd.sampleBufferAttachments[0].endOfEncoderSampleIndex = f.sample_base + 1;
+                }
+                id<MTLAccelerationStructureCommandEncoder> a =
+                    [cb accelerationStructureCommandEncoderWithDescriptor:apd];
+                a.label = @"RT BLAS";
+                if (f.gather.draws) {
+                    [a waitForFence:s.fence];
+                }
+                for (const auto& job : slot.jobs) {
+                    if (job.refit) {
+                        [a refitAccelerationStructure:job.target
+                                           descriptor:job.desc
+                                          destination:nil
+                                        scratchBuffer:s.scratch
+                                  scratchBufferOffset:job.scratch_offset];
+                    } else {
+                        [a buildAccelerationStructure:job.target
+                                           descriptor:job.desc
+                                        scratchBuffer:s.scratch
+                                  scratchBufferOffset:job.scratch_offset];
+                    }
+                }
+                [a endEncoding];
+            }
+
+            // The TLAS over this frame's instances.
+            if (slot.instance_count) {
+                MTLInstanceAccelerationStructureDescriptor* tdesc =
+                    [MTLInstanceAccelerationStructureDescriptor descriptor];
+                tdesc.instancedAccelerationStructures = slot.instanced;
+                tdesc.instanceCount = slot.instance_count;
+                tdesc.instanceDescriptorBuffer = s.instances;
+                tdesc.instanceDescriptorBufferOffset = f.instances_offset;
+                tdesc.instanceDescriptorType =
+                    MTLAccelerationStructureInstanceDescriptorTypeDefault;
+                tdesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
+                MTLAccelerationStructurePassDescriptor* apd =
+                    [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+                if (samples) {
+                    apd.sampleBufferAttachments[0].sampleBuffer = samples;
+                    apd.sampleBufferAttachments[0].startOfEncoderSampleIndex = f.sample_base + 2;
+                    apd.sampleBufferAttachments[0].endOfEncoderSampleIndex = f.sample_base + 3;
+                }
+                id<MTLAccelerationStructureCommandEncoder> a =
+                    [cb accelerationStructureCommandEncoderWithDescriptor:apd];
+                a.label = @"RT TLAS";
+                [a buildAccelerationStructure:s.tlas
+                                   descriptor:tdesc
+                                scratchBuffer:s.tlas_scratch
+                          scratchBufferOffset:0];
+                [a endEncoding];
+            }
+            if (f.timing) {
+                Impl::TimingSlot* timing = f.timing;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                  timing->done.fetch_add(1, std::memory_order_release);
+                }];
+            }
+        }
+    });
+    return count > 0;
+}
+
+void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* result, void* target,
+                             void* pipeline, bool mask) {
+    Impl& s = *impl;
+    Impl::Slot& slot = s.slots[s.slot];
+    Impl::TimingSlot* timing = s.frame_timing;
+    const bool timed = timing && !timing->stage[2];
+    if (timed) {
+        timing->stage[2] = true;
+        ++timing->expected;
+    }
+    struct TraceCmd {
+        Impl* s;
+        Impl::Slot* slot;
+        Impl::TimingSlot* timing;
+        void* sample_buffer;
+        u32 sample_base;
+        void* depth;
+        void* result;
+        void* target;
+        void* pipeline;
+        bool mask;
+        float strength;
+        TraceParams params;
+    };
+    const TraceCmd f{
+        .s = &s,
+        .slot = &slot,
+        .timing = timed ? timing : nullptr,
+        .sample_buffer = timed ? s.timestamps->Native() : nullptr,
+        .sample_base = s.frame_timing_index * Impl::SamplesPerFrame,
+        .depth = depth,
+        .result = result,
+        .target = target,
+        .pipeline = pipeline,
+        .mask = mask,
+        .strength = float(s.strength * (mask && !s.shadow_min ? s.blend : 1.0)),
+        .params = params,
+    };
+    scheduler.EndRendering();
+    scheduler.Record([f](Metal::Encoder& e) {
+        Impl& s = *f.s;
+        Impl::Slot& slot = *f.slot;
+        @autoreleasepool {
+            e.EndEncoding();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+            id<MTLCounterSampleBuffer> samples =
+                (__bridge id<MTLCounterSampleBuffer>)f.sample_buffer;
+            MTLComputePassDescriptor* tpd = [MTLComputePassDescriptor computePassDescriptor];
+            tpd.dispatchType = MTLDispatchTypeSerial;
+            if (samples) {
+                tpd.sampleBufferAttachments[0].sampleBuffer = samples;
+                tpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = f.sample_base + 4;
+                tpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = f.sample_base + 5;
+            }
+            id<MTLComputeCommandEncoder> t = [cb computeCommandEncoderWithDescriptor:tpd];
+            t.label = f.mask ? @"RT moon shadow" : @"RT debug trace";
+            for (id<MTLAccelerationStructure> blas in slot.instanced) {
+                [t useResource:blas usage:MTLResourceUsageRead];
+            }
+            [t setComputePipelineState:s.trace_pso];
+            [t setBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [t setAccelerationStructure:s.tlas atBufferIndex:1];
+            [t setTexture:(__bridge id<MTLTexture>)f.depth atIndex:0];
+            [t setTexture:(__bridge id<MTLTexture>)f.result atIndex:1];
+            [t dispatchThreads:MTLSizeMake(f.params.trace_size[0], f.params.trace_size[1], 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            if (f.pipeline) {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = (__bridge id<MTLTexture>)f.target;
+                rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+                r.label = f.mask ? @"RT moon shadow mask" : @"RT composite";
+                [r setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)f.pipeline];
+                const double w = f.mask ? f.params.mask_size[0] : f.params.size[0];
+                const double h = f.mask ? f.params.mask_size[1] : f.params.size[1];
+                [r setViewport:MTLViewport{0.0, 0.0, w, h, 0.0, 1.0}];
+                [r setScissorRect:MTLScissorRect{0, 0, NSUInteger(w), NSUInteger(h)}];
+                [r setBlendColorRed:f.strength green:f.strength blue:f.strength alpha:f.strength];
+                [r setFragmentBytes:&f.params length:sizeof(f.params) atIndex:0];
+                [r setFragmentTexture:(__bridge id<MTLTexture>)f.result atIndex:0];
+                [r setFragmentTexture:(__bridge id<MTLTexture>)f.depth atIndex:1];
+                [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [r endEncoding];
+            }
+            if (f.timing) {
+                Impl::TimingSlot* timing = f.timing;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                  timing->done.fetch_add(1, std::memory_order_release);
+                }];
+            }
+        }
+    });
+}
+
+void RayTracing::OnLightDraw(const LightDraw& in) {
+    if (!enabled) {
+        return;
+    }
+    Impl& s = *impl;
+    // cbLight: LightSetParam sets of 288 bytes (225 live); the 864-byte buffer is cbSceneParam,
+    // bound only by the shadowed variant.
+    const void* sets = nullptr;
+    u32 sets_size = 0;
+    bool scene_params = false;
+    for (u32 i = 0; i < in.num_buffers; ++i) {
+        const u32 size = in.buffers[i].first;
+        if (size == 864) {
+            scene_params = true;
+            // BB_RT_LOG_LIGHT: once, the cascade block (floats 112-179) to find the game's
+            // shadow range (each cascade's ortho scale: extent = 2 / |row 0|, |row 1|).
+            static bool cascades_logged = false;
+            if (s.log_light && !cascades_logged && in.buffers[i].second) {
+                cascades_logged = true;
+                const float* c = static_cast<const float*>(in.buffers[i].second);
+                std::string line;
+                for (u32 k = 0; k < 4; ++k) {
+                    const float* m = c + 112 + k * 16;
+                    const auto len = [](const float* r) {
+                        return std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                    };
+                    char item[96];
+                    std::snprintf(item, sizeof(item), " [%u] extent %.1f x %.1f (rows) / %.1f x %.1f (cols);",
+                                  k, 2.0f / std::max(len(m), 1e-9f), 2.0f / std::max(len(m + 4), 1e-9f),
+                                  2.0f / std::max(std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]), 1e-9f),
+                                  2.0f / std::max(std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]), 1e-9f));
+                    line += item;
+                }
+                std::string raw;
+                for (u32 k = 112; k < 180; ++k) {
+                    char v[24];
+                    std::snprintf(v, sizeof(v), "%s%g", k == 112 ? "" : ",", c[k]);
+                    raw += v;
+                }
+                std::printf("Ray tracing: cascades:%s raw 112-179: %s\n", line.c_str(), raw.c_str());
+            }
+        } else if (size >= 288 && size % 288 == 0 && !sets) {
+            sets = in.buffers[i].second;
+            sets_size = size;
+        }
+    }
+    if (s.log_light && s.logged_light.insert(in.ps_hash).second) {
+        std::string sizes;
+        for (u32 i = 0; i < in.num_buffers; ++i) {
+            sizes += " " + std::to_string(in.buffers[i].first);
+        }
+        std::string textures;
+        for (u32 i = 0; i < in.num_textures; ++i) {
+            id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+            const bool gbuffer = std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
+                                           in.textures[i]) != s.gbuffer_targets.end();
+            char line[96];
+            std::snprintf(line, sizeof(line), " [%u] %ux%u fmt %lu usage %lu%s", i, u32(t.width),
+                          u32(t.height), (unsigned long)t.pixelFormat, (unsigned long)t.usage,
+                          gbuffer ? " gbuffer" : "");
+            textures += line;
+        }
+        std::printf("Ray tracing: light draw ps %08x: buffers%s; textures%s%s\n", u32(in.ps_hash),
+                    sizes.c_str(), textures.c_str(),
+                    sets ? (scene_params ? " (directional, shadowed)" : " (directional)") : "");
+    }
+    if (!sets) {
+        return;
+    }
+    const u32 set = std::min(s.light_set, sets_size / 288 - 1);
+    const float* f = static_cast<const float*>(sets) + set * 72;
+    const std::array<float, 3> dir{f[0], f[1], f[2]};
+    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (std::isfinite(len) && len > 1e-6f) {
+        const float sign = s.negate_light ? -1.0f : 1.0f;
+        s.game_light = {sign * dir[0] / len, sign * dir[1] / len, sign * dir[2] / len};
+        if (s.game_light_frame != s.frame) {
+            s.game_light_frame = s.frame;
+            s.stats.game_light += 1;
+            if (s.log_light && (s.frame % 300) == 0) {
+                const auto v = RotateToView(in.view, s.game_light);
+                std::printf("Ray tracing: moon (set %u) world %.3f %.3f %.3f view %.3f %.3f %.3f "
+                            "colour %.3f %.3f %.3f\n",
+                            set, s.game_light[0], s.game_light[1], s.game_light[2], v[0], v[1],
+                            v[2], f[4], f[5], f[6]);
+            }
+        }
+    }
+    const bool shadowed = scene_params || u32(in.ps_hash) == s.light_ps;
+    if (!shadowed || !s.shadows_env || s.light_done) {
+        return;
+    }
+    s.light_done = true;
+
+    // The depth and the shadow mask among the draw's textures: the mask is the colour render
+    // target with a blue channel that no G-buffer pass of this frame wrote.
+    id<MTLTexture> depth = nil, mask = nil;
+    u32 candidates = 0;
+    for (u32 i = 0; i < in.num_textures; ++i) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+        if (!t || t.textureType != MTLTextureType2D) {
+            continue;
+        }
+        if (IsDepthFormat(t.pixelFormat) || t.pixelFormat == MTLPixelFormatR32Float) {
+            if (!depth || IsDepthFormat(t.pixelFormat)) {
+                depth = t;
+            }
+            continue;
+        }
+        if (s.mask_override >= 0) {
+            if (s32(i) == s.mask_override) {
+                mask = t;
+                candidates = 1;
+            }
+            continue;
+        }
+        const bool gbuffer = std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
+                                       in.textures[i]) != s.gbuffer_targets.end();
+        if (!gbuffer && HasBlue(t.pixelFormat) && (t.usage & MTLTextureUsageRenderTarget)) {
+            if (!mask) {
+                mask = t;
+            }
+            ++candidates;
+        }
+    }
+    if (!depth || !mask) {
+        if (!s.mask_warned) {
+            s.mask_warned = true;
+            std::printf("Ray tracing: moon shadow: %s not found on the shadowed directional light "
+                        "draw (ps %08x; BB_RT_LOG_LIGHT=1 lists its textures, BB_RT_SHADOW_MASK=n "
+                        "picks one)\n",
+                        depth ? "the shadow mask" : "the depth", u32(in.ps_hash));
+        }
+        return;
+    }
+    if (!s.mask_logged) {
+        s.mask_logged = true;
+        std::printf("Ray tracing: moon shadow: mask %ux%u format %lu (%u candidates), depth %ux%u "
+                    "format %lu, scene %ux%u, light ps %08x\n",
+                    u32(mask.width), u32(mask.height), (unsigned long)mask.pixelFormat, candidates,
+                    u32(depth.width), u32(depth.height), (unsigned long)depth.pixelFormat,
+                    in.width, in.height, u32(in.ps_hash));
+    }
+    const u32 w = in.width ? std::min<u32>(in.width, u32(depth.width)) : u32(depth.width);
+    const u32 h = in.height ? std::min<u32>(in.height, u32(depth.height)) : u32(depth.height);
+    if (!w || !h || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        return;
+    }
+    s.build_proj = in.proj;
+    if (!Build(in.view, in.inv_view) || !ShadowsOn() || !(s.stages & 4u)) {
+        return; // the acceleration structures stay current while the shadows are off
+    }
+    // The mask's region: the scene, at the mask's resolution relative to the depth.
+    const float ratio = float(mask.width) / float(depth.width);
+    const u32 mw = std::max(1u, std::min<u32>(u32(w * ratio + 0.5f), u32(mask.width)));
+    const u32 mh = std::max(1u, std::min<u32>(u32(h * ratio + 0.5f), u32(mask.height)));
+    const u32 tw = (w + s.scale_shadow - 1) / s.scale_shadow;
+    const u32 th = (h + s.scale_shadow - 1) / s.scale_shadow;
+    id<MTLTexture> result = s.EnsureTarget(s.shadow_result, tw, th, "RtMoonShadow", scheduler);
+    const auto& pipelines = s.CompositePipelines(mask.pixelFormat);
+    id<MTLRenderPipelineState> pipeline = s.shadow_min ? pipelines.mask_min : pipelines.mask_replace;
+    if (!pipeline) {
+        return;
+    }
+    const auto light = s.ViewLight(in.view);
+    const TraceParams params{
+        .proj = in.proj,
+        .light = {light[0], light[1], light[2], s.max_dist},
+        .size = {float(w), float(h)},
+        .jitter = in.jitter,
+        .trace_size = {tw, th},
+        .mode = 3,
+        .scale = s.scale_shadow,
+        .range = s.range,
+        .bias = s.bias,
+        .frame = u32(s.frame),
+        .rays = s.rays,
+        .cone = s.cone,
+        .depth_tol = s.depth_tol,
+        .mask_size = {float(mw), float(mh)},
+        .to_world = s.world ? in.inv_view : IdentityRows(),
+        .ray_far = s.ray_far,
+        .ray_per_depth = s.ray_per_depth,
+    };
+    s.stats.shadow_frames += 1;
+    RecordTrace(params, (__bridge void*)depth, (__bridge void*)result, (__bridge void*)mask,
+                (__bridge void*)pipeline, true);
+}
+
+void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
+                       const std::array<float, 4>& proj, const std::array<float, 12>& view,
+                       const std::array<float, 12>& inv_view, const std::array<float, 2>& jitter) {
+    if (!enabled || impl->traced_debug || !depth_ptr || !width || !height) {
+        return;
+    }
+    Impl& s = *impl;
+    s.traced_debug = true;
+    id<MTLTexture> depth = (__bridge id<MTLTexture>)depth_ptr;
+    id<MTLTexture> color = (__bridge id<MTLTexture>)color_ptr;
+    if (proj[0] == 0.0f || proj[1] == 0.0f || depth.width < width || depth.height < height) {
+        return;
+    }
+    if (!s.built) {
+        s.build_proj = proj;
+    }
+    if (!Build(view, inv_view) || s.mode == 0 || !(s.stages & 4u)) {
+        return;
+    }
+    const u32 tw = (width + s.scale - 1) / s.scale, th = (height + s.scale - 1) / s.scale;
+    id<MTLTexture> result = s.EnsureTarget(s.debug_result, tw, th, "RtDebug", scheduler);
+    id<MTLRenderPipelineState> composite = nil;
+    if (color && color.textureType == MTLTextureType2D && color.width >= width &&
+        color.height >= height && (color.usage & MTLTextureUsageRenderTarget)) {
+        const auto& pipelines = s.CompositePipelines(color.pixelFormat);
+        composite = s.mode == 2 ? pipelines.multiply : pipelines.over;
+    }
+    if (!composite && !s.composite_warned) {
+        s.composite_warned = true;
+        std::printf("Ray tracing: debug view not composited (scene colour %ux%u format %lu usage "
+                    "%lu: not a 2D render target); tracing still runs\n",
+                    color ? u32(color.width) : 0, color ? u32(color.height) : 0,
+                    color ? (unsigned long)color.pixelFormat : 0ul,
+                    color ? (unsigned long)color.usage : 0ul);
+    }
+    const auto light = s.ViewLight(view);
+    const TraceParams params{
+        .proj = proj,
+        .light = {light[0], light[1], light[2], s.max_dist},
+        .size = {float(width), float(height)},
+        .jitter = jitter,
+        .trace_size = {tw, th},
+        .mode = s.mode,
+        .scale = s.scale,
+        .range = s.range,
+        .bias = s.bias,
+        .frame = u32(s.frame),
+        .rays = 1,
+        .cone = 0.0f,
+        .depth_tol = s.depth_tol,
+        .mask_size = {float(width), float(height)},
+        .to_world = s.world ? inv_view : IdentityRows(),
+    };
+    RecordTrace(params, depth_ptr, (__bridge void*)result, color_ptr, (__bridge void*)composite,
+                false);
+}
+
+} // namespace Vulkan

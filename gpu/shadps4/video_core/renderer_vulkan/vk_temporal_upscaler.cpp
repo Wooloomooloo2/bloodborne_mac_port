@@ -26,6 +26,7 @@
 #include "video_core/renderer_metal/mtl_shader.h"
 #include "video_core/renderer_metal/mtl_texture.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -848,6 +849,11 @@ void TemporalUpscaler::Run() {
         input_color = color.GetImage();
         input_depth = depth.GetImage();
     }
+    // bbport RT spike: build and trace at scene resolution before the upscale.
+    if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
+        rt->Trace(input_color, input_depth, w, h, camera_motion.CurrentProjection(),
+                  camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);
+    }
     if (BbSettings::Get().upscaler != BbSettings::UpscalerSpatial)
         camera_motion.RecordMotion(input_depth, motion_image.Get(), w, h);
     const bool has_reactive = mask_ready || RecordReactive(input_color);
@@ -1091,6 +1097,11 @@ void TemporalUpscaler::RunScaled() {
         depth_texture = depth.GetImage();
     }
     scheduler.EndRendering();
+    // bbport RT spike: build and trace at scene resolution before the upscale.
+    if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
+        rt->Trace(color_texture, depth_texture, w, h, camera_motion.CurrentProjection(),
+                  camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);
+    }
     if (BbSettings::Get().upscaler != BbSettings::UpscalerSpatial)
         camera_motion.RecordMotion(depth_texture, motion_image.Get(), w, h);
 
