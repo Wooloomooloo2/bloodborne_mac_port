@@ -286,13 +286,13 @@ if [[ ${1:-} == --test ]]; then
         out/gpu-arm64/taa-shader-test 2>&1 | grep -E 'PASS|FAIL|Assertion|regression' || { echo 'FAIL: taa-shader-test'; exit 1; }
         MTL_DEBUG_LAYER=1 out/gpu-arm64/taa-shader-test 2>&1 | grep -E 'PASS|FAIL|Assertion|regression' || { echo 'FAIL: taa-shader-test (validation)'; exit 1; }
         # Ray tracing in the renderer (Vulkan::RayTracing on a Metal::Device): live on/off keeps the
-    # scene built, nothing in the mask while off, Disable for the session; plain and validated.
-    ninja -C out/gpu-arm64 rt-renderer-test >/dev/null
-    out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
-    [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test'; exit 1; }
-    MTL_DEBUG_LAYER=1 out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
-    [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test (validation)'; exit 1; }
-    # Metal-native M5: fragment inputs the vertex stage does not write read as zero.
+        # scene built, nothing in the mask while off, Disable for the session; plain and validated.
+        ninja -C out/gpu-arm64 rt-renderer-test >/dev/null
+        out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
+        [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test'; exit 1; }
+        MTL_DEBUG_LAYER=1 out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
+        [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test (validation)'; exit 1; }
+        # Metal-native M5: fragment inputs the vertex stage does not write read as zero.
         ninja -C out/gpu-arm64 spirv-inputs-test >/dev/null
         out/gpu-arm64/spirv-inputs-test 2>&1 | grep -E 'PASS|FAIL|Assertion' || { echo 'FAIL: spirv-inputs-test'; exit 1; }
         # Metal-native M5: the pipeline key's depth/stencil formats follow the pass's attachment.

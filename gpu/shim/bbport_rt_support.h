@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdio>
 #include <string_view>
 
 namespace BbSettings {
@@ -47,6 +49,25 @@ inline bool ResolveRtStart(int ray_tracing, RtSupport support) noexcept {
     if (support == RtSupport::Unsupported || ray_tracing == RtOff) return false;
     if (ray_tracing == RtOn) return true;
     return support == RtSupport::Recommended;
+}
+
+/// The overlay's "Ray-traced moon shadows" row: whether the switch works, else why not.
+struct RtRowInfo {
+    bool usable;
+    const char* note; ///< "" when usable
+};
+inline RtRowInfo RtRow(RtSupport support, bool metal_renderer, bool created,
+                       bool unavailable) noexcept {
+    if (!metal_renderer) return {false, "Needs the Metal renderer"};
+    if (unavailable) return {false, "Unavailable this session (see log)"};
+    if (support == RtSupport::Unsupported) return {false, "Needs an M3 or newer"};
+    if (!created) return {false, "Needs the Metal renderer"};
+    return {true, ""};
+}
+
+/// The overlay's cost line: "Ray tracing: 1.3 ms".
+inline void RtCostLine(char* out, size_t size, float ms) noexcept {
+    std::snprintf(out, size, "Ray tracing: %.1f ms", double(ms));
 }
 
 } // namespace BbSettings

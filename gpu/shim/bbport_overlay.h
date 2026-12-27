@@ -41,6 +41,11 @@ bool Visible();
 /// (timing and saving only). Callers hold an autorelease pool.
 void Render(void* command_buffer, void* target, u32 width, u32 height);
 
+/// Window thread (F10): a short note in the top left corner for `milliseconds` (it keeps the
+/// overlay visible, so it shows with the FPS counter off). NoteActive: one is showing.
+void ShowNote(const char* text, int milliseconds = 2000);
+bool NoteActive();
+
 /// The menu or the game's text dialog is open: the game's input is held neutral.
 bool CapturesInput();
 

@@ -1081,7 +1081,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors != 0;
     motion_geometry = 0;
-    rt_gbuffer = !motion_draw && ray_tracing->Enabled() && PipelineCache::MotionCapable(Regs());
+    // Per-draw ray tracing work only once the shadows were first on (Capturing).
+    rt_gbuffer = !motion_draw && ray_tracing->Enabled() && RayTracing::Capturing() &&
+                 PipelineCache::MotionCapable(Regs());
 
     SetDrawEncoders(*pipeline);
     PrepareRenderState(pipeline);
@@ -1139,7 +1141,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bool skinned = false; // a character-size bone palette (ray tracing: refit every frame)
         std::array<float, 12> model{};
         bool has_model = false; // ray tracing: the model translation tells characters from trees
-        const bool rt_on = ray_tracing->Enabled();
+        const bool rt_on = ray_tracing->Enabled() && RayTracing::Capturing();
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
             const auto buffer = resource.GetSharp(vs);
@@ -1172,7 +1174,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         push_data.motion_param = 0;
         // bbport ray tracing: every G-buffer draw gets its key (the BLAS cache); positions are
         // stored only where object motion wants them or the ray tracer does.
-        const bool rt = ray_tracing->Enabled();
+        const bool rt = ray_tracing->Enabled() && RayTracing::Capturing();
         // Positions only for the ray tracer (menu object motion off): no vectors, so object
         // motion's own stores are not needed.
         const bool vectors = !RayTracing::PositionsOnly();

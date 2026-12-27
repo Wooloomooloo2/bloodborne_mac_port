@@ -30,6 +30,28 @@ static int Count(const std::string& text, const std::string& line) {
 
 int main() {
     using namespace BbSettings;
+    // The overlay row: why the switch is disabled (Task 4), and the cost line.
+    {
+        const auto off = [](RtSupport s, bool metal, bool created, bool unavailable) {
+            return RtRow(s, metal, created, unavailable);
+        };
+        assert(!off(RtSupport::Unsupported, true, false, false).usable);
+        assert(std::string(off(RtSupport::Unsupported, true, false, false).note) ==
+               "Needs an M3 or newer");
+        assert(!off(RtSupport::Offered, false, false, false).usable);
+        assert(std::string(off(RtSupport::Offered, false, false, false).note) ==
+               "Needs the Metal renderer");
+        assert(!off(RtSupport::Recommended, true, true, true).usable);
+        assert(std::string(off(RtSupport::Recommended, true, true, true).note) ==
+               "Unavailable this session (see log)");
+        assert(off(RtSupport::Offered, true, true, false).usable);
+        assert(off(RtSupport::Recommended, true, true, false).note[0] == 0);
+        char line[48];
+        RtCostLine(line, sizeof(line), 1.26f);
+        assert(std::string(line) == "Ray tracing: 1.3 ms");
+        RtCostLine(line, sizeof(line), 0.0f);
+        assert(std::string(line) == "Ray tracing: 0.0 ms");
+    }
     // Classification.
     for (const char* n : {"Apple M3 Pro", "Apple M4 Max", "Apple M3 Ultra", "Apple M6 Pro"})
         assert(ClassifyRtChip(n, true) == RtSupport::Recommended);

@@ -668,7 +668,13 @@ void RayTracing::SetShadows(bool on) noexcept {
     if (on && !Active()) {
         return; // not created, or off for the session
     }
-    BbSettings::Get().rt_live.store(on, std::memory_order_relaxed);
+    auto& live = BbSettings::Get().rt_live;
+    live.store(on, std::memory_order_relaxed);
+    // A Disable racing this call set Unavailable() before clearing rt_live: clear it again so
+    // "on" never outlives "unavailable".
+    if (on && Unavailable()) {
+        live.store(false, std::memory_order_relaxed);
+    }
 }
 
 bool RayTracing::ShadowsOn() noexcept {
@@ -928,6 +934,8 @@ void RayTracing::NoteVariant(VariantEvent event) noexcept {
 }
 
 void RayTracing::Disable(const char* reason) {
+    // Unavailable first: a SetShadows(true) racing this sees it and takes its store back.
+    const bool first = !g_unavailable.exchange(true);
     BbSettings::Get().rt_live.store(false, std::memory_order_relaxed);
     enabled = false;
     g_capture_all.store(false, std::memory_order_relaxed);
@@ -936,7 +944,7 @@ void RayTracing::Disable(const char* reason) {
         g_variants.reset();
     }
     g_cost_ms.store(0.0f, std::memory_order_relaxed);
-    if (!g_unavailable.exchange(true)) {
+    if (first) {
         std::printf("Ray tracing: off for this session (%s)\n", reason);
     }
     if (impl) {
@@ -2178,6 +2186,10 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
     if (color && color.textureType == MTLTextureType2D && color.width >= width &&
         color.height >= height && (color.usage & MTLTextureUsageRenderTarget)) {
         composite = s.CompositePipelines(color.pixelFormat).over;
+        if (!composite) {
+            Disable("debug composite pipeline creation failed");
+            return;
+        }
     }
     if (!composite && !s.composite_warned) {
         s.composite_warned = true;

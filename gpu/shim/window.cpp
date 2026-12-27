@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
+#include <chrono>
 #include <cstdio>
 // bbport: SDL3 window for the presenter (a CAMetalLayer on macOS; X11 or Wayland elsewhere).
 #include <cstdlib>
@@ -203,7 +204,41 @@ void WindowSDL::UpdateVisible() {
     }
 }
 
+namespace {
+/// F10 (and BB_RT_TOGGLE_TEST): flips the moon shadow and shows the 2 s corner note.
+void FlipRayTracing(const char* source) {
+    if (Vulkan::RayTracing::Unavailable()) {
+        BbOverlay::ShowNote("Ray tracing unavailable");
+        return;
+    }
+    Vulkan::RayTracing::ToggleShadows();
+    const bool on = Vulkan::RayTracing::ShadowsOn();
+    BbOverlay::ShowNote(on ? "Ray tracing on" : "Ray tracing off");
+    std::printf("Ray tracing: shadows %s (%s)\n", on ? "on" : "off", source);
+    std::fflush(stdout);
+}
+
+/// BB_RT_TOGGLE_TEST=<ms> (debug, unattended runs): flips the shadows every <ms> milliseconds
+/// from the window thread, where F10 is handled.
+void RayTracingToggleTest() {
+    static const long interval = [] {
+        const char* env = std::getenv("BB_RT_TOGGLE_TEST");
+        return env ? std::strtol(env, nullptr, 10) : 0L;
+    }();
+    if (interval <= 0 || !Vulkan::RayTracing::Active()) {
+        return;
+    }
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last >= std::chrono::milliseconds(interval)) {
+        last = now;
+        FlipRayTracing("BB_RT_TOGGLE_TEST");
+    }
+}
+} // namespace
+
 bool WindowSDL::PollEvents() {
+    RayTracingToggleTest();
     {
         std::scoped_lock lock{text_mutex};
         if (text_requested) { // SDL text input must be toggled from the window thread
@@ -248,12 +283,13 @@ bool WindowSDL::PollEvents() {
         if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
             SDL_OpenGamepad(event.gdevice.which);
         }
-        // bbport RT spike: F10 flips the ray-traced moon shadow (BB_RT=1 BB_RT_SHADOWS=1). On
-        // Mac keyboards F10 needs fn unless the F keys are standard function keys. The overlay
-        // can drive the same switch (Vulkan::RayTracing::SetShadows / ShadowsOn).
+        // bbport: F10 flips the ray-traced moon shadow live (not saved). On Mac keyboards F10
+        // needs fn unless the F keys are standard function keys. The overlay drives the same
+        // switch (Vulkan::RayTracing::SetShadows / ShadowsOn).
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-            event.key.scancode == SDL_SCANCODE_F10 && Vulkan::RayTracing::Active()) {
-            Vulkan::RayTracing::ToggleShadows();
+            event.key.scancode == SDL_SCANCODE_F10 &&
+            (Vulkan::RayTracing::Active() || Vulkan::RayTracing::Unavailable())) {
+            FlipRayTracing("F10");
             continue;
         }
         if (BbOverlay::HandleEvent(event) || BbMouse::HandleEvent(window, event)) {

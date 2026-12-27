@@ -18,6 +18,7 @@
 #include "bbport_settings.h"
 #include "bbport_overlay_metal.h"
 #include "imgui.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 // DejaVu Sans, embedded (third_party/fonts, Bitstream Vera license): Latin, Cyrillic and
@@ -78,6 +79,10 @@ std::atomic<bool> held_sticks{false};
 // The game's text dialog (ImeDialog): set from the window thread, drawn by the present thread.
 std::atomic<bool> prompt_active{false};
 std::mutex prompt_mutex;
+// A short corner note (ShowNote): text and expiry, set by the window thread, read when drawing.
+std::mutex note_mutex;
+std::string note_text;
+std::chrono::steady_clock::time_point note_until;
 std::string prompt_title, prompt_text;
 
 bool IsMenuToggle(const SDL_KeyboardEvent& key) {
@@ -642,6 +647,44 @@ enum Tab : int { TabDisplay = 0, TabGraphics, TabAdvanced, TabCount };
 int current_tab = TabDisplay;
 std::atomic<bool> gamepad_in_use{false}; // last menu input came from a pad: show L1/R1 hints
 
+/// Ray-traced moon shadows: the live switch (also F10; not saved, the launcher's ray_tracing
+/// is the start state), the quality (saved) and the GPU cost while on.
+void RayTracingCard() {
+    auto& s = BbSettings::Get();
+    BeginCard("Ray tracing");
+    const auto row = BbSettings::RtRow(BbSettings::RtSupport(s.rt_support.load()), true,
+                                       Vulkan::RayTracing::Active(),
+                                       Vulkan::RayTracing::Unavailable());
+    bool on = Vulkan::RayTracing::ShadowsOn();
+    ImGui::BeginDisabled(!row.usable);
+    if (ToggleRow("Ray-traced moon shadows", &on)) {
+        Vulkan::RayTracing::SetShadows(on);
+        if (menu_trace) {
+            std::printf("menu: ray-traced moon shadows -> %d\n", int(on));
+        }
+    }
+    ImGui::EndDisabled();
+    if (!row.usable) {
+        DisabledReason(row.note);
+    } else {
+        HintBelow("Traces the moon's shadow with the GPU's ray tracing hardware instead of the "
+                  "game's shadow map. F10 flips it too. Not saved: the launcher's setting is "
+                  "the start state.");
+        static const char* qualities[] = {"Low", "Medium", "High"};
+        if (const int picked = Segmented("rtquality", qualities, 3,
+                                         std::clamp(s.rt_quality.load(), 0, 2));
+            picked >= 0) {
+            Store(s.rt_quality, picked, true);
+        }
+        if (on) {
+            char line[48];
+            BbSettings::RtCostLine(line, sizeof(line), Vulkan::RayTracing::LastCostMs());
+            ValueRow("Cost", line);
+        }
+    }
+    EndCard();
+}
+
 void DisplayTab(BbSettings::Values& s) {
     const char* wide = std::getenv("BB_ULTRAWIDE_RES");
     const bool native_wide = wide && wide[0];
@@ -821,6 +864,8 @@ void DisplayTab(BbSettings::Values& s) {
               "ProMotion displays when the game holds the cap, but about one frame more input "
               "lag. No effect below the cap.");
     EndCard();
+
+    RayTracingCard();
 
     BeginCard("Overlay");
     Toggle("FPS counter in corner", s.show_fps);
@@ -1242,6 +1287,32 @@ void FpsCounter() {
     ImGui::PopStyleVar(4);
 }
 
+/// ShowNote's text, top left, until it expires.
+void CornerNote() {
+    std::string text;
+    {
+        std::scoped_lock lock{note_mutex};
+        if (std::chrono::steady_clock::now() >= note_until) {
+            return;
+        }
+        text = note_text;
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float pad = 14.0f * base_scale;
+    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + pad, viewport->WorkPos.y + pad));
+    ImGui::SetNextWindowBgAlpha(0.62f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f * base_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f, 7.0f) * base_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::Begin("##note", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(text.c_str());
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+}
+
 /// The game's text dialog: prompt, the text typed so far and the keys, centred over the frame.
 void TextPrompt() {
     std::string title, text;
@@ -1579,7 +1650,19 @@ bool HandleEvent(const SDL_Event& event) {
 }
 
 bool Visible() {
-    return initialized && (menu_open || prompt_active || BbSettings::Get().show_fps);
+    return initialized &&
+           (menu_open || prompt_active || BbSettings::Get().show_fps || NoteActive());
+}
+
+bool NoteActive() {
+    std::scoped_lock lock{note_mutex};
+    return std::chrono::steady_clock::now() < note_until;
+}
+
+void ShowNote(const char* text, int milliseconds) {
+    std::scoped_lock lock{note_mutex};
+    note_text = text;
+    note_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
 }
 
 void SetTextPrompt(bool active, const std::string& prompt, const std::string& text) {
@@ -1757,6 +1840,7 @@ void Render(void* command_buffer, void* target, u32 width, u32 height) {
         if (prompt_active && !menu_open) {
             TextPrompt();
         }
+        CornerNote();
         if (menu_trace && (io.MouseClicked[0] || io.MouseReleased[0])) {
             std::printf("menu: frame sees %s at %.0f,%.0f, over a control: %s, control "
                         "active: %s\n",

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
@@ -368,6 +369,13 @@ void TestRenderer() {
     RayTracing::SetShadows(true);
     RayTracing::ToggleShadows();
     CHECK(!settings.rt_live, "unavailable: SetShadows/ToggleShadows refused");
+    CHECK(!RayTracing::Capturing(), "unavailable: not capturing");
+    {
+        const auto row = BbSettings::RtRow(BbSettings::RtSupport(settings.rt_support.load()), true,
+                                           RayTracing::Active(), RayTracing::Unavailable());
+        CHECK(!row.usable && std::string(row.note) == "Unavailable this session (see log)",
+              "overlay row after Disable: usable %d, note '%s'", int(row.usable), row.note);
+    }
     frame(true);
     CHECK(rt.GetCounters().traces == 2, "unavailable: no trace");
     std::printf("rt-renderer-test: renderer cases done\n");

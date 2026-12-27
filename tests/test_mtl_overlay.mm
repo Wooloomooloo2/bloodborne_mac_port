@@ -237,7 +237,41 @@ int main() {
         usleep(400 * 1000);
         Present(t, true);
         Expect(SavedUpscalerIs(config, "metalfx"), "returning to temporal saves metalfx");
+        // Ray tracing (Task 4): the live on/off is never saved, the startup choice survives an
+        // overlay save, the quality is saved.
+        s.ray_tracing = BbSettings::RtOff;
+        s.rt_live = true;
+        s.rt_quality = BbSettings::RtHigh;
+        Click(t, spatial_x, upscaler_y); // any change: saves
+        usleep(400 * 1000);
+        Present(t, true);
         BbOverlay::HandleEvent(Key(SDLK_ESCAPE, SDL_KMOD_NONE, true));
+        {
+            char text[8192] = {};
+            FILE* file = std::fopen(config, "r");
+            const size_t n = file ? std::fread(text, 1, sizeof(text) - 1, file) : 0;
+            if (file) std::fclose(file);
+            text[n] = 0;
+            Expect(std::strstr(text, "\nray_tracing=off\n") != nullptr,
+                   "a save keeps the startup ray_tracing, not the live state");
+            Expect(std::strstr(text, "\nray_tracing_quality=high\n") != nullptr,
+                   "the quality is saved");
+        }
+        s.rt_live = false;
+
+        // F10's corner note: shows with the FPS counter off, top left, then expires.
+        Expect(!BbOverlay::Visible(), "nothing visible before the note");
+        BbOverlay::ShowNote("Ray tracing on", 300);
+        Expect(BbOverlay::Visible() && BbOverlay::NoteActive(), "the note makes the overlay visible");
+        for (int i = 0; i < 4; ++i) {
+            Present(t, true);
+        }
+        Expect(Changed(t, 0, 0, 400, 90) > 0.05, "the note is drawn top left");
+        Expect(Changed(t, Width - 320, 0, Width, 90) == 0.0, "the note leaves the top right");
+        usleep(400 * 1000);
+        Expect(!BbOverlay::NoteActive() && !BbOverlay::Visible(), "the note expires");
+        Present(t, true);
+        Expect(Changed(t, 0, 0, Width, Height) == 0.0, "an expired note draws nothing");
     }
     std::remove(config);
     if (failures) {
