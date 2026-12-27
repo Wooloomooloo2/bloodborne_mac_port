@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport SPIKE: hardware ray tracing in the native Metal renderer (mtl_ray_tracing.h,
-// docs/spikes/RT_METAL_SPIKE.md). Adapted from Joao vitor alves' Vulkan path tracer for the
-// Windows port (GPL-2.0, github.com/Joaovitor404silva/bloodborne-pc-path-tracing): the gather
-// maths (rt/rt_geometry.h GatherTriangle, host_shaders/rt_gather.comp), the BLAS cache design
-// (rt/rt_blas_cache.h: draws keyed by object motion's identity, BLAS kept in the view space of
-// the frame that built it, TLAS instance transform view_now * inverse(view_built), eviction of
-// unused entries) and the light data (rt_lights.h: cbLight's 288-byte LightSetParam sets, float4
-// [0] the world-space light direction; the shadowed directional draw's screen-space mask). The
-// Metal plumbing, refits, capture on demand and the budget here are our own.
+// bbport: ray-traced moon shadows in the native Metal renderer (mtl_ray_tracing.h; history in
+// docs/spikes/RT_METAL_SPIKE.md).
+//
+// Credits. Ideas adapted from Joao vitor alves' Vulkan path tracer for the Windows port
+// (GPL-2.0, github.com/Joaovitor404silva/bloodborne-pc-path-tracing):
+//  - the gather maths: clip -> view as (x / xs, y / ys, w) from the positions object motion
+//    stores (rt/rt_geometry.h GatherTriangle, host_shaders/rt_gather.comp);
+//  - the BLAS cache design: draws keyed by object motion's identity, eviction of unused entries
+//    (rt/rt_blas_cache.h);
+//  - the light data: cbLight's 288-byte LightSetParam sets, float4 [0] the world-space light
+//    direction, and the shadowed directional draw's screen-space mask (rt_lights.h).
+// The Metal plumbing, world-space structures, refits, capture on demand, the time budget, the
+// fade, the quality levels and the live on/off are our own.
 
 #import <Metal/Metal.h>
 
@@ -39,15 +43,15 @@
 
 namespace Vulkan {
 
-using namespace RtSpike;
+using namespace RtShaders;
 
 namespace {
 
-std::atomic<bool> g_active{false};
+std::atomic<bool> g_created{false};     ///< created this session (pipeline-side flags)
+std::atomic<bool> g_unavailable{false}; ///< Disable ran: off for the rest of the session
 std::atomic<RayTracing*> g_instance{nullptr};
 std::atomic<bool> g_capture_all{false};
-std::atomic<bool> g_shadows{false};
-std::atomic<u32> g_off{0};
+std::atomic<float> g_cost_ms{0.0f};     ///< RayTracing::LastCostMs
 std::atomic<bool> g_positions_only{false};
 std::atomic<bool> g_per_draw{false};
 std::atomic<u32> g_variant_events[3]{}; ///< RayTracing::VariantEvent counts since the last frame
@@ -83,15 +87,6 @@ float EnvFloat(const char* name, float fallback) {
     const char* value = Env(name);
     return value ? std::strtof(value, nullptr) : fallback;
 }
-bool EnvVec3(const char* name, std::array<float, 3>& out) {
-    const char* value = Env(name);
-    float x, y, z;
-    if (!value || std::sscanf(value, "%f,%f,%f", &x, &y, &z) != 3) {
-        return false;
-    }
-    out = {x, y, z};
-    return true;
-}
 std::array<float, 3> Normalize(std::array<float, 3> v) {
     const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (!(len > 0.0f)) {
@@ -108,6 +103,13 @@ std::array<float, 3> RotateToView(const std::array<float, 12>& view, const std::
 u64 Align(u64 value, u64 alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
+
+/// The game's shadowed directional light (DDirLightShadowed1) pixel shader.
+constexpr u32 ShadowedLightPs = 0xd92266b9u;
+/// The light toward which shadows are traced before the game's moon was seen (view space: above,
+/// a little right and ahead).
+constexpr std::array<float, 3> FallbackLight{0.25f, 0.9f, 0.35f};
+const char* const QualityNames[] = {"low", "medium", "high"};
 
 bool IsDepthFormat(MTLPixelFormat f) {
     switch (f) {
@@ -189,7 +191,8 @@ struct RayTracing::Impl {
     id<MTLLibrary> library;
     id<MTLComputePipelineState> gather_pso, trace_pso;
     struct Composite {
-        id<MTLRenderPipelineState> over, multiply, mask_replace, mask_min;
+        id<MTLRenderPipelineState> over, mask_replace, mask_min;
+        bool ok = false; ///< every pipeline was created
     };
     std::unordered_map<u64, Composite> composites; ///< by colour pixel format
     id<MTLBuffer> soup, scratch, records, instances, tlas_scratch;
@@ -204,7 +207,7 @@ struct RayTracing::Impl {
     MTLAccelerationStructureInstanceDescriptor* instances_mapped = nullptr;
 
     // Settings.
-    u32 capacity = 0, mode = 2, scale = 1, capture = 2, capture_every = 0, stages = 7;
+    u32 capacity = 0, mode = 0, scale = 1, capture = 2, capture_every = 0;
     u32 build_budget = 0, refit_budget = 0, refresh = 0, evict_frames = 120;
     u32 other_every = 4;      ///< BB_RT_FOLIAGE_EVERY: refit cadence of non-character draws
     // Character classification (BB_RT_CLASSIFY): a single-instance skeleton draw is a character
@@ -233,7 +236,7 @@ struct RayTracing::Impl {
                misses = 0, deferred = 0, nopos = 0, staggered = 0, stale = 0, over_budget = 0,
                load_frame = 0, instances = 0, want = 0, switches = 0, budget_units = 0, units = 0,
                oversize = 0, miss_new = 0, miss_waiting = 0, miss_evicted = 0, miss_moved = 0,
-               too_large = 0, missing_tris = 0, blend = 0;
+               too_large = 0, missing_tris = 0, blend = 0, live = 0;
     } fc;
     struct Row {
         u64 frame = 0;
@@ -254,14 +257,14 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
                              c.load_frame, c.instances, c.want, c.switches, r.events[0],
                              r.events[1], r.events[2], c.budget_units, c.units, k_ms * 1e6,
                              c.oversize, c.miss_new, c.miss_waiting, c.miss_evicted, c.miss_moved,
-                             c.too_large, c.missing_tris, c.blend);
+                             c.too_large, c.missing_tris, c.blend, c.live);
             }
             rows.pop_front();
         }
@@ -272,9 +275,6 @@ struct RayTracing::Impl {
     bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
     u64 scratch_bytes = 0, pool_cap = 0;
     float range = 50.0f, bias = 0.02f, max_dist = 150.0f, flip_y = 1.0f;
-    /// BB_RT_SPACE: BLASes in world space (default; every instance has the identity transform
-    /// and rays move to world space) or the view space of the frame that built them ("view").
-    bool world = true;
     u32 oversize_every = 8;  ///< BB_RT_OVERSIZE_EVERY: one build over the budget per N frames
     u64 last_oversize = 0;
     // While the cache fills (more than fill_misses misses last frame): fill_ms instead of
@@ -286,29 +286,34 @@ struct RayTracing::Impl {
     // triangles at which the traced shadow is fully faded out), so nothing pops in.
     double miss_tris = 300000.0, blend = 0.0;
     float ray_far = 400.0f, ray_per_depth = 1.0f; ///< BB_RT_SHADOW_RAY_FAR / _PER_DEPTH
-    bool key_by_place = false; ///< BB_RT_KEY=place: static draws keyed by model translation
     // Miss reasons.
     std::unordered_map<DrawKey, u64, DrawKeyHash> seen;      ///< last frame each key was drawn
     std::unordered_set<DrawKey, DrawKeyHash> evicted_keys;
     std::unordered_map<u64, u32> cached_base;                ///< cache entries per draw (no place)
     static u64 BaseHash(const DrawKey& key) { return DrawKeyHash{}(DrawKey{key.draw, 0}); }
-    std::array<float, 3> light{};
-    bool light_world = false, light_env = false;
-    // Moon shadow (BB_RT_SHADOWS).
-    bool shadows_env = false, shadow_min = false, use_game_light = true, negate_light = false,
-         log_light = false;
-    u32 rays = 2, light_set = 0, light_ps = 0xd92266b9u, scale_shadow = 1;
+    // Moon shadow. Quality (QualityFor(rt_quality), read each frame) unless overridden by
+    // BB_RT_SHADOW_SCALE / BB_RT_SHADOW_RAYS / BB_RT_BUDGET_MS (0 in env_*: not set).
+    bool shadow_min = false, log_light = false;
+    u32 rays = 2, scale_shadow = 2;
+    u32 env_scale = 0, env_rays = 0;
+    float env_budget = -1.0f;
+    int quality = -1; ///< the level last applied (log on change)
     s32 mask_override = -1;
     float cone = 0.0f, depth_tol = 0.02f, strength = 1.0f;
     std::unordered_set<u64> logged_light;
     std::array<float, 3> game_light{}; ///< world direction toward the moon (cbLight set)
     u64 game_light_frame = 0;
-    bool mask_warned = false, mask_logged = false, shadows_logged = false;
+    bool mask_warned = false, mask_logged = false;
+
+    // Totals (RayTracing::Counters) and the cost for the overlay (last 30 timed frames).
+    u64 total_builds = 0, total_refits = 0, total_traces = 0;
+    std::array<float, 30> cost{};
+    u32 cost_count = 0, cost_next = 0;
+    bool shadows_logged = false, live_seen = false;
 
     // The cache.
     struct Entry {
         id<MTLAccelerationStructure> blas;
-        std::array<float, 12> inv_view_built{}; ///< view to world of the frame that built it
         u64 palette = 0;
         u64 last_used = 0, built_frame = 0;
         u64 bytes = 0, refit_scratch = 0;
@@ -488,12 +493,40 @@ struct RayTracing::Impl {
     const Composite& CompositePipelines(MTLPixelFormat format);
     id<MTLTexture> EnsureTarget(Target& t, u32 w, u32 h, const char* label, Scheduler& scheduler);
     /// The light toward which shadows are traced, in this frame's view space: the game's moon
-    /// when a directional light draw gave it lately, else BB_RT_LIGHT_DIR / BB_RT_LIGHT_WORLD.
+    /// when a directional light draw gave it lately, else a fixed view-space direction.
     std::array<float, 3> ViewLight(const std::array<float, 12>& view) const {
-        if (use_game_light && game_light_frame && game_light_frame + 2 >= frame) {
+        if (game_light_frame && game_light_frame + 2 >= frame) {
             return RotateToView(view, game_light);
         }
-        return light_world ? RotateToView(view, light) : light;
+        return Normalize(FallbackLight);
+    }
+    /// This frame's quality: the table entry for rt_quality, then the debug overrides.
+    void ApplyQuality() {
+        const int level = std::clamp(BbSettings::Get().rt_quality.load(std::memory_order_relaxed),
+                                     int(BbSettings::RtLow), int(BbSettings::RtHigh));
+        const RtQuality q = QualityFor(level);
+        scale_shadow = env_scale ? env_scale : q.scale;
+        rays = env_rays ? env_rays : q.rays;
+        budget_ms = env_budget >= 0.0f ? env_budget : q.budget_ms;
+        if (level != quality) {
+            quality = level;
+            std::printf("Ray tracing: quality %s (shadow trace 1/%u resolution, %u rays, build "
+                        "budget %.2f ms%s)\n",
+                        QualityNames[level], scale_shadow, rays, budget_ms,
+                        env_scale || env_rays || env_budget >= 0.0f
+                            ? "; BB_RT_SHADOW_SCALE/_RAYS/BB_RT_BUDGET_MS override the table"
+                            : "");
+        }
+    }
+    void AddCost(float ms) {
+        cost[cost_next] = ms;
+        cost_next = (cost_next + 1) % u32(cost.size());
+        cost_count = std::min<u32>(cost_count + 1, u32(cost.size()));
+        float sum = 0.0f;
+        for (u32 i = 0; i < cost_count; ++i) {
+            sum += cost[i];
+        }
+        g_cost_ms.store(sum / float(cost_count), std::memory_order_relaxed);
     }
 };
 
@@ -502,11 +535,13 @@ const RayTracing::Impl::Composite& RayTracing::Impl::CompositePipelines(MTLPixel
     if (it != composites.end()) {
         return it->second;
     }
+    // 0: the debug view's composite (over), 1: the mask (replace), 2: the mask (min).
     Composite c{};
-    for (int m = 0; m < 4; ++m) {
+    c.ok = true;
+    for (int m = 0; m < 3; ++m) {
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [library newFunctionWithName:@"rt_fs_vertex"];
-        d.fragmentFunction = [library newFunctionWithName:m < 2 ? @"rt_composite" : @"rt_mask"];
+        d.fragmentFunction = [library newFunctionWithName:m == 0 ? @"rt_composite" : @"rt_mask"];
         MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
         a.pixelFormat = format;
         a.blendingEnabled = YES;
@@ -514,20 +549,16 @@ const RayTracing::Impl::Composite& RayTracing::Impl::CompositePipelines(MTLPixel
         a.alphaBlendOperation = MTLBlendOperationAdd;
         a.sourceAlphaBlendFactor = MTLBlendFactorZero;
         a.destinationAlphaBlendFactor = MTLBlendFactorOne;
-        if (m < 2) {
+        if (m == 0) {
             // RGB only: the scene colour's alpha carries data for the post.
             a.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
-            if (m == 0) { // over: src * a + dst * (1 - a)
-                a.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-                a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            } else { // multiply: dst * src
-                a.sourceRGBBlendFactor = MTLBlendFactorZero;
-                a.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
-            }
+            // over: src * a + dst * (1 - a)
+            a.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            a.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         } else {
             // The mask's blue channel (.z, cascade shadow) only; .x SSAO and .w stay.
             a.writeMask = MTLColorWriteMaskBlue;
-            if (m == 2) { // replace, by the blend colour (strength): src * k + dst * (1 - k)
+            if (m == 1) { // replace, by the blend colour (strength): src * k + dst * (1 - k)
                 a.sourceRGBBlendFactor = MTLBlendFactorBlendColor;
                 a.destinationRGBBlendFactor = MTLBlendFactorOneMinusBlendColor;
             } else { // min(game cascade, traced)
@@ -541,8 +572,9 @@ const RayTracing::Impl::Composite& RayTracing::Impl::CompositePipelines(MTLPixel
         if (!state) {
             std::printf("Ray tracing: composite pipeline %d for format %lu: %s\n", m,
                         (unsigned long)format, error ? error.localizedDescription.UTF8String : "?");
+            c.ok = false;
         }
-        (m == 0 ? c.over : m == 1 ? c.multiply : m == 2 ? c.mask_replace : c.mask_min) = state;
+        (m == 0 ? c.over : m == 1 ? c.mask_replace : c.mask_min) = state;
     }
     return composites.emplace(u64(format), c).first->second;
 }
@@ -563,6 +595,10 @@ id<MTLTexture> RayTracing::Impl::EnsureTarget(Target& t, u32 w, u32 h, const cha
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     t.texture = [dev newTextureWithDescriptor:d];
+    if (!t.texture) {
+        t.width = t.height = 0;
+        return nil;
+    }
     t.texture.label = @(label);
     t.width = w;
     t.height = h;
@@ -571,28 +607,34 @@ id<MTLTexture> RayTracing::Impl::EnsureTarget(Target& t, u32 w, u32 h, const cha
 }
 
 bool RayTracing::Active() noexcept {
-    return g_active.load(std::memory_order_relaxed);
+    return g_created.load(std::memory_order_relaxed) &&
+           !g_unavailable.load(std::memory_order_relaxed);
+}
+
+bool RayTracing::Unavailable() noexcept {
+    return g_unavailable.load(std::memory_order_relaxed);
 }
 
 RayTracing* RayTracing::Instance() noexcept {
-    return g_active.load(std::memory_order_relaxed) ? g_instance.load(std::memory_order_relaxed)
-                                                    : nullptr;
+    return Active() ? g_instance.load(std::memory_order_relaxed) : nullptr;
 }
 
-bool RayTracing::Off(u32 bits) noexcept {
-    return (g_off.load(std::memory_order_relaxed) & bits) != 0;
-}
-
+// The pipeline-side flags stay as created for the session (a failure stops the ray tracer's
+// wants, never the pipelines' kind mid-session).
 bool RayTracing::PositionsOnly() noexcept {
-    return g_active.load(std::memory_order_relaxed) &&
+    return g_created.load(std::memory_order_relaxed) &&
            g_positions_only.load(std::memory_order_relaxed);
 }
 
 bool RayTracing::PerDrawVariants() noexcept {
-    return g_active.load(std::memory_order_relaxed) && g_per_draw.load(std::memory_order_relaxed);
+    return g_created.load(std::memory_order_relaxed) &&
+           g_per_draw.load(std::memory_order_relaxed);
 }
 
 bool RayTracing::WantsVariant(u64 vs, u64 index_base, u32 index_count, u32 instances) {
+    if (g_unavailable.load(std::memory_order_relaxed)) {
+        return false;
+    }
     if (g_capture_all.load(std::memory_order_relaxed)) {
         return true;
     }
@@ -605,20 +647,36 @@ bool RayTracing::WantsVariant(u64 vs, u64 index_base, u32 index_count, u32 insta
 }
 
 bool RayTracing::CaptureAll() noexcept {
-    return g_active.load(std::memory_order_relaxed) &&
-           g_capture_all.load(std::memory_order_relaxed);
+    return Active() && g_capture_all.load(std::memory_order_relaxed);
 }
 
 void RayTracing::ToggleShadows() noexcept {
-    g_shadows.store(!g_shadows.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    SetShadows(!ShadowsOn());
 }
 
 void RayTracing::SetShadows(bool on) noexcept {
-    g_shadows.store(on, std::memory_order_relaxed);
+    if (on && !Active()) {
+        return; // not created, or off for the session
+    }
+    BbSettings::Get().rt_live.store(on, std::memory_order_relaxed);
 }
 
 bool RayTracing::ShadowsOn() noexcept {
-    return g_shadows.load(std::memory_order_relaxed);
+    return BbSettings::Get().rt_live.load(std::memory_order_relaxed);
+}
+
+float RayTracing::LastCostMs() noexcept {
+    return g_cost_ms.load(std::memory_order_relaxed);
+}
+
+RayTracing::Counters RayTracing::GetCounters() const noexcept {
+    if (!impl) {
+        return {};
+    }
+    return {.builds = impl->total_builds,
+            .refits = impl->total_refits,
+            .traces = impl->total_traces,
+            .cached = u32(impl->cache.size())};
 }
 
 static bool DefaultCapacities() {
@@ -637,25 +695,37 @@ u32 RayTracing::ParamsPerFrame(u32 normal) {
 
 RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     : device{device_}, scheduler{scheduler_} {
-    if (!EnvOn("BB_RT")) {
+    auto& settings = BbSettings::Get();
+    settings.rt_live = false;
+    id<MTLDevice> dev = device.GetImpl().device;
+    const bool hardware = [dev supportsRaytracing];
+    const bool apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
+    BbSettings::RtSupport support = BbSettings::ClassifyRtChip(device.Name(), apple9);
+    // BB_RT_FORCE=1 (debug): an older GPU with Metal ray tracing but no hardware for it.
+    const bool forced = hardware && !apple9 && EnvOn("BB_RT_FORCE");
+    if (forced) {
+        support = BbSettings::RtSupport::Offered;
+    }
+    if (!hardware) {
+        support = BbSettings::RtSupport::Unsupported;
+    }
+    settings.rt_support = int(support);
+    if (support == BbSettings::RtSupport::Unsupported) {
+        std::printf("Ray tracing: not available (%s: hardware ray tracing needs an M3 or newer; "
+                    "BB_RT_FORCE=1 runs it anyway where Metal can trace)\n",
+                    device.Name().c_str());
         return;
     }
+    const int start_choice = settings.ray_tracing.load();
+    const bool start = BbSettings::ResolveRtStart(start_choice, support);
+
     impl = std::make_unique<Impl>();
     Impl& s = *impl;
-    s.dev = device.GetImpl().device;
-    if (![s.dev supportsRaytracing]) {
-        std::printf("Ray tracing: off (%s has no Metal ray tracing)\n", device.Name().c_str());
+    s.dev = dev;
+    const auto fail = [&](const char* reason) {
+        Disable(reason);
         impl.reset();
-        return;
-    }
-    const bool apple9 = [s.dev supportsFamily:MTLGPUFamilyApple9];
-    if (!apple9 && !EnvOn("BB_RT_FORCE")) {
-        std::printf("Ray tracing: off (%s is not an Apple9 GPU: hardware ray tracing needs M3 or "
-                    "newer; BB_RT_FORCE=1 runs it anyway)\n",
-                    device.Name().c_str());
-        impl.reset();
-        return;
-    }
+    };
 
     s.capacity = std::clamp(EnvU32("BB_RT_TRIANGLES", 4u << 20), 1024u, 64u << 20);
     s.build_budget = EnvU32("BB_RT_BUILD_BUDGET", 250000);
@@ -667,7 +737,17 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
     s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 4), 1u);
     s.classify = !EnvOff("BB_RT_CLASSIFY");
-    s.budget_ms = std::max(0.0f, EnvFloat("BB_RT_BUDGET_MS", 1.0f));
+    // Quality overrides (debug): when set they replace the table's values.
+    if (Env("BB_RT_BUDGET_MS")) {
+        s.env_budget = std::max(0.0f, EnvFloat("BB_RT_BUDGET_MS", 1.0f));
+    }
+    if (Env("BB_RT_SHADOW_SCALE")) {
+        s.env_scale = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 2), 1u, 4u);
+    }
+    if (Env("BB_RT_SHADOW_RAYS")) {
+        s.env_rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
+    }
+    s.ApplyQuality();
     s.build_weight = std::max(0.1f, EnvFloat("BB_RT_BUILD_WEIGHT", 6.5f));
     if (const char* path = Env("BB_RT_CSV")) {
         s.csv = std::fopen(path, "w");
@@ -678,7 +758,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "over_budget,load_frame,instances,want,switches,variant_compiles,"
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
-                         "blend\n");
+                         "blend,live\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -703,20 +783,16 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     parse_list("BB_RT_FOLIAGE_VS", s.force_foliage);
     parse_list("BB_RT_CHARACTER_VS", s.force_character);
     s.log_refits = EnvOn("BB_RT_LOG_REFITS");
-    g_off.store(EnvU32("BB_RT_OFF", 0));
-    g_positions_only.store(!BbSettings::Get().object_motion && !EnvOn("BB_RT_VECTORS"));
+    g_positions_only.store(!settings.object_motion && !EnvOn("BB_RT_VECTORS"));
     s.capture_every = EnvU32("BB_RT_CAPTURE_EVERY", 0);
     s.per_draw = s.capture == 2 && g_positions_only.load() && !EnvOff("BB_RT_PERDRAW");
     g_per_draw.store(s.per_draw);
-    s.stages = EnvU32("BB_RT_STAGES", 7) & 7u;
-    s.shadows_env = EnvOn("BB_RT_SHADOWS");
-    s.mode = std::min(EnvU32("BB_RT_DEBUG", s.shadows_env ? 0 : 2), 2u);
+    // BB_RT_DEBUG=1: the primary-ray distance view over the scene while the shadows are on.
+    s.mode = std::min(EnvU32("BB_RT_DEBUG", 0), 1u);
     s.scale = std::clamp(EnvU32("BB_RT_SCALE", 1), 1u, 4u);
-    s.scale_shadow = std::clamp(EnvU32("BB_RT_SHADOW_SCALE", 2), 1u, 4u);
     s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
     s.bias = EnvFloat("BB_RT_BIAS", 0.02f);
     s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
-    s.world = !(Env("BB_RT_SPACE") && std::strcmp(Env("BB_RT_SPACE"), "view") == 0);
     s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
     s.fill_ms = std::max(0.0f, EnvFloat("BB_RT_FILL_MS", 4.0f));
     s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
@@ -724,9 +800,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.miss_tris = std::max(1.0f, EnvFloat("BB_RT_MISS_TRIS", 300000.0f));
     s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
     s.ray_per_depth = EnvFloat("BB_RT_SHADOW_RAY_PER_DEPTH", 1.0f);
-    s.key_by_place = Env("BB_RT_KEY") && std::strcmp(Env("BB_RT_KEY"), "place") == 0;
     s.flip_y = EnvOn("BB_RT_FLIP_Y") ? -1.0f : 1.0f;
-    s.rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
     // The moon's disc: 1.5 degrees across by default (angular radius 0.75 degrees).
     s.cone = std::tan(std::clamp(EnvFloat("BB_RT_SHADOW_DISC", 1.5f), 0.0f, 20.0f) * 0.5f *
                       3.14159265f / 180.0f);
@@ -734,19 +808,10 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
     s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
     s.mask_override = Env("BB_RT_SHADOW_MASK") ? s32(EnvU32("BB_RT_SHADOW_MASK", 0)) : -1;
-    s.light_set = EnvU32("BB_RT_LIGHT_SET", 0);
-    s.light_ps = EnvU32("BB_RT_LIGHT_PS", 0xd92266b9u);
-    s.negate_light = EnvOn("BB_RT_LIGHT_NEGATE");
-    s.use_game_light = !EnvOff("BB_RT_LIGHT_GAME");
     s.log_light = EnvOn("BB_RT_LOG_LIGHT");
-    std::array<float, 3> dir{0.25f, 0.9f, 0.35f}; // view space: above, a little right and ahead
-    if (EnvVec3("BB_RT_LIGHT_WORLD", dir)) {
-        s.light_world = s.light_env = true;
-    } else if (EnvVec3("BB_RT_LIGHT_DIR", dir)) {
-        s.light_env = true;
-    }
-    s.light = Normalize(dir);
 
+    MTLInstanceAccelerationStructureDescriptor* tdesc = nil;
+    MTLAccelerationStructureSizes tsizes{};
     @autoreleasepool {
         MTLCompileOptions* options = [MTLCompileOptions new];
         options.languageVersion = MTLLanguageVersion3_1;
@@ -754,9 +819,9 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         NSError* error = nil;
         s.library = [s.dev newLibraryWithSource:@(kSource) options:options error:&error];
         if (!s.library) {
-            std::printf("Ray tracing: off (kernels do not compile: %s)\n",
+            std::printf("Ray tracing: kernels do not compile: %s\n",
                         error ? error.localizedDescription.UTF8String : "?");
-            impl.reset();
+            fail("kernels do not compile");
             return;
         }
         const auto pso = [&](const char* name) -> id<MTLComputePipelineState> {
@@ -773,8 +838,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         s.gather_pso = pso("rt_gather");
         s.trace_pso = pso("rt_trace");
         if (!s.gather_pso || !s.trace_pso) {
-            std::printf("Ray tracing: off (pipeline creation failed)\n");
-            impl.reset();
+            fail("pipeline creation failed");
             return;
         }
 
@@ -793,8 +857,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                         options:shared_wc];
         s.fence = [s.dev newFence];
         if (!s.soup || !s.scratch || !s.records || !s.instances || !s.fence) {
-            std::printf("Ray tracing: off (buffer creation failed)\n");
-            impl.reset();
+            fail("buffer allocation failed");
             return;
         }
         s.soup.label = @"RtSoup";
@@ -809,20 +872,17 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         }
 
         // The TLAS, sized once for MaxInstances, rebuilt every frame.
-        MTLInstanceAccelerationStructureDescriptor* tdesc =
-            [MTLInstanceAccelerationStructureDescriptor descriptor];
+        tdesc = [MTLInstanceAccelerationStructureDescriptor descriptor];
         tdesc.instanceCount = Impl::MaxInstances;
         tdesc.instancedAccelerationStructures = @[];
         tdesc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
         tdesc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-        const MTLAccelerationStructureSizes tsizes =
-            [s.dev accelerationStructureSizesWithDescriptor:tdesc];
+        tsizes = [s.dev accelerationStructureSizesWithDescriptor:tdesc];
         s.tlas = [s.dev newAccelerationStructureWithSize:tsizes.accelerationStructureSize];
         s.tlas_scratch = [s.dev newBufferWithLength:std::max<u64>(tsizes.buildScratchBufferSize, 16)
                                             options:private_tracked];
         if (!s.tlas || !s.tlas_scratch) {
-            std::printf("Ray tracing: off (TLAS not created)\n");
-            impl.reset();
+            fail("TLAS allocation failed");
             return;
         }
         s.tlas.label = @"RtTLAS";
@@ -838,35 +898,40 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         }
         Metal::TimestampBuffer::Correlate(device, s.corr_cpu, s.corr_gpu);
         s.last_log = std::chrono::steady_clock::now();
-
-        std::printf("Ray tracing: on (%s%s; debug view %u, scale 1/%u; capture %s%s; stages %u; "
-                    "timing %s; BLAS cache: pool %llu MB, build budget %u tris/frame, refit "
-                    "budget %u, refresh %u frames, eviction after %u frames; soup %u tris "
-                    "(%.0f MB), scratch %llu MB, TLAS %u instances (%.1f MB))\n",
-                    device.Name().c_str(), apple9 ? "" : ", forced without Apple9", s.mode, s.scale,
-                    s.capture == 0   ? "every draw every frame"
-                    : s.capture == 1 ? "on demand, motion variants always"
-                                     : "on demand",
-                    s.capture_every ? " + periodic" : "", s.stages, s.timestamps ? "on" : "off",
-                    (unsigned long long)(s.pool_cap >> 20), s.build_budget, s.refit_budget,
-                    s.refresh, s.evict_frames, s.capacity, s.capacity * 36.0 / 1048576.0,
-                    (unsigned long long)(s.scratch_bytes >> 20), Impl::MaxInstances,
-                    tsizes.accelerationStructureSize / 1048576.0);
-        std::printf("Ray tracing: light %s (fallback %s %.3f,%.3f,%.3f%s), set %u%s; shadow ray "
-                    "%.0f, bias %.3f; moon shadow %s (F10 toggles; %u rays over a %.2f degree "
-                    "disc, scale 1/%u, %s strength %.2f, filter depth step %.3f)\n",
-                    s.use_game_light ? "from the game's cbLight" : "from the environment",
-                    s.light_world ? "world" : "view", s.light[0], s.light[1], s.light[2],
-                    s.light_env ? "" : ", default", s.light_set, s.negate_light ? ", negated" : "",
-                    s.max_dist, s.bias, s.shadows_env ? "on" : "off (BB_RT_SHADOWS=1)", s.rays,
-                    2.0 * std::atan(s.cone) * 180.0 / 3.14159265, s.scale_shadow,
-                    s.shadow_min ? "min," : "replace,", s.strength, s.depth_tol);
     }
     enabled = true;
-    g_shadows.store(s.shadows_env);
-    s.shadows_logged = s.shadows_env;
-    g_capture_all.store(s.capture < 2 && !Off(OffCaptureFrames));
-    std::printf("Ray tracing: object motion %s; pipelines %s; capacities %s; off bits 0x%x; "
+    g_capture_all.store(s.capture < 2);
+    g_instance.store(this);
+    g_created.store(true);
+    settings.rt_live = start;
+    s.shadows_logged = start;
+    s.live_seen = start;
+
+    static constexpr const char* support_names[] = {"unsupported", "offered", "recommended"};
+    std::printf("Ray tracing: %s (%s%s): shadows %s at start (ray_tracing=%s), quality %s; "
+                "F10 or the overlay switch it live\n",
+                device.Name().c_str(), support_names[int(support)],
+                forced ? ", forced without Apple9 (BB_RT_FORCE=1)" : "", start ? "on" : "off",
+                start_choice == BbSettings::RtOn    ? "on"
+                : start_choice == BbSettings::RtOff ? "off"
+                                                    : "auto",
+                QualityNames[s.quality]);
+    std::printf("Ray tracing: capture %s%s; timing %s; BLAS cache: pool %llu MB, eviction after "
+                "%u frames; soup %u tris (%.0f MB), scratch %llu MB, TLAS %u instances (%.1f MB); "
+                "debug view %u\n",
+                s.capture == 0   ? "every draw every frame"
+                : s.capture == 1 ? "on demand, motion variants always"
+                                 : "on demand",
+                s.capture_every ? " + periodic" : "", s.timestamps ? "on" : "off",
+                (unsigned long long)(s.pool_cap >> 20), s.evict_frames, s.capacity,
+                s.capacity * 36.0 / 1048576.0, (unsigned long long)(s.scratch_bytes >> 20),
+                Impl::MaxInstances, tsizes.accelerationStructureSize / 1048576.0, s.mode);
+    std::printf("Ray tracing: moon shadow from the game's cbLight (%.2f degree disc, %s strength "
+                "%.2f, filter depth step %.3f); shadow rays %.0f units near, x%.2f of the view "
+                "depth up to %.0f far, bias %.3f\n",
+                2.0 * std::atan(s.cone) * 180.0 / 3.14159265, s.shadow_min ? "min," : "replace,",
+                s.strength, s.depth_tol, s.max_dist, s.ray_per_depth, s.ray_far, s.bias);
+    std::printf("Ray tracing: object motion %s; pipelines %s; capacities %s; "
                 "non-character refits every %u frames; characters %s\n",
                 PositionsOnly() ? "stores positions only (no vectors: menu object motion off)"
                                 : "with vectors",
@@ -875,33 +940,23 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                            : "old (every bone-palette draw, capture frames: all)",
                 DefaultCapacities() ? "default (BB_RT_CAP=default)"
                                     : "raised (8M positions, 32768 draws)",
-                g_off.load(), s.other_every,
+                s.other_every,
                 s.classify ? "= single-instance skeletons whose model position moved (BB_RT_CLASSIFY=0: all)"
                            : "= all single-instance skeletons");
-    if (s.budget_ms > 0.0) {
-        std::printf("Ray tracing: build/refit budget %.2f ms per frame (characters first; cost = "
-                    "k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; "
-                    "BB_RT_BUDGET_MS=0: triangle budgets; one oversized build per %u frames); "
-                    "fill budget %.1f ms while more than %u misses, oversized builds up to %.1f ms; "
-                    "acceleration structures in %s space, shadow rays %.0f units near, x%.2f of "
-                    "the view depth up to %.0f far; keys %s; fade over %.0f missing tris; motion "
-                    "variants %s\n",
-                    s.budget_ms, s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses,
-                    s.oversize_ms, s.world ? "world" : "view (BB_RT_SPACE=view)", s.max_dist,
-                    s.ray_per_depth, s.ray_far,
-                    s.key_by_place ? "by place for static draws (BB_RT_KEY=place)" : "by order",
-                    s.miss_tris,
-                    std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
-                        ? "compiled on first want (BB_RT_WARM=0)"
-                        : "warmed in the background, used once ready");
-    }
-    g_instance.store(this);
-    g_active.store(true);
+    std::printf("Ray tracing: build/refit time budget per frame from the quality (characters first; "
+                "cost = k * (built tris * %.1f + refit tris), k learned from BLAS timestamps; one "
+                "oversized build per %u frames); fill budget %.1f ms while more than %u misses, "
+                "oversized builds up to %.1f ms; fade over %.0f missing tris; motion variants %s\n",
+                s.build_weight, s.oversize_every, s.fill_ms, s.fill_misses, s.oversize_ms,
+                s.miss_tris,
+                std::getenv("BB_RT_WARM") && std::getenv("BB_RT_WARM")[0] == '0'
+                    ? "compiled on first want (BB_RT_WARM=0)"
+                    : "warmed in the background, used once ready");
 }
 
 RayTracing::~RayTracing() {
     if (g_instance.load() == this) {
-        g_active.store(false);
+        g_created.store(false);
         g_instance.store(nullptr);
     }
     if (impl) {
@@ -919,12 +974,38 @@ void RayTracing::NoteVariant(VariantEvent event) noexcept {
 }
 
 void RayTracing::Disable(const char* reason) {
-    if (!enabled) {
-        return;
-    }
-    std::printf("Ray tracing: off (%s)\n", reason);
+    BbSettings::Get().rt_live.store(false, std::memory_order_relaxed);
     enabled = false;
-    g_active.store(false);
+    g_capture_all.store(false, std::memory_order_relaxed);
+    {
+        std::scoped_lock lock{g_variants_mutex};
+        g_variants.reset();
+    }
+    g_cost_ms.store(0.0f, std::memory_order_relaxed);
+    if (!g_unavailable.exchange(true)) {
+        std::printf("Ray tracing: off for this session (%s)\n", reason);
+    }
+    if (impl) {
+        // Free the scene and the big buffers once nothing recorded can use them (the frame's
+        // commands already recorded run first). Only the CSV and the timing slots stay.
+        scheduler.Finish();
+        Impl& s = *impl;
+        s.cache.clear();
+        s.retired.clear();
+        s.pool_bytes = 0;
+        for (auto& slot : s.slots) {
+            slot.jobs.clear();
+            slot.handles.clear();
+            [slot.instanced removeAllObjects];
+            slot.tick = 0;
+        }
+        s.soup = nil;
+        s.scratch = nil;
+        s.tlas = nil;
+        s.tlas_scratch = nil;
+        s.shadow_result = {};
+        s.debug_result = {};
+    }
 }
 
 void RayTracing::OnFrameStart() {
@@ -976,6 +1057,7 @@ void RayTracing::OnFrameStart() {
             ms[k] = float(ticks * s.ns_per_tick / 1e6);
         }
         ++s.acc_timed;
+        s.AddCost(ms[0] + ms[1] + ms[2]);
         // Learn the cost per budget unit from frames with enough work to measure.
         if (t.stage[0] && t.units > 20000 && ms[0] > 0.0f) {
             const double sample = double(ms[0]) / t.units;
@@ -994,10 +1076,9 @@ void RayTracing::OnFrameStart() {
     const bool shadows = ShadowsOn();
     if (shadows != s.shadows_logged) {
         s.shadows_logged = shadows;
-        std::printf("Ray tracing: shadows %s%s\n", shadows ? "on" : "off",
-                    shadows && !s.shadows_env ? " (needs BB_RT_SHADOWS=1 at start: no effect)"
-                                              : "");
+        std::printf("Ray tracing: shadows %s\n", shadows ? "on" : "off");
     }
+    s.ApplyQuality();
     const auto now = std::chrono::steady_clock::now();
     if (now - s.last_log >= std::chrono::seconds(5)) {
         s.last_log = now;
@@ -1095,8 +1176,7 @@ void RayTracing::OnFrameStart() {
     // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
     // without a bone palette) after a frame that missed positions, and periodically if asked.
     const bool periodic = s.capture_every && s.frame % s.capture_every == 0;
-    s.capture_frame = !Off(OffCaptureFrames) &&
-                      (s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic));
+    s.capture_frame = s.per_draw ? periodic : (s.capture < 2 || s.need_capture || periodic);
     g_capture_all.store(s.capture_frame, std::memory_order_relaxed);
     s.need_capture = false;
     if (s.per_draw) {
@@ -1104,20 +1184,18 @@ void RayTracing::OnFrameStart() {
         // (misses and draws that went without positions, changing ones on their refit frame,
         // refresh due); a new draw is first seen without it and gets it the frame after.
         auto set = std::make_shared<std::unordered_set<u64>>();
-        if (s.stages & 1u) {
-            for (const auto& fd : s.draws) {
-                const auto it = s.cache.find(fd.key);
-                bool want;
-                if (it == s.cache.end()) {
-                    want = true;
-                } else if (fd.changing) {
-                    want = s.RefitDue(fd.key, fd.character, s.frame);
-                } else {
-                    want = s.refresh && s.frame - it->second.built_frame >= s.refresh;
-                }
-                if (want) {
-                    set->insert(fd.variant_id);
-                }
+        for (const auto& fd : s.draws) {
+            const auto it = s.cache.find(fd.key);
+            bool want;
+            if (it == s.cache.end()) {
+                want = true;
+            } else if (fd.changing) {
+                want = s.RefitDue(fd.key, fd.character, s.frame);
+            } else {
+                want = s.refresh && s.frame - it->second.built_frame >= s.refresh;
+            }
+            if (want) {
+                set->insert(fd.variant_id);
             }
         }
         s.stats.variant_ids += double(set->size());
@@ -1172,21 +1250,10 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         ++s.skipped_topology;
         return false;
     }
+    // The order among draws of the same mesh in the frame (keys by place were tried and were
+    // unstable: docs/spikes/RT_METAL_SPIKE.md, iteration 8).
     DrawKey key{in.key, 0};
-    if (s.key_by_place && !in.skinned && in.model) {
-        // Static draws: the place (model translation, world space as read) instead of the order
-        // in the frame, which shifts as other draws are culled; the order only among draws of
-        // the same mesh at the same place.
-        u64 h = 0;
-        for (const int c : {3, 7, 11}) {
-            h = h * 0x100000001b3ULL ^ u64(s64(std::llround(double(in.model[c]) * 64.0)));
-        }
-        key.occurrence = u32(h ^ (h >> 32)) | 0x80000000u;
-        DrawKey dup = key;
-        key.occurrence = (key.occurrence & ~0xffu) | (s.occurrences[dup]++ & 0xffu);
-    } else {
-        key.occurrence = s.occurrences[key]++ & 0x7fffffffu;
-    }
+    key.occurrence = s.occurrences[key]++ & 0x7fffffffu;
     if (in.inv_view && s.cam_frame != s.frame) {
         s.cam_frame = s.frame;
         s.cam_prev = s.cam_cur;
@@ -1253,14 +1320,14 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         } else {
             s.fc.miss_new += 1;
         }
-        return (s.stages & 1u) != 0; // a miss: build it
+        return true; // a miss: build it
     }
     const auto& e = it->second;
     if (in.skinned || in.palette != e.palette) {
         s.draws.back().changing = true;
-        return (s.stages & 1u) && s.RefitDue(key, character);
+        return s.RefitDue(key, character);
     }
-    return (s.stages & 1u) && s.refresh && s.frame - e.built_frame >= s.refresh;
+    return s.refresh && s.frame - e.built_frame >= s.refresh;
 }
 
 void RayTracing::SetPositions(const u32* p) {
@@ -1316,8 +1383,8 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
     }
     Impl::Slot& slot = s.slots[s.slot];
     auto& st = s.stats;
-    const bool do_blas = (s.stages & 1u) != 0, do_tlas = (s.stages & 2u) != 0;
     const auto st0 = st;
+    bool alloc_failed = false; ///< a BLAS allocation failed: Disable after the loop
     // Priorities under the time budget: character refits, other refits, misses, then the rest.
     std::vector<u32> order(s.draws.size());
     std::vector<u8> prio(s.draws.size(), 3);
@@ -1375,7 +1442,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         return offset;
     };
     const auto room = [&](const Impl::FrameDraw& fd) {
-        return do_blas && fd.has_positions && gather_draws < Impl::MaxDraws &&
+        return !alloc_failed && fd.has_positions && gather_draws < Impl::MaxDraws &&
                soup_cursor + u64(fd.tris) <= s.capacity;
     };
     // A full build into a new BLAS (replacing the entry's). False: no room, entry unchanged.
@@ -1396,6 +1463,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             [s.dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
         if (!blas) {
             st.failed += 1;
+            alloc_failed = true;
             return false;
         }
         gather(fd);
@@ -1410,12 +1478,12 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         e.tris = fd.tris;
         e.refittable = refittable;
         e.built_frame = s.frame;
-        e.inv_view_built = inv_view;
         e.palette = fd.palette;
         built_tris += fd.tris;
         used_units += fd.tris * s.build_weight;
         st.built_tris += fd.tris;
         st.builds += 1;
+        ++s.total_builds;
         return true;
     };
     const auto refit = [&](Impl::FrameDraw& fd, Impl::Entry& e) {
@@ -1430,12 +1498,12 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             BlasDescriptor(s.soup, gather(fd), fd.tris, true);
         slot.jobs.push_back({e.blas, desc, scratch_cursor, true});
         scratch_cursor += scratch;
-        e.inv_view_built = inv_view;
         e.palette = fd.palette;
         refit_tris += fd.tris;
         used_units += fd.tris;
         st.refit_tris += fd.tris;
         st.refits += 1;
+        ++s.total_refits;
         (fd.character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
         if (s.log_refits) {
             s.refit_log.emplace_back(fd.tris, &fd);
@@ -1470,9 +1538,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 continue;
             }
             bool done = false;
-            if (!do_blas) {
-                // nothing is built (BB_RT_STAGES): keep the old BLAS
-            } else if (!fd.has_positions) {
+            if (!fd.has_positions) {
                 st.nopos += 1;
                 s.need_capture = true;
             } else if (e.refittable && e.tris == fd.tris) {
@@ -1487,9 +1553,6 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             continue;
         }
         st.misses += 1;
-        if (!do_blas) {
-            continue; // nothing is built (BB_RT_STAGES): no capture frames either
-        }
         if (!fd.has_positions) {
             st.nopos += 1;
             s.need_capture = true;
@@ -1529,16 +1592,30 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         }
     }
 
-    // Geometry still missing: fade the traced shadow toward the game's mask (no pop-in).
+    if (alloc_failed) {
+        // The entries built so far this frame are cached but nothing is recorded: the ray
+        // tracer stops here for the session (their BLASes are released with the cache).
+        Disable("acceleration structure allocation failed");
+        return false;
+    }
+
+    // Geometry still missing: fade the traced shadow toward the game's mask (no pop-in). While
+    // the shadows are off the weight is 0, so turning them on fades in the same way.
+    const bool live = ShadowsOn();
     {
         double missing = 0.0;
         for (size_t i = 0; i < s.draws.size(); ++i) {
             missing += entry_of[i] ? 0.0 : double(s.draws[i].tris);
         }
         const double target = 1.0 - std::min(1.0, missing / s.miss_tris);
-        s.blend += std::clamp(target - s.blend, -1.0 / 15.0, 1.0 / 15.0);
+        if (live) {
+            s.blend += std::clamp(target - s.blend, -1.0 / 15.0, 1.0 / 15.0);
+        } else {
+            s.blend = 0.0;
+        }
         s.fc.missing_tris = missing;
         s.fc.blend = s.blend;
+        s.fc.live = live ? 1 : 0;
     }
 
     // ---- TLAS instances: one per draw with a BLAS.
@@ -1546,13 +1623,15 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         s.instances_mapped + u64(s.slot) * Impl::MaxInstances;
     u32 count = 0;
     double instance_tris = 0;
-    for (size_t i = 0; do_tlas && i < s.draws.size() && count < Impl::MaxInstances; ++i) {
+    // World-space BLASes: every instance has the identity transform. Only while the shadows
+    // are on (nothing traces otherwise; turning on builds it in the same frame).
+    static const auto identity = InstanceTransform(IdentityRows(), IdentityRows());
+    for (size_t i = 0; live && i < s.draws.size() && count < Impl::MaxInstances; ++i) {
         Impl::Entry* e = entry_of[i];
         if (!e || !e->blas) {
             continue;
         }
-        const auto m = s.world ? InstanceTransform(IdentityRows(), IdentityRows())
-                               : InstanceTransform(view, e->inv_view_built);
+        const auto& m = identity;
         MTLAccelerationStructureInstanceDescriptor d{};
         std::memcpy(&d.transformationMatrix, m.data(), sizeof(m));
         d.options = MTLAccelerationStructureInstanceOptionOpaque;
@@ -1639,7 +1718,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 .ys = s.build_proj[1],
                 .flip_y = s.flip_y,
                 .pad = 0,
-                .to_world = s.world ? inv_view : IdentityRows(),
+                .to_world = inv_view,
             },
     };
     scheduler.EndRendering();
@@ -1746,6 +1825,7 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
                              void* pipeline, bool mask) {
     Impl& s = *impl;
     Impl::Slot& slot = s.slots[s.slot];
+    ++s.total_traces;
     Impl::TimingSlot* timing = s.frame_timing;
     const bool timed = timing && !timing->stage[2];
     if (timed) {
@@ -1846,7 +1926,6 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     // cbLight: LightSetParam sets of 288 bytes (225 live); the 864-byte buffer is cbSceneParam,
     // bound only by the shadowed variant.
     const void* sets = nullptr;
-    u32 sets_size = 0;
     bool scene_params = false;
     for (u32 i = 0; i < in.num_buffers; ++i) {
         const u32 size = in.buffers[i].first;
@@ -1881,7 +1960,6 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
             }
         } else if (size >= 288 && size % 288 == 0 && !sets) {
             sets = in.buffers[i].second;
-            sets_size = size;
         }
     }
     if (s.log_light && s.logged_light.insert(in.ps_hash).second) {
@@ -1907,13 +1985,12 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     if (!sets) {
         return;
     }
-    const u32 set = std::min(s.light_set, sets_size / 288 - 1);
+    const u32 set = 0; // the first LightSetParam: the moon
     const float* f = static_cast<const float*>(sets) + set * 72;
     const std::array<float, 3> dir{f[0], f[1], f[2]};
     const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (std::isfinite(len) && len > 1e-6f) {
-        const float sign = s.negate_light ? -1.0f : 1.0f;
-        s.game_light = {sign * dir[0] / len, sign * dir[1] / len, sign * dir[2] / len};
+        s.game_light = {dir[0] / len, dir[1] / len, dir[2] / len};
         if (s.game_light_frame != s.frame) {
             s.game_light_frame = s.frame;
             s.stats.game_light += 1;
@@ -1926,8 +2003,8 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
             }
         }
     }
-    const bool shadowed = scene_params || u32(in.ps_hash) == s.light_ps;
-    if (!shadowed || !s.shadows_env || s.light_done) {
+    const bool shadowed = scene_params || u32(in.ps_hash) == ShadowedLightPs;
+    if (!shadowed || s.light_done) {
         return;
     }
     s.light_done = true;
@@ -1987,8 +2064,10 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         return;
     }
     s.build_proj = in.proj;
-    if (!Build(in.view, in.inv_view) || !ShadowsOn() || !(s.stages & 4u)) {
-        return; // the acceleration structures stay current while the shadows are off
+    // The scene is built every frame; while the shadows are off nothing is traced and the mask
+    // stays the game's.
+    if (!Build(in.view, in.inv_view) || !enabled || !ShadowsOn()) {
+        return;
     }
     // The mask's region: the scene, at the mask's resolution relative to the depth.
     const float ratio = float(mask.width) / float(depth.width);
@@ -1997,11 +2076,16 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     const u32 tw = (w + s.scale_shadow - 1) / s.scale_shadow;
     const u32 th = (h + s.scale_shadow - 1) / s.scale_shadow;
     id<MTLTexture> result = s.EnsureTarget(s.shadow_result, tw, th, "RtMoonShadow", scheduler);
-    const auto& pipelines = s.CompositePipelines(mask.pixelFormat);
-    id<MTLRenderPipelineState> pipeline = s.shadow_min ? pipelines.mask_min : pipelines.mask_replace;
-    if (!pipeline) {
+    if (!result) {
+        Disable("shadow target allocation failed");
         return;
     }
+    const auto& pipelines = s.CompositePipelines(mask.pixelFormat);
+    if (!pipelines.ok) {
+        Disable("mask pipeline creation failed");
+        return;
+    }
+    id<MTLRenderPipelineState> pipeline = s.shadow_min ? pipelines.mask_min : pipelines.mask_replace;
     const auto light = s.ViewLight(in.view);
     const TraceParams params{
         .proj = in.proj,
@@ -2018,7 +2102,7 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         .cone = s.cone,
         .depth_tol = s.depth_tol,
         .mask_size = {float(mw), float(mh)},
-        .to_world = s.world ? in.inv_view : IdentityRows(),
+        .to_world = in.inv_view,
         .ray_far = s.ray_far,
         .ray_per_depth = s.ray_per_depth,
     };
@@ -2043,16 +2127,19 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
     if (!s.built) {
         s.build_proj = proj;
     }
-    if (!Build(view, inv_view) || s.mode == 0 || !(s.stages & 4u)) {
+    if (!Build(view, inv_view) || !enabled || s.mode == 0 || !ShadowsOn()) {
         return;
     }
     const u32 tw = (width + s.scale - 1) / s.scale, th = (height + s.scale - 1) / s.scale;
     id<MTLTexture> result = s.EnsureTarget(s.debug_result, tw, th, "RtDebug", scheduler);
+    if (!result) {
+        Disable("debug target allocation failed");
+        return;
+    }
     id<MTLRenderPipelineState> composite = nil;
     if (color && color.textureType == MTLTextureType2D && color.width >= width &&
         color.height >= height && (color.usage & MTLTextureUsageRenderTarget)) {
-        const auto& pipelines = s.CompositePipelines(color.pixelFormat);
-        composite = s.mode == 2 ? pipelines.multiply : pipelines.over;
+        composite = s.CompositePipelines(color.pixelFormat).over;
     }
     if (!composite && !s.composite_warned) {
         s.composite_warned = true;
@@ -2078,7 +2165,7 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
         .cone = 0.0f,
         .depth_tol = s.depth_tol,
         .mask_size = {float(width), float(height)},
-        .to_world = s.world ? inv_view : IdentityRows(),
+        .to_world = inv_view,
     };
     RecordTrace(params, depth_ptr, (__bridge void*)result, color_ptr, (__bridge void*)composite,
                 false);

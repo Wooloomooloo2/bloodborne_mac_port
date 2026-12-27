@@ -27,7 +27,7 @@ ObjectMotion::ObjectMotion(Metal::Device& device_, Scheduler& scheduler_)
       PositionsPerFrame{RayTracing::PositionsPerFrame(4u << 20)} {
     // Pipeline selection limits the extra attachment and vertex stores to likely
     // animated draws. A setting or environment override can still disable the path.
-    // bbport RT spike: BB_RT=1 needs the positions, whatever the menu setting.
+    // bbport ray tracing: needs the positions while active, whatever the menu setting.
     if ((!BbSettings::Get().object_motion && !RayTracing::Active()) ||
         BbSettings::Get().upscaler == BbSettings::UpscalerOff) {
         std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");
@@ -128,7 +128,7 @@ void ObjectMotion::OnFrameStart() {
     }
     // Last frame's position stores before this frame's loads, and this frame's stores after the
     // loads two frames back (constructor): a phase boundary in the motion history's ordering.
-    // bbport RT spike: positions only (no vectors, no loads) and nothing stored last frame:
+    // bbport ray tracing: positions only (no vectors, no loads) and nothing stored last frame:
     // nothing to order (the ray tracer's gather orders its own reads; BB_RT_PERDRAW=0: always).
     if (!stored && RayTracing::PerDrawVariants()) {
         return;

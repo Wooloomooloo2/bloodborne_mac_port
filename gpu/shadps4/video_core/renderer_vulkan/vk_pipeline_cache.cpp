@@ -411,7 +411,7 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
     if (it == graphics_pipelines.end()) {
         return nullptr;
     }
-    // bbport RT spike: a motion variant still compiling: the regular path falls back to the
+    // bbport ray tracing: a motion variant still compiling: the regular path falls back to the
     // baseline pipeline instead of waiting (or skipping the draw).
     if (prepared.key.motion_vectors == 2 && RayTracing::PerDrawVariants() &&
         (!it->second->IsReady() || it->second->Failed())) {
@@ -478,7 +478,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (prepared) {
         if (const auto* pipeline = TryPreparedPipeline(*prepared)) {
             used_prepared = prepared;
-            if (per_draw && prepared->key.motion_vectors == 0 &&
+            if (per_draw && prepared->key.motion_vectors == 0 && !RayTracing::Unavailable() &&
                 Shader::MotionVectors::positions_address != 0 &&
                 MotionCapable(liverpool->regs)) {
                 sel.draw_indirect_params = params;
@@ -509,7 +509,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             return Drawable(EmplaceGraphicsPipeline(sel));
         }
         GraphicsPipeline* baseline = EmplaceGraphicsPipeline(sel);
-        WarmVariant(sel.graphics_key);
+        if (!RayTracing::Unavailable()) {
+            WarmVariant(sel.graphics_key); // no variants wanted after a failure
+        }
         return Drawable(baseline);
     }
     return Drawable(EmplaceGraphicsPipeline(sel));
@@ -696,11 +698,11 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const char* value = std::getenv("BB_OBJECT_MOTION_ALL");
             return value && value[0] == '1';
         }();
-        // bbport RT spike: every G-buffer draw on capture frames (RayTracing::CaptureAll).
+        // bbport ray tracing: every G-buffer draw on capture frames (RayTracing::CaptureAll).
         if (all_motion || RayTracing::CaptureAll()) {
             sel.motion = true;
         }
-        // bbport RT spike: the variant only for draws whose positions the ray tracer wants now.
+        // bbport ray tracing: the variant only for draws whose positions the ray tracer wants now.
         if (RayTracing::PerDrawVariants()) {
             sel.motion = vs && RayTracing::WantsVariant(vs->pgm_hash,
                                                         regs.index_base_address.Address<VAddr>(),
@@ -748,7 +750,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
 
     if (sel.motion && RayTracing::PositionsOnly()) {
-        key.motion_vectors = 2; // bbport RT spike: vertex stores only, no attachment
+        key.motion_vectors = 2; // bbport ray tracing: vertex stores only, no attachment
     } else if (sel.motion) {
         constexpr u32 mv = Shader::MotionVectors::Output;
         key.motion_vectors = 1;

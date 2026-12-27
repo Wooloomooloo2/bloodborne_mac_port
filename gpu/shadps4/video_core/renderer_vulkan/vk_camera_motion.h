@@ -83,7 +83,7 @@ public:
     [[nodiscard]] std::array<u32, 2> RenderSize() const noexcept {
         return render_size;
     }
-    /// bbport RT spike: the current camera's projection (x scale, y scale, z scale, z offset)
+    /// bbport ray tracing: the current camera's projection (x scale, y scale, z scale, z offset)
     /// and world-to-view matrix (3x4 rows); `HasCamera`: this frame's camera was seen.
     [[nodiscard]] bool HasCamera() const noexcept {
         return current.valid;

@@ -1,22 +1,25 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport SPIKE (docs/spikes/RT_METAL_SPIKE.md): hardware ray tracing in the native Metal renderer,
-// to measure whether ray-traced moon shadows fit a 60 FPS frame on M3+ GPUs. Throwaway code.
+// bbport: ray-traced moon shadows in the native Metal renderer (0.8; measurements and history in
+// docs/spikes/RT_METAL_SPIKE.md and docs/FINDINGS.md).
 //
-// BB_RT=1 only. The accepted G-buffer draws (triangle lists whose clip positions object motion
-// stored, vk_object_motion.h) each get a BLAS, cached by object motion's draw identity and built
-// in the view space of the frame that built it (gathered on the GPU from the positions). Each
-// frame emits one TLAS instance per draw with transform view_now * inverse(view_built) (the
-// game's camera, CameraMotion), refits skinned draws, builds new ones within a triangle budget.
-// Only draws that need it store positions (a miss, a skinned or changed palette, a refresh):
-// cached static draws keep the motion they get without ray tracing (camera motion).
+// Created on Apple9 GPUs (M3 and newer; BbSettings::ClassifyRtChip) whatever the on/off state:
+// ray_tracing=auto|on|off (bbport.ini, BB_RT=1/0) only sets the start of BbSettings::rt_live,
+// which F10 and the overlay flip live (SetShadows / ToggleShadows; not saved).
 //
-// BB_RT_SHADOWS=1: at the game's directional light draw (DDirLightShadowed1, found by its
+// The accepted G-buffer draws (triangle lists whose clip positions object motion stores,
+// vk_object_motion.h) each get a BLAS in world space, cached by object motion's draw identity
+// and gathered on the GPU from the positions; skinned draws are refit, new ones built within a
+// per-frame GPU time budget (QualityFor). Only draws that need it store positions (a miss, a
+// skinned or changed palette, a refresh). The scene is built and kept current while ray tracing
+// is off, so turning it on is instant (the traced shadow fades in).
+//
+// While on, at the game's shadowed directional light draw (DDirLightShadowed1, found by its
 // constant buffers) the TLAS is built and the moon's visibility, traced toward the game's own
 // light direction with a few rays over the moon's disc, replaces the cascade shadow (.z) of the
-// screen-space shadow mask that draw samples. F10 (ToggleShadows) flips it live; the
-// acceleration structures stay current while off. Debug views (BB_RT_DEBUG) run at the temporal
-// upscaler (TemporalUpscaler::Run/RunScaled) as before.
+// screen-space shadow mask that draw samples. While off nothing is traced and the mask stays the
+// game's. Any failure (acceleration structure, pipeline, buffer) turns ray tracing off for the
+// session (Disable).
 //
 // The approach (gather from object-motion positions, clip -> view as (x / xs, y / ys, w), the
 // BLAS cache, the light buffers and the shadow mask) follows Joao vitor alves' Vulkan path tracer
@@ -39,25 +42,32 @@ class Device;
 namespace Vulkan {
 
 class Scheduler;
-namespace RtSpike {
+namespace RtShaders {
 struct TraceParams;
 }
 
 class RayTracing {
 public:
-    /// BB_RT=1 and the device can trace (set by the constructor; cleared by Disable). Read by the
-    /// pipeline cache and the rasterizer; the object-motion menu setting is then not needed.
-    static bool Active() noexcept;
+    /// The ray tracer exists and has not failed: the Metal renderer on a GPU that is not
+    /// RtSupport::Unsupported (BbSettings::rt_support), whether the shadows are on or off. Read
+    /// by object motion (positions are then needed whatever the menu says), F10 and the overlay.
+    [[nodiscard]] static bool Active() noexcept;
+    /// Disable ran (or creation failed on a supported GPU): off for the rest of the session and
+    /// turning it on is refused; F10 and the overlay show "unavailable".
+    [[nodiscard]] static bool Unavailable() noexcept;
     /// The instance while Active(), for the upscaler's hook; else null.
     static RayTracing* Instance() noexcept;
 
+    /// Classifies the GPU (stores BbSettings::rt_support), sets rt_live from ray_tracing
+    /// (ResolveRtStart) and, unless Unsupported, creates the kernels and buffers.
     RayTracing(Metal::Device& device, Scheduler& scheduler);
     ~RayTracing();
 
     [[nodiscard]] bool Enabled() const noexcept {
         return enabled;
     }
-    /// Turns ray tracing off for the session, logging `Ray tracing: off (<reason>)`.
+    /// Turns ray tracing off for the session: rt_live = false, Unavailable(), no more work;
+    /// logs `Ray tracing: off for this session (<reason>)` once.
     void Disable(const char* reason);
     /// Object motion's position capacity per frame while ray tracing (BB_RT_POSITIONS).
     static u32 PositionsPerFrame(u32 normal);
@@ -67,19 +77,9 @@ public:
     /// Frame boundary (the display pass, with ObjectMotion::OnFrameStart).
     void OnFrameStart();
 
-    /// BB_RT_OFF bits: switch one piece of the ray tracer off while BB_RT=1 stays on (bisecting
-    /// its overhead; docs/spikes/RT_METAL_SPIKE.md).
-    enum OffBit : u32 {
-        OffCaptureFrames = 1u << 0, ///< never a capture frame (no motion variants for all draws)
-        OffPlainDraws = 1u << 1,    ///< draws without the motion variant are not tracked
-        OffDraws = 1u << 2,         ///< the rasterizer hands no draw to the ray tracer
-        OffLightHook = 1u << 3,     ///< no light-pass hook (no game moon, no moon shadow)
-        OffStores = 1u << 4,        ///< the ray tracer asks for no position stores
-    };
-    [[nodiscard]] static bool Off(u32 bits) noexcept;
     /// Object motion only stores positions for the ray tracer: the menu's object motion is off
     /// (and not BB_RT_VECTORS=1). Pipelines then take a vertex-only motion variant (key value 2:
-    /// no motion attachment, no fragment output, no history loads).
+    /// no motion attachment, no fragment output, no history loads). Fixed for the session.
     [[nodiscard]] static bool PositionsOnly() noexcept;
 
     /// Per-draw pipeline variants (PositionsOnly and not BB_RT_PERDRAW=0): a G-buffer draw takes
@@ -100,12 +100,27 @@ public:
 
     /// Capture frame: every G-buffer pipeline uses its object-motion variant (so draws without a
     /// bone palette can store positions for a new BLAS). Read by the pipeline cache on any
-    /// thread. Off in steady state (BB_RT_CAPTURE=2, the default).
+    /// thread. Only without per-draw variants (menu object motion on), after a frame that missed
+    /// positions.
     static bool CaptureAll() noexcept;
-    /// The live A/B of the ray-traced moon shadow (F10; the overlay can call these too).
+    /// The live on/off of the ray-traced moon shadow: BbSettings::rt_live (F10 and the overlay;
+    /// never saved). Turning it on is refused while not Active().
     static void ToggleShadows() noexcept;
     static void SetShadows(bool on) noexcept;
     [[nodiscard]] static bool ShadowsOn() noexcept;
+    /// GPU milliseconds of ray tracing per frame (BLAS + TLAS builds + trace), averaged over the
+    /// last 30 timed frames, for the overlay; 0 before the first measurement or without GPU
+    /// timestamps (BB_RT_TIMING=0).
+    [[nodiscard]] static float LastCostMs() noexcept;
+
+    /// Totals since creation, for tests and the log.
+    struct Counters {
+        u64 builds{};  ///< BLAS builds recorded
+        u64 refits{};  ///< BLAS refits recorded
+        u64 traces{};  ///< trace dispatches (moon shadow or debug view)
+        u32 cached{};  ///< BLAS cache entries now
+    };
+    [[nodiscard]] Counters GetCounters() const noexcept;
 
     /// A G-buffer draw (its pipeline may lack the motion variant on frames without capture).
     struct DrawInput {
@@ -139,8 +154,9 @@ public:
     }
     /// A light accumulation draw, before its render pass: fragment constant buffers (size,
     /// guest data), the textures bound to it (id<MTLTexture>), the scene size it draws, the
-    /// camera. Reads the moon's direction from cbLight; on the shadowed directional draw with
-    /// BB_RT_SHADOWS=1 builds the TLAS and writes the traced shadow into its mask.
+    /// camera. Reads the moon's direction from cbLight; on the shadowed directional draw builds
+    /// the frame's acceleration structures and, while ShadowsOn(), writes the traced shadow into
+    /// its mask.
     struct LightDraw {
         u64 ps_hash{};
         const std::pair<u32, const void*>* buffers{};
@@ -154,9 +170,9 @@ public:
     };
     void OnLightDraw(const LightDraw& draw);
 
-    /// Builds this frame's acceleration structures (if the light draw has not) and runs a debug
-    /// view (BB_RT_DEBUG 1 distance, 2 shadow) over `width` x `height` pixels of `depth`
-    /// (id<MTLTexture>, depth in red), composited into `color` (a render target) with a render
+    /// Builds this frame's acceleration structures (if the light draw has not) and, while
+    /// ShadowsOn() with BB_RT_DEBUG=1, runs the primary-ray distance view over `width` x `height`
+    /// pixels of `depth` (id<MTLTexture>, depth in red), composited into `color` (a render target) with a render
     /// pass. `proj`: CameraMotion's x scale, y scale, z scale, z offset; `view` / `inv_view`: the
     /// game's world to view and view to world (3x4 rows); `jitter`: pixels (x right, y down).
     void Trace(void* color, void* depth, u32 width, u32 height, const std::array<float, 4>& proj,
@@ -169,7 +185,7 @@ private:
     bool Build(const std::array<float, 12>& view, const std::array<float, 12>& inv_view);
     /// A trace dispatch into `result`, then (with `pipeline`) a fullscreen pass into `target`:
     /// the debug composite, or with `mask` the moon shadow into the mask's blue channel.
-    void RecordTrace(const RtSpike::TraceParams& params, void* depth, void* result, void* target,
+    void RecordTrace(const RtShaders::TraceParams& params, void* depth, void* result, void* target,
                      void* pipeline, bool mask);
 
     struct Impl;

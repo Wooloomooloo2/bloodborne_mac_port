@@ -94,7 +94,7 @@ private:
     // Parameter ring (host visible): FrameSlots frames of ParamsPerFrame entries (two u32x4),
     // element 0 all zero (motion off).
     static constexpr u32 FrameSlots = 4;
-    // bbport RT spike: larger with BB_RT=1 (RayTracing::ParamsPerFrame/PositionsPerFrame).
+    // bbport ray tracing: larger while it is active (RayTracing::ParamsPerFrame/PositionsPerFrame).
     const u32 ParamsPerFrame;
     // Positions (device local): two halves (current/previous frame) of vec4; element 0 is reserved.
     const u32 PositionsPerFrame;

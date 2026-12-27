@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport RT spike (docs/spikes/RT_METAL_SPIKE.md): the ray tracing kernels on plain Metal. Compiles
+// bbport ray tracing (mtl_ray_tracing.h; history in docs/spikes/RT_METAL_SPIKE.md): the kernels on
+// plain Metal, and the quality table. Compiles
 // the MSL the renderer compiles at startup, gathers a hand-built frame (16-bit indices with a
 // base-vertex bias and a restart marker, a non-indexed instanced draw) from clip positions,
 // checks the soup against clip -> view on the CPU, builds the acceleration structure and runs
@@ -9,6 +10,11 @@
 //
 //   clang++ -std=c++20 -fobjc-arc -Igpu/shim -Igpu/shadps4 tests/test_rt_metal.mm \
 //       -framework Metal -framework Foundation -o out/rt-metal-test && out/rt-metal-test
+//
+// Built with BB_RT_RENDERER_TEST (CMake target rt-renderer-test, linked with libbbgpu) it also
+// drives the renderer's Vulkan::RayTracing through a Metal::Device and Scheduler: the live
+// on/off (rt_live) keeps the scene built while off, writes nothing into the mask while off,
+// traces again without a rebuild when turned back on, and Disable blocks it for the session.
 
 #import <Metal/Metal.h>
 
@@ -19,8 +25,15 @@
 #include <vector>
 
 #include "video_core/renderer_metal/mtl_ray_tracing_shaders.h"
+#ifdef BB_RT_RENDERER_TEST
+#include "bbport_settings.h"
+#include "shader_recompiler/runtime_info.h"
+#include "video_core/renderer_metal/mtl_device.h"
+#include "video_core/renderer_metal/mtl_ray_tracing.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#endif
 
-using namespace Vulkan::RtSpike;
+using namespace Vulkan::RtShaders;
 
 static int failures = 0;
 #define CHECK(cond, ...)                                                                           \
@@ -143,6 +156,201 @@ void TestInstanceTransform() {
         }
     }
 }
+
+/// The quality table (bbport.ini ray_tracing_quality): shadow trace scale, rays, build budget.
+void TestQuality() {
+    const auto low = Vulkan::QualityFor(BbSettings::RtLow);
+    CHECK(low.scale == 2 && low.rays == 1 && low.budget_ms == 0.75f, "low %u %u %g", low.scale,
+          low.rays, double(low.budget_ms));
+    const auto medium = Vulkan::QualityFor(BbSettings::RtMedium);
+    CHECK(medium.scale == 2 && medium.rays == 2 && medium.budget_ms == 1.0f, "medium %u %u %g",
+          medium.scale, medium.rays, double(medium.budget_ms));
+    const auto high = Vulkan::QualityFor(BbSettings::RtHigh);
+    CHECK(high.scale == 1 && high.rays == 2 && high.budget_ms == 1.5f, "high %u %u %g", high.scale,
+          high.rays, double(high.budget_ms));
+    // Out of range (a hand-edited value never gets here, but the table must not read past it).
+    CHECK(Vulkan::QualityFor(7).scale == medium.scale && Vulkan::QualityFor(-3).rays == medium.rays,
+          "out-of-range quality is medium");
+}
+
+#ifdef BB_RT_RENDERER_TEST
+/// The renderer's RayTracing on a Metal::Device: two draws (a blocker quad in front of a depth
+/// plane, a small quad beside it), the shadowed directional light draw with its cbLight and
+/// cbSceneParam buffers, the depth and the mask among its textures.
+void TestRenderer() {
+    using Vulkan::RayTracing;
+    auto& settings = BbSettings::Get();
+    settings.ray_tracing = BbSettings::RtOff; // start off: the scene must still be built
+    settings.rt_quality = BbSettings::RtMedium;
+    Metal::Device device;
+    Vulkan::Scheduler scheduler(device, false);
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)device.NativeDevice();
+
+    // Object motion's positions (clip space, element 0 reserved), as the vertex variants store
+    // them: draw A (6 vertices) the blocker quad at z = 5, draw B a small quad at z = 8.
+    std::vector<std::array<float, 4>> positions(64, {0, 0, 0, 0});
+    const std::array<std::array<float, 3>, 6> quad_a{
+        {{-1, -1, 5}, {1, -1, 5}, {-1, 1, 5}, {-1, 1, 5}, {1, -1, 5}, {1, 1, 5}}};
+    const std::array<std::array<float, 3>, 6> quad_b{
+        {{3, -1, 8}, {4, -1, 8}, {3, 0, 8}, {3, 0, 8}, {4, -1, 8}, {4, 0, 8}}};
+    for (u32 i = 0; i < 6; ++i) {
+        positions[1 + i] = Clip(quad_a[i][0], quad_a[i][1], quad_a[i][2]);
+        positions[20 + i] = Clip(quad_b[i][0], quad_b[i][1], quad_b[i][2]);
+    }
+    id<MTLBuffer> pos_buf = [dev newBufferWithBytes:positions.data()
+                                             length:positions.size() * 16
+                                            options:MTLResourceStorageModeShared];
+    device.MakeResident((__bridge void*)pos_buf);
+    Shader::MotionVectors::positions_address = pos_buf.gpuAddress;
+
+    RayTracing rt(device, scheduler);
+    const bool apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
+    CHECK(settings.rt_support.load() ==
+              int(BbSettings::ClassifyRtChip(device.Name(), apple9)),
+          "rt_support %d", settings.rt_support.load());
+    if (!apple9) {
+        CHECK(!RayTracing::Active(), "not Apple9: not active");
+        std::printf("rt-renderer-test: not an Apple9 GPU, renderer cases skipped\n");
+        return;
+    }
+    CHECK(RayTracing::Active() && rt.Enabled(), "Apple9: the ray tracer is created");
+    CHECK(!RayTracing::ShadowsOn() && !settings.rt_live, "ray_tracing=off: starts off");
+
+    const auto texture = [&](MTLPixelFormat format, MTLTextureUsage usage) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                    width:W
+                                                                                   height:H
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = usage;
+        return [dev newTextureWithDescriptor:d];
+    };
+    // Depth: a plane at z = 10 facing the camera. Mask: RGBA8 render target, blue = 30.
+    id<MTLTexture> depth = texture(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    std::vector<float> depth_data(W * H, zs + zo / 10.0f);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:depth_data.data()
+             bytesPerRow:W * 4];
+    id<MTLTexture> mask = texture(MTLPixelFormatRGBA8Unorm,
+                                  MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    const auto reset_mask = [&] {
+        std::vector<u8> init(W * H * 4);
+        for (u32 i = 0; i < W * H; ++i) {
+            init[i * 4 + 0] = 10, init[i * 4 + 1] = 20, init[i * 4 + 2] = 30, init[i * 4 + 3] = 40;
+        }
+        [mask replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:init.data()
+                bytesPerRow:W * 4];
+    };
+    /// Mask pixels whose blue is not 30 any more.
+    const auto mask_changed = [&] {
+        std::vector<u8> px(W * H * 4);
+        [mask getBytes:px.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H)
+           mipmapLevel:0];
+        u32 changed = 0;
+        for (u32 i = 0; i < W * H; ++i) {
+            changed += px[i * 4 + 2] != 30 ? 1 : 0;
+        }
+        return changed;
+    };
+    reset_mask();
+
+    // cbLight: one 288-byte LightSetParam set, float4 [0] the world direction to the moon (toward
+    // the camera: the blocker shades the plane's centre); cbSceneParam: 864 bytes.
+    std::vector<float> light_set(72, 0.0f), scene_params(216, 0.0f);
+    light_set[2] = -1.0f;
+    const std::array<std::pair<u32, const void*>, 2> buffers{
+        {{288, light_set.data()}, {864, scene_params.data()}}};
+    void* textures[2] = {(__bridge void*)depth, (__bridge void*)mask};
+    const std::array<float, 12> identity = Identity3x4();
+
+    const auto draw = [&](u64 shader, u32 store) {
+        RayTracing::DrawInput in{};
+        in.key = {.shader = shader, .geometry = 1, .index_count = 6, .instances = 1,
+                  .vertices = {0, 6}};
+        in.triangle_list = true;
+        in.index_count = 6;
+        if (rt.AddDraw(in)) {
+            const u32 param[8] = {store, 0, 6, 0, 0, 0, 1, 0};
+            rt.SetPositions(param);
+        }
+    };
+    /// One frame: the draws, then the shadowed directional light draw.
+    const auto frame = [&](bool with_b) {
+        rt.OnFrameStart();
+        draw(0xa11ce, 1);
+        if (with_b) {
+            draw(0xb0b, 20);
+        }
+        rt.OnLightDraw({
+            .ps_hash = 0xd92266b9u,
+            .buffers = buffers.data(),
+            .num_buffers = u32(buffers.size()),
+            .textures = textures,
+            .num_textures = 2,
+            .width = W,
+            .height = H,
+            .proj = {xs, ys, zs, zo},
+            .view = identity,
+            .inv_view = identity,
+            .jitter = {0.0f, 0.0f},
+        });
+        scheduler.Finish();
+    };
+
+    // Off: the scene is built (the new draw too), nothing traced, the mask untouched.
+    frame(false);
+    auto c = rt.GetCounters();
+    CHECK(c.cached == 1 && c.builds == 1, "off, frame 1: cached %u builds %llu, want 1 1",
+          c.cached, (unsigned long long)c.builds);
+    CHECK(c.traces == 0, "off: %llu traces, want none", (unsigned long long)c.traces);
+    frame(true);
+    c = rt.GetCounters();
+    CHECK(c.cached == 2 && c.builds == 2, "off, frame 2 (new draw): cached %u builds %llu, want 2 2",
+          c.cached, (unsigned long long)c.builds);
+    CHECK(c.traces == 0, "off: %llu traces, want none", (unsigned long long)c.traces);
+    CHECK(mask_changed() == 0, "off: %u mask pixels written, want none", mask_changed());
+
+    // On: traced on the next frame, from the cached scene (no build).
+    RayTracing::SetShadows(true);
+    CHECK(RayTracing::ShadowsOn() && settings.rt_live, "SetShadows(true) sets rt_live");
+    frame(true);
+    c = rt.GetCounters();
+    CHECK(c.traces == 1, "on: %llu traces, want 1", (unsigned long long)c.traces);
+    CHECK(c.cached == 2 && c.builds == 2, "on: cached %u builds %llu, want 2 2 (no rebuild)",
+          c.cached, (unsigned long long)c.builds);
+    CHECK(mask_changed() > 0, "on: the traced shadow reaches the mask");
+
+    // Off again (F10): the mask stays the game's.
+    RayTracing::ToggleShadows();
+    CHECK(!RayTracing::ShadowsOn() && !settings.rt_live, "ToggleShadows turns it off");
+    reset_mask();
+    frame(true);
+    c = rt.GetCounters();
+    CHECK(c.traces == 1 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+          (unsigned long long)c.traces, mask_changed());
+
+    // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
+    for (int i = 0; i < 3; ++i) {
+        frame(true);
+    }
+    CHECK(RayTracing::LastCostMs() > 0.0f, "cost %g ms, want a measurement",
+          double(RayTracing::LastCostMs()));
+
+    // A failure: off for the rest of the session, and turning it on is refused.
+    RayTracing::SetShadows(true);
+    rt.Disable("test failure");
+    CHECK(RayTracing::Unavailable() && !RayTracing::Active() && !rt.Enabled(),
+          "Disable: unavailable");
+    CHECK(!settings.rt_live && !RayTracing::ShadowsOn(), "Disable clears rt_live");
+    CHECK(rt.GetCounters().cached == 0 && RayTracing::LastCostMs() == 0.0f,
+          "Disable frees the scene (%u entries) and clears the cost", rt.GetCounters().cached);
+    RayTracing::SetShadows(true);
+    RayTracing::ToggleShadows();
+    CHECK(!settings.rt_live, "unavailable: SetShadows/ToggleShadows refused");
+    frame(true);
+    CHECK(rt.GetCounters().traces == 1, "unavailable: no trace");
+    std::printf("rt-renderer-test: renderer cases done\n");
+}
+#endif
 
 } // namespace
 
@@ -294,6 +502,7 @@ static void Bench(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePip
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    TestQuality();
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev || !dev.supportsRaytracing) {
@@ -730,6 +939,9 @@ int main(int argc, char** argv) {
                 Bench(dev, queue, trace, n);
             }
         }
+#ifdef BB_RT_RENDERER_TEST
+        TestRenderer();
+#endif
     }
     if (failures) {
         std::printf("rt-metal-test: %d failures\n", failures);

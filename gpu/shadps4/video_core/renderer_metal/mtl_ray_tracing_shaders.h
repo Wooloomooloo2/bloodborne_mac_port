@@ -1,16 +1,41 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mark Hall
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport SPIKE: the ray tracing kernels (MSL, compiled at startup) and their records
-// (mtl_ray_tracing.h). A header of its own so tests/test_rt_metal.mm runs them on plain Metal.
+// bbport ray tracing: the kernels (MSL, compiled at startup), their records and the quality table
+// (mtl_ray_tracing.h). A header of its own (no Metal) so tests/test_rt_metal.mm runs them on
+// plain Metal.
 // The gather follows Joao vitor alves' rt_gather.comp / rt_geometry.h GatherTriangle (GPL-2.0,
 // github.com/Joaovitor404silva/bloodborne-pc-path-tracing).
 
 #pragma once
 
 #include <array>
+#include "bbport_rt_support.h"
 #include "common/types.h"
 
-namespace Vulkan::RtSpike {
+namespace Vulkan {
+
+/// What a ray_tracing_quality level costs: the moon-shadow trace at 1/scale resolution, rays per
+/// pixel over the moon's disc, and the per-frame GPU time budget for BLAS builds and refits.
+struct RtQuality {
+    u32 scale;
+    u32 rays;
+    float budget_ms;
+};
+/// bbport.ini ray_tracing_quality (BbSettings::RtLow/RtMedium/RtHigh); other values: medium.
+inline constexpr RtQuality QualityFor(int rt_quality) noexcept {
+    switch (rt_quality) {
+    case BbSettings::RtLow:
+        return {2, 1, 0.75f};
+    case BbSettings::RtHigh:
+        return {1, 2, 1.5f};
+    default:
+        return {2, 2, 1.0f};
+    }
+}
+
+} // namespace Vulkan
+
+namespace Vulkan::RtShaders {
 
 // GPU records (MSL structs of the same layout below).
 struct RtDraw {
@@ -338,4 +363,4 @@ inline std::array<float, 12> InstanceTransform(const std::array<float, 12>& view
     return packed;
 }
 
-} // namespace Vulkan::RtSpike
+} // namespace Vulkan::RtShaders

@@ -71,8 +71,8 @@ Rasterizer::Rasterizer(Metal::Device& device_, Scheduler& scheduler_, Runtime& r
     BbSettings::ConfigureUpscalerSupport(BbMetalFx::Supported(device), FfxMetal::Supported(device),
                                          BbMetalFx::SpatialSupported(device));
     // Object motion first: it fixes the buffer addresses the motion shader variants embed.
-    // bbport RT spike: before object motion, which stores every G-buffer draw's positions
-    // while ray tracing is active.
+    // bbport ray tracing: before object motion, which stores the G-buffer positions the ray
+    // tracer wants while it is active (on or off: the scene stays built).
     ray_tracing = std::make_unique<RayTracing>(device, scheduler);
     object_motion = std::make_unique<ObjectMotion>(device, scheduler);
     if (ray_tracing->Enabled() && !object_motion->Enabled()) {
@@ -1081,9 +1081,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bind_prepared = used_prepared;
     motion_draw = pipeline->GetGraphicsKey().motion_vectors != 0;
     motion_geometry = 0;
-    rt_gbuffer = !motion_draw && ray_tracing->Enabled() &&
-                 !RayTracing::Off(RayTracing::OffPlainDraws | RayTracing::OffDraws) &&
-                 PipelineCache::MotionCapable(Regs());
+    rt_gbuffer = !motion_draw && ray_tracing->Enabled() && PipelineCache::MotionCapable(Regs());
 
     SetDrawEncoders(*pipeline);
     PrepareRenderState(pipeline);
@@ -1138,9 +1136,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         bool gated = !all_motion;
         u64 palette = 0;
         u32 bones = 0;
-        bool skinned = false; // a character-size bone palette (RT spike: refit every frame)
+        bool skinned = false; // a character-size bone palette (ray tracing: refit every frame)
         std::array<float, 12> model{};
-        bool has_model = false; // RT spike: the model translation tells characters from trees
+        bool has_model = false; // ray tracing: the model translation tells characters from trees
         const bool rt_on = ray_tracing->Enabled();
         for (const auto& resource : vs.buffers) {
             if (resource.IsSpecial()) continue;
@@ -1172,9 +1170,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
         push_data.motion_param = 0;
-        // bbport RT spike: every G-buffer draw gets its key (the BLAS cache); positions are
+        // bbport ray tracing: every G-buffer draw gets its key (the BLAS cache); positions are
         // stored only where object motion wants them or the ray tracer does.
-        const bool rt = ray_tracing->Enabled() && !RayTracing::Off(RayTracing::OffDraws);
+        const bool rt = ray_tracing->Enabled();
         // Positions only for the ray tracer (menu object motion off): no vectors, so object
         // motion's own stores are not needed.
         const bool vectors = !RayTracing::PositionsOnly();
@@ -1247,9 +1245,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                     ? camera_motion->CurrentInvView().data() : nullptr,
                 });
             }
-            if (RayTracing::Off(RayTracing::OffStores)) {
-                rt_wants = false;
-            }
             if (motion_draw && ((moving && vectors) || rt_wants)) {
                 push_data.motion_param = object_motion->PrepareDraw(motion_key);
                 if (rt_wants && push_data.motion_param) {
@@ -1258,10 +1253,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             }
         }
     }
-    // bbport RT spike: the game's light accumulation draws (moon direction; the traced moon
+    // bbport ray tracing: the game's light accumulation draws (moon direction; the traced moon
     // shadow goes into the mask the shadowed directional light samples, before its pass).
-    if (ray_tracing->Enabled() && camera_motion->HasCamera() &&
-        !RayTracing::Off(RayTracing::OffLightHook)) {
+    if (ray_tracing->Enabled() && camera_motion->HasCamera()) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         if (ps && RayTracing::IsLightVs(vs.pgm_hash)) {

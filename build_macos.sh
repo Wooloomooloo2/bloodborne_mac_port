@@ -233,7 +233,7 @@ if [[ ${1:-} == --test ]]; then
         -Wall -Wextra -Werror tests/test_mtl_archive.mm -framework Metal -framework Foundation -o out/mtl-archive-test
     out/mtl-archive-test
     MTL_DEBUG_LAYER=1 out/mtl-archive-test
-    # RT spike (docs/spikes/RT_METAL_SPIKE.md): the ray tracing kernels on plain Metal.
+    # Ray tracing: the kernels on plain Metal and the quality table.
     /usr/bin/clang++ -arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -std=c++20 -fobjc-arc -O2 -g \
         -Wall -Wextra -Werror -Igpu/shim -Igpu/shadps4 tests/test_rt_metal.mm -framework Metal -framework Foundation \
         -o out/rt-metal-test
@@ -285,7 +285,14 @@ if [[ ${1:-} == --test ]]; then
         ninja -C out/gpu-arm64 taa-shader-test >/dev/null
         out/gpu-arm64/taa-shader-test 2>&1 | grep -E 'PASS|FAIL|Assertion|regression' || { echo 'FAIL: taa-shader-test'; exit 1; }
         MTL_DEBUG_LAYER=1 out/gpu-arm64/taa-shader-test 2>&1 | grep -E 'PASS|FAIL|Assertion|regression' || { echo 'FAIL: taa-shader-test (validation)'; exit 1; }
-        # Metal-native M5: fragment inputs the vertex stage does not write read as zero.
+        # Ray tracing in the renderer (Vulkan::RayTracing on a Metal::Device): live on/off keeps the
+    # scene built, nothing in the mask while off, Disable for the session; plain and validated.
+    ninja -C out/gpu-arm64 rt-renderer-test >/dev/null
+    out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
+    [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test'; exit 1; }
+    MTL_DEBUG_LAYER=1 out/gpu-arm64/rt-renderer-test 2>&1 | grep -E '^(FAIL|rt-metal-test|rt-renderer-test)'
+    [[ ${PIPESTATUS[0]} == 0 ]] || { echo 'FAIL: rt-renderer-test (validation)'; exit 1; }
+    # Metal-native M5: fragment inputs the vertex stage does not write read as zero.
         ninja -C out/gpu-arm64 spirv-inputs-test >/dev/null
         out/gpu-arm64/spirv-inputs-test 2>&1 | grep -E 'PASS|FAIL|Assertion' || { echo 'FAIL: spirv-inputs-test'; exit 1; }
         # Metal-native M5: the pipeline key's depth/stencil formats follow the pass's attachment.

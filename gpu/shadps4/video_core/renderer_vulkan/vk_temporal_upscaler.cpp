@@ -849,7 +849,7 @@ void TemporalUpscaler::Run() {
         input_color = color.GetImage();
         input_depth = depth.GetImage();
     }
-    // bbport RT spike: build and trace at scene resolution before the upscale.
+    // bbport ray tracing: build (and, while on, the debug view) at scene resolution before the upscale.
     if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
         rt->Trace(input_color, input_depth, w, h, camera_motion.CurrentProjection(),
                   camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);
@@ -1097,7 +1097,7 @@ void TemporalUpscaler::RunScaled() {
         depth_texture = depth.GetImage();
     }
     scheduler.EndRendering();
-    // bbport RT spike: build and trace at scene resolution before the upscale.
+    // bbport ray tracing: build (and, while on, the debug view) at scene resolution before the upscale.
     if (auto* rt = RayTracing::Instance(); rt && camera_motion.HasCamera()) {
         rt->Trace(color_texture, depth_texture, w, h, camera_motion.CurrentProjection(),
                   camera_motion.CurrentView(), camera_motion.CurrentInvView(), jitter);

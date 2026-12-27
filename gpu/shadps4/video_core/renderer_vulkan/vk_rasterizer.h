@@ -355,10 +355,10 @@ private:
     std::unique_ptr<CameraMotion> camera_motion; // bbport: motion vectors (docs/upscaler.md)
     std::unique_ptr<SceneTargets> scene_targets;
     bool scene_started = false;
-    std::unique_ptr<RayTracing> ray_tracing; // bbport RT spike (BB_RT=1)
+    std::unique_ptr<RayTracing> ray_tracing; // bbport ray tracing (mtl_ray_tracing.h)
     std::unique_ptr<ObjectMotion> object_motion;
     bool motion_draw = false;
-    bool rt_gbuffer = false;  ///< RT spike: a G-buffer draw without the motion variant this frame
+    bool rt_gbuffer = false;  ///< ray tracing: a G-buffer draw without the motion variant this frame
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
     std::unique_ptr<TemporalUpscaler> upscaler; // bbport: FSR (docs/upscaler.md)

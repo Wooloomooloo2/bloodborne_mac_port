@@ -372,6 +372,15 @@ if (APPLE)
     set_source_files_properties(../tests/test_mtl_overlay.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(overlay-test PRIVATE bbgpu "-framework Metal" "-framework Foundation")
     target_link_options(overlay-test PRIVATE -Wl,-export_dynamic)
+    # Ray tracing: the kernels (as rt-metal-test) plus the renderer's RayTracing on a
+    # Metal::Device (live on/off without a rebuild, nothing in the mask while off, Disable).
+    add_executable(rt-renderer-test EXCLUDE_FROM_ALL ../tests/test_rt_metal.mm ../tests/test_gpu_runtime_stubs.cpp)
+    target_include_directories(rt-renderer-test PRIVATE shim shadps4 ${SHADER_INCLUDE})
+    target_compile_definitions(rt-renderer-test PRIVATE BB_RT_RENDERER_TEST=1)
+    target_compile_options(rt-renderer-test PRIVATE -UNDEBUG)
+    set_source_files_properties(../tests/test_rt_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(rt-renderer-test PRIVATE bbgpu "-framework Metal" "-framework Foundation")
+    target_link_options(rt-renderer-test PRIVATE -Wl,-export_dynamic)
     # Metal-native M6: every FSR 3.1 blob through the FidelityFX Metal back end to a compute
     # pipeline.
     add_executable(ffx-metal-test EXCLUDE_FROM_ALL ../tests/test_ffx_metal.mm ../tests/test_gpu_runtime_stubs.cpp)

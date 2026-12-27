@@ -706,6 +706,16 @@ Per frame, only while `BB_RT=1` and the device can trace:
 
 ## Environment variables
 
+**0.8 (release-0.8, Task 3):** the ray tracer is now the product. It is created on every Apple9
+GPU; `ray_tracing=auto|on|off` in bbport.ini (or `BB_RT=1/0`) sets whether the shadows start on,
+`ray_tracing_quality=low|medium|high` picks the trace scale, rays and build budget
+(`QualityFor`), and F10 / the overlay flip them live (the scene stays built while off).
+`BB_RT_SHADOWS` is gone (shadows = the on/off state). Removed spike switches: `BB_RT_OFF`,
+`BB_RT_KEY`, `BB_RT_SPACE` (world space only), `BB_RT_STAGES`, `BB_RT_DEBUG=2` (only `0`/`1`
+remain; `1` shows while the shadows are on), `BB_RT_LIGHT_DIR`/`_WORLD`/`_SET`/`_PS`/`_NEGATE`/
+`_GAME`. `BB_RT_SHADOW_SCALE`, `BB_RT_SHADOW_RAYS` and `BB_RT_BUDGET_MS` now override the quality
+table when set. The CSV gained a `live` column. The table below is the spike's.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BB_RT` | unset | `1` turns the spike on. Needs an upscaler (object motion). |
