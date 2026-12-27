@@ -193,7 +193,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
                 ? regs.aa_config.NumSamples()
                 : 1;
         info.hw.fs.z_export_format = regs.z_export_format;
-        info.hw.fs.motion_vectors = sel.motion;
+        info.hw.fs.motion_vectors = sel.motion && !RayTracing::PositionsOnly();
         u8 stencil_ref_export_enable = regs.depth_shader_control.stencil_op_val_export_enable |
                                        regs.depth_shader_control.stencil_test_val_export_enable;
         info.hw.fs.mrtz_mask = regs.depth_shader_control.z_export_enable |
@@ -672,7 +672,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         key.num_samples = std::max(key.num_samples, color_samples);
     }
 
-    if (sel.motion) {
+    if (sel.motion && RayTracing::PositionsOnly()) {
+        key.motion_vectors = 2; // bbport RT spike: vertex stores only, no attachment
+    } else if (sel.motion) {
         constexpr u32 mv = Shader::MotionVectors::Output;
         key.motion_vectors = 1;
         key.mrt_mask |= 1u << mv;

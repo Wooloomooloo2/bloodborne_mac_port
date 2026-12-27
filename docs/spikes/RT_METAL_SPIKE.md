@@ -10,7 +10,95 @@ gather the frame's G-buffer triangles from the clip positions object motion alre
 convert clip -> view as `(x / xs, y / ys, w)`, one acceleration structure per frame, a debug
 view whose edges must sit on the rasterised edges. The Metal side is our own.
 
-## Iteration 3 (current): no drain, capture on demand, the game's moon, live moon shadow
+## Iteration 4 (current): the fixed overhead, bisect switches, staggered foliage refits
+
+**Live result of iteration 3** (alternating runs; the baseline is ~10.5 ms, the first 7.08 was an
+outlier): baseline 10.42 / 10.66 / 10.78 ms (95.5 / 93.6 / 92.4 FPS); `BB_RT=1 BB_RT_DEBUG=0
+BB_RT_STAGES=0` 14.04 / 13.86 / 13.97 ms (`BB_RT_TIMING=0` no change); `BB_RT_SHADOWS=1` 14.24 /
+14.33 ms (BLAS+TLAS 0.88, trace 0.45, positions for 52 draws, 0 % capture frames). Hunter's Dream:
+baseline 10.69 vs shadows 17.83 ms (2.79M tris in 255 instances, refit 1.39M tris in 107 draws a
+frame, BLAS 1.5 + TLAS 0.46, trace 0.6); shadows soft and clean in a screenshot.
+
+### What BB_RT=1 changes with BB_RT_STAGES=0 (everything, from reading the code)
+
+1. **Object motion is switched on at all.** The menu's object motion defaults to off
+   (`bbport_settings.h`, and the benchmark ini does not set it), so the baseline has *no* object
+   motion: no motion pipeline variants, no RGBA32F motion attachment (colour 7), no position
+   stores, a compose pass without object vectors. `BB_RT=1` forced it on (`ObjectMotion`'s
+   constructor): every pipeline with a bone palette got the motion variant (vertex stores +
+   loads, a fragment output into a 16-byte-per-pixel attachment loaded and stored by every
+   G-buffer pass that has such a draw), and with STAGES=0 every G-buffer pipeline did (item 2).
+   This is also why the earlier `BB_OBJECT_MOTION_ALL=1` comparison measured nothing: without
+   `BB_OBJECT_MOTION=1` object motion stays off and that variable has no effect.
+2. **STAGES=0 made every frame a capture frame** (my bug): with BLAS builds off every miss was
+   "deferred", deferrals request a capture frame, so all G-buffer pipelines took the motion
+   variant and stored positions every frame. The STAGES=0 number was capture-everything, not
+   the bare overhead. Fixed: with builds off nothing asks for positions or capture frames.
+3. Object motion's capacities raised to 8M positions / 32768 draws (a 256 MB device-local
+   positions buffer, an 8 MB host parameter ring; allocation and residency only, no per-frame
+   GPU work).
+4. Per draw on the CPU: stream hashing and `MotionCapable` for G-buffer draws without the
+   variant, the index range lookup, `AddDraw` (cache lookup), `NoteGBufferTarget`.
+5. Light-pass hook per light draw (~300 a frame): reads the fragment buffer sizes and the bound
+   texture list; at the shadowed directional draw (shadows on) one `EndRendering` (the light
+   accumulation pass splits once) and the mask detection (Objective-C texture properties).
+6. Encoders: none with STAGES=0 (no gather, BLAS, TLAS or trace is recorded); `ComputeEncoder`'s
+   new argument defaults to the old behaviour. Residency: the BLASes are separate allocations
+   used through `useResource` on the trace encoder and the TLAS build (not in the queue's
+   residency set); none exist with STAGES=0.
+7. Timestamps (none recorded with STAGES=0; `BB_RT_TIMING=0` showed no difference).
+
+**Best guess, and the fix:** item 1 (plus item 2 for the STAGES=0 run). The ray tracer only needs
+positions, never vectors. Now, when the menu's object motion is off (`RayTracing::PositionsOnly`,
+unless `BB_RT_VECTORS=1`), pipelines take a **vertex-only motion variant** (pipeline key
+`motion_vectors = 2`: vertex stores, no fragment output, no motion attachment, no colour 7), object
+motion stores only where the ray tracer asks (`AddDraw` true: misses, refits due, refreshes) and
+never loads history. Standing still that is the ~52 draws that refit; everything else draws with
+the baseline's pipelines. MetalFX sees exactly the baseline's motion (camera only). With the menu's
+object motion on, behaviour is as in iteration 3 (vectors for bone-palette draws).
+
+Expected: the STAGES=0 run close to the baseline (CPU work only); with shadows, about BLAS + TLAS +
+trace + the stores of the refit draws. Needs a live run.
+
+### Bisect switches (all with BB_RT=1)
+
+| Switch | Turns off / changes |
+| --- | --- |
+| `BB_RT_OFF=0x1` | capture frames (no motion variant for draws without a bone palette, ever) |
+| `BB_RT_OFF=0x2` | tracking of G-buffer draws without the motion variant (no key, no instance) |
+| `BB_RT_OFF=0x4` | the rasterizer hands no draw to the ray tracer (no AddDraw / NoteGBufferTarget) |
+| `BB_RT_OFF=0x8` | the light-pass hook (no game moon, no moon shadow, no light-pass split) |
+| `BB_RT_OFF=0x10` | position stores requested by the ray tracer |
+| `BB_RT_CAP=default` | object motion's original capacities (4M positions, 8192 draws) |
+| `BB_RT_VECTORS=1` | iteration 3's full object motion (vectors, attachment) instead of positions only |
+| `BB_RT_STAGES=n` | bit 1 BLAS builds/refits, 2 TLAS, 4 trace (as before; 0 no longer forces captures) |
+| `BB_RT_TIMING=0` | no GPU timestamps |
+| `BB_RT_CAPTURE=0/1` | iteration 2 capture (every draw every frame) / motion variant always, stores on demand |
+
+Bits combine (`BB_RT_OFF=0x1f`). `BB_RT_OFF=0x1f BB_RT_STAGES=0 BB_RT_CAP=default` leaves only
+object motion's construction (the positions buffer, the parameter ring and its frame-start
+barrier) and the variant selection for bone-palette draws.
+
+### Foliage refits (Hunter's Dream: 1.39M tris in 107 draws a frame)
+
+Character-size skeletons (`BufferRole::Skeleton`, constant buffers of 640..16384 bytes) count as
+"skinned"; wind-animated foliage is likely that (or a small palette changing every frame). Chosen:
+draws that are **not characters** (a character = skeleton with one instance; everything else that
+changes: small palettes, instanced skinned draws) are refit every `BB_RT_FOLIAGE_EVERY` frames
+(default 2), staggered by their key so the load spreads evenly; in between they keep their last
+BLAS (logged as `staggered`) and store no positions. Characters still refit every frame (their
+shadows must follow the pose). If the Dream's foliage turns out to be single-instance skeletons,
+the log will show it under `characters`: `BB_RT_LOG_REFITS=1` prints, with each stats line, the 8
+largest refits of a frame (vertex shader hash, triangles, instances, skeleton or palette), which
+settles it; a vertex-shader or triangle-count rule can follow. The stats line now splits refit
+triangles into `characters` and `other`.
+
+The MSL check failure in `build_macos.sh --test` on this worktree is explained:
+`vk_pipeline_serialization.cpp` never preloads motion vertex shaders (they embed this session's
+buffer addresses), and the RT runs stored hundreds of motion pipelines in this worktree's cache
+(259 of 790 keys load now). Not a bug; delete `out/macdata/user/cache` to make the check pass.
+
+## Iteration 3: no drain, capture on demand, the game's moon, live moon shadow
 
 **Live result of iteration 2** (supervisor, same stand: 1440p output, MetalFX quality, scene
 1708x960, uncapped; GPU ms = frame average from the benchmark CSV): baseline 101.6 FPS / 7.08

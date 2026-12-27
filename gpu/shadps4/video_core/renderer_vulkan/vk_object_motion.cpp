@@ -136,7 +136,8 @@ u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
     }
     const auto allocation = history.Prepare(draw);
     u32 flags = (allocation.store ? Shader::MotionVectors::FlagStore : 0) |
-                (allocation.load ? Shader::MotionVectors::FlagLoad : 0);
+                (allocation.load && !RayTracing::PositionsOnly() ? Shader::MotionVectors::FlagLoad
+                                                                  : 0);
     if (!flags) {
         return 0;
     }

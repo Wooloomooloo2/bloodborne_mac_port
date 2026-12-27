@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "bbport_settings.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_metal/mtl_counters.h"
 #include "video_core/renderer_metal/mtl_device.h"
@@ -43,6 +44,8 @@ std::atomic<bool> g_active{false};
 std::atomic<RayTracing*> g_instance{nullptr};
 std::atomic<bool> g_capture_all{false};
 std::atomic<bool> g_shadows{false};
+std::atomic<u32> g_off{0};
+std::atomic<bool> g_positions_only{false};
 
 const char* Env(const char* name) {
     const char* value = std::getenv(name);
@@ -187,6 +190,8 @@ struct RayTracing::Impl {
     // Settings.
     u32 capacity = 0, mode = 2, scale = 1, capture = 2, capture_every = 0, stages = 7;
     u32 build_budget = 0, refit_budget = 0, refresh = 0, evict_frames = 120;
+    u32 other_every = 2;      ///< BB_RT_FOLIAGE_EVERY: refit cadence of non-character draws
+    bool log_refits = false;  ///< BB_RT_LOG_REFITS: the largest refit draws every log line
     u64 scratch_bytes = 0, pool_cap = 0;
     float range = 50.0f, bias = 0.02f, max_dist = 500.0f, flip_y = 1.0f;
     std::array<float, 3> light{};
@@ -225,7 +230,18 @@ struct RayTracing::Impl {
         void* index_buffer = nullptr;
         bool skinned = false, has_positions = false;
         u64 palette = 0;
+        u64 vs = 0; ///< vertex shader hash (refit log)
     };
+    /// Characters (a character-size skeleton, one instance) refit every frame; other changing
+    /// draws (wind-animated foliage, small palettes, instanced skinning) every other_every frames,
+    /// spread over the frames by their key.
+    bool RefitDue(const DrawKey& key, bool skinned) const {
+        if ((skinned && key.draw.instances <= 1) || other_every <= 1) {
+            return true;
+        }
+        return (frame + (DrawKeyHash{}(key) >> 7)) % other_every == 0;
+    }
+    std::vector<std::pair<u32, const FrameDraw*>> refit_log;
     std::vector<FrameDraw> draws;
     std::unordered_map<DrawKey, u32, DrawKeyHash> occurrences;
     std::vector<void*> gbuffer_targets;
@@ -270,7 +286,8 @@ struct RayTracing::Impl {
         double draws = 0, instances = 0, instance_tris = 0, skipped = 0, deferred = 0, hits = 0,
                misses = 0, stale = 0, nopos = 0, built_tris = 0, builds = 0, refit_tris = 0,
                refits = 0, refreshed = 0, evicted = 0, failed = 0, positions = 0, captures = 0,
-               shadow_frames = 0, game_light = 0;
+               shadow_frames = 0, game_light = 0, refit_char_tris = 0, refit_other_tris = 0,
+               staggered = 0;
     } stats;
     u64 acc_frames = 0, acc_timed = 0;
     double acc_ticks[Stages]{};
@@ -402,6 +419,15 @@ RayTracing* RayTracing::Instance() noexcept {
                                                     : nullptr;
 }
 
+bool RayTracing::Off(u32 bits) noexcept {
+    return (g_off.load(std::memory_order_relaxed) & bits) != 0;
+}
+
+bool RayTracing::PositionsOnly() noexcept {
+    return g_active.load(std::memory_order_relaxed) &&
+           g_positions_only.load(std::memory_order_relaxed);
+}
+
 bool RayTracing::CaptureAll() noexcept {
     return g_active.load(std::memory_order_relaxed) &&
            g_capture_all.load(std::memory_order_relaxed);
@@ -419,12 +445,18 @@ bool RayTracing::ShadowsOn() noexcept {
     return g_shadows.load(std::memory_order_relaxed);
 }
 
+static bool DefaultCapacities() {
+    const char* cap = Env("BB_RT_CAP");
+    return cap && std::strcmp(cap, "default") == 0;
+}
+
 u32 RayTracing::PositionsPerFrame(u32 normal) {
-    return Active() ? std::max(normal, EnvU32("BB_RT_POSITIONS", 8u << 20)) : normal;
+    return Active() && !DefaultCapacities() ? std::max(normal, EnvU32("BB_RT_POSITIONS", 8u << 20))
+                                            : normal;
 }
 
 u32 RayTracing::ParamsPerFrame(u32 normal) {
-    return Active() ? std::max(normal, 32768u) : normal;
+    return Active() && !DefaultCapacities() ? std::max(normal, 32768u) : normal;
 }
 
 RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
@@ -457,6 +489,10 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.scratch_bytes = u64(std::max(EnvU32("BB_RT_SCRATCH_MB", 256), 16u)) << 20;
     s.pool_cap = u64(std::max(EnvU32("BB_RT_BLAS_MB", 1536), 64u)) << 20;
     s.capture = std::min(EnvU32("BB_RT_CAPTURE", 2), 2u);
+    s.other_every = std::max(EnvU32("BB_RT_FOLIAGE_EVERY", 2), 1u);
+    s.log_refits = EnvOn("BB_RT_LOG_REFITS");
+    g_off.store(EnvU32("BB_RT_OFF", 0));
+    g_positions_only.store(!BbSettings::Get().object_motion && !EnvOn("BB_RT_VECTORS"));
     s.capture_every = EnvU32("BB_RT_CAPTURE_EVERY", 0);
     s.stages = EnvU32("BB_RT_STAGES", 7) & 7u;
     s.shadows_env = EnvOn("BB_RT_SHADOWS");
@@ -606,7 +642,14 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     enabled = true;
     g_shadows.store(s.shadows_env);
     s.shadows_logged = s.shadows_env;
-    g_capture_all.store(s.capture < 2);
+    g_capture_all.store(s.capture < 2 && !Off(OffCaptureFrames));
+    std::printf("Ray tracing: object motion %s; capacities %s; off bits 0x%x; non-character "
+                "refits every %u frames\n",
+                PositionsOnly() ? "stores positions only (no vectors: menu object motion off)"
+                                : "with vectors",
+                DefaultCapacities() ? "default (BB_RT_CAP=default)"
+                                    : "raised (8M positions, 32768 draws)",
+                g_off.load(), s.other_every);
     g_instance.store(this);
     g_active.store(true);
 }
@@ -690,7 +733,8 @@ void RayTracing::OnFrameStart() {
             std::printf("Ray tracing: %.0f tris in %.0f TLAS instances (%.0f draws, %.0f skipped, "
                         "%.0f deferred, %.1f without positions); cache %zu entries (%llu MB), %.0f "
                         "hits, %.1f misses, %.1f stale, rebuilt %.0f tris (%.1f builds), refit "
-                        "%.0f tris (%.1f), %.1f refreshed, %.1f evicted, %.1f failed; positions "
+                        "%.0f tris (%.1f; characters %.0f, other %.0f, %.1f staggered), %.1f "
+                        "refreshed, %.1f evicted, %.1f failed; positions "
                         "stored for %.1f draws, %.0f%% capture frames; BLAS+TLAS %.2f ms (BLAS "
                         "%.2f, TLAS %.2f), trace %.2f ms; moon shadow %.0f%% of frames, game light "
                         "%.0f%%; %llu frames (%llu timed), %llu without geometry\n",
@@ -698,11 +742,30 @@ void RayTracing::OnFrameStart() {
                         st.deferred / n, st.nopos / n, s.cache.size(),
                         (unsigned long long)(s.pool_bytes >> 20), st.hits / n, st.misses / n,
                         st.stale / n, st.built_tris / n, st.builds / n, st.refit_tris / n,
-                        st.refits / n, st.refreshed / n, st.evicted / n, st.failed / n,
+                        st.refits / n, st.refit_char_tris / n, st.refit_other_tris / n,
+                        st.staggered / n, st.refreshed / n, st.evicted / n, st.failed / n,
                         st.positions / n, 100.0 * st.captures / n, blas + tlas, blas, tlas, trace,
                         100.0 * st.shadow_frames / n, 100.0 * st.game_light / n,
                         (unsigned long long)s.acc_frames, (unsigned long long)s.acc_timed,
                         (unsigned long long)s.empty_frames);
+            if (s.log_refits && !s.refit_log.empty()) {
+                // The last built frame's largest refits (draw pointers are this frame's: the
+                // log runs before the frame's draws are cleared).
+                std::sort(s.refit_log.begin(), s.refit_log.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::string line;
+                for (size_t i = 0; i < std::min<size_t>(8, s.refit_log.size()); ++i) {
+                    const auto* fd = s.refit_log[i].second;
+                    char item[128];
+                    std::snprintf(item, sizeof(item), " vs %08x %u tris x%u %s%s;",
+                                  u32(fd->vs), fd->record.tris, fd->key.draw.instances,
+                                  fd->skinned ? "skeleton" : "palette",
+                                  fd->key.draw.instances > 1 ? " instanced" : "");
+                    line += item;
+                }
+                std::printf("Ray tracing: largest refits of a frame (%zu):%s\n", s.refit_log.size(),
+                            line.c_str());
+            }
         } else {
             std::printf("Ray tracing: no frame built in 5 s (%llu frames without geometry)\n",
                         (unsigned long long)s.empty_frames);
@@ -738,8 +801,9 @@ void RayTracing::OnFrameStart() {
     }
     // Capture frame: every G-buffer pipeline takes its motion variant (positions for draws
     // without a bone palette) after a frame that missed positions, and periodically if asked.
-    s.capture_frame = s.capture < 2 || s.need_capture ||
-                      (s.capture_every && s.frame % s.capture_every == 0);
+    s.capture_frame = !Off(OffCaptureFrames) &&
+                      (s.capture < 2 || s.need_capture ||
+                       (s.capture_every && s.frame % s.capture_every == 0));
     g_capture_all.store(s.capture_frame, std::memory_order_relaxed);
     s.need_capture = false;
     s.draws.clear();
@@ -802,17 +866,20 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         .skinned = in.skinned,
         .has_positions = false,
         .palette = in.palette,
+        .vs = in.key.shader,
     });
     if (s.capture == 0) {
         return true;
     }
     const auto it = s.cache.find(key);
     if (it == s.cache.end()) {
-        return true; // a miss: build it
+        return (s.stages & 1u) != 0; // a miss: build it
     }
     const auto& e = it->second;
-    return in.skinned || in.palette != e.palette ||
-           (s.refresh && s.frame - e.built_frame >= s.refresh);
+    if ((in.skinned || in.palette != e.palette) && (s.stages & 1u)) {
+        return s.RefitDue(key, in.skinned);
+    }
+    return (s.stages & 1u) && s.refresh && s.frame - e.built_frame >= s.refresh;
 }
 
 void RayTracing::SetPositions(const u32* p) {
@@ -944,12 +1011,18 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         refit_tris += fd.tris;
         st.refit_tris += fd.tris;
         st.refits += 1;
+        const bool character = fd.skinned && fd.key.draw.instances <= 1;
+        (character ? st.refit_char_tris : st.refit_other_tris) += fd.tris;
+        if (s.log_refits) {
+            s.refit_log.emplace_back(fd.tris, &fd);
+        }
         return true;
     };
     const auto build_allowed = [&](const Impl::FrameDraw& fd) {
         return built_tris == 0 || built_tris + fd.tris <= s.build_budget;
     };
     std::vector<u32> refresh_candidates;
+    s.refit_log.clear();
     for (size_t i = 0; i < s.draws.size(); ++i) {
         Impl::FrameDraw& fd = s.draws[i];
         st.positions += fd.has_positions ? 1 : 0;
@@ -968,8 +1041,14 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 continue;
             }
             // Positions changed in world space (bones): refit, or a first refittable build.
+            if (!s.RefitDue(fd.key, fd.skinned)) {
+                st.staggered += 1; // the old BLAS until its refit frame
+                continue;
+            }
             bool done = false;
-            if (!fd.has_positions) {
+            if (!do_blas) {
+                // nothing is built (BB_RT_STAGES): keep the old BLAS
+            } else if (!fd.has_positions) {
                 st.nopos += 1;
                 s.need_capture = true;
             } else if (e.refittable && e.tris == fd.tris) {
@@ -983,6 +1062,9 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             continue;
         }
         st.misses += 1;
+        if (!do_blas) {
+            continue; // nothing is built (BB_RT_STAGES): no capture frames either
+        }
         if (!fd.has_positions) {
             st.nopos += 1;
             s.need_capture = true;

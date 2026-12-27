@@ -1079,9 +1079,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         scene_targets->debug = scene_debug_frame;
     }
     bind_prepared = used_prepared;
-    motion_draw = pipeline->GetGraphicsKey().motion_vectors;
+    motion_draw = pipeline->GetGraphicsKey().motion_vectors != 0;
     motion_geometry = 0;
-    rt_gbuffer = !motion_draw && ray_tracing->Enabled() && PipelineCache::MotionCapable(Regs());
+    rt_gbuffer = !motion_draw && ray_tracing->Enabled() &&
+                 !RayTracing::Off(RayTracing::OffPlainDraws | RayTracing::OffDraws) &&
+                 PipelineCache::MotionCapable(Regs());
 
     SetDrawEncoders(*pipeline);
     PrepareRenderState(pipeline);
@@ -1158,7 +1160,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         push_data.motion_param = 0;
         // bbport RT spike: every G-buffer draw gets its key (the BLAS cache); positions are
         // stored only where object motion wants them or the ray tracer does.
-        const bool rt = ray_tracing->Enabled();
+        const bool rt = ray_tracing->Enabled() && !RayTracing::Off(RayTracing::OffDraws);
+        // Positions only for the ray tracer (menu object motion off): no vectors, so object
+        // motion's own stores are not needed.
+        const bool vectors = !RayTracing::PositionsOnly();
         const bool moving = motion_draw &&
                             (!gated || object_motion->Moving({.shader = vs.pgm_hash,
                                                               .geometry = motion_geometry,
@@ -1223,7 +1228,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     .indices = index_bind.buffer,
                 });
             }
-            if (motion_draw && (moving || rt_wants)) {
+            if (RayTracing::Off(RayTracing::OffStores)) {
+                rt_wants = false;
+            }
+            if (motion_draw && ((moving && vectors) || rt_wants)) {
                 push_data.motion_param = object_motion->PrepareDraw(motion_key);
                 if (rt_wants && push_data.motion_param) {
                     ray_tracing->SetPositions(object_motion->LastParam());
@@ -1233,7 +1241,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     // bbport RT spike: the game's light accumulation draws (moon direction; the traced moon
     // shadow goes into the mask the shadowed directional light samples, before its pass).
-    if (ray_tracing->Enabled() && camera_motion->HasCamera()) {
+    if (ray_tracing->Enabled() && camera_motion->HasCamera() &&
+        !RayTracing::Off(RayTracing::OffLightHook)) {
         const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         if (ps && RayTracing::IsLightVs(vs.pgm_hash)) {
@@ -3232,7 +3241,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         FrameCapture::BeginPass(colors.data(), state.num_colors, depth);
     }
     // bbport: object motion vector attachment of G-buffer pipelines.
-    if (key.motion_vectors) {
+    if (key.motion_vectors == 1) {
         object_motion->Attach(state, state.width, state.height);
     }
     // bbport: draws with no pixel shader and no attachments (vertex shaders that only write

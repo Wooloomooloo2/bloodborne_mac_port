@@ -67,6 +67,21 @@ public:
     /// Frame boundary (the display pass, with ObjectMotion::OnFrameStart).
     void OnFrameStart();
 
+    /// BB_RT_OFF bits: switch one piece of the ray tracer off while BB_RT=1 stays on (bisecting
+    /// its overhead; docs/spikes/RT_METAL_SPIKE.md).
+    enum OffBit : u32 {
+        OffCaptureFrames = 1u << 0, ///< never a capture frame (no motion variants for all draws)
+        OffPlainDraws = 1u << 1,    ///< draws without the motion variant are not tracked
+        OffDraws = 1u << 2,         ///< the rasterizer hands no draw to the ray tracer
+        OffLightHook = 1u << 3,     ///< no light-pass hook (no game moon, no moon shadow)
+        OffStores = 1u << 4,        ///< the ray tracer asks for no position stores
+    };
+    [[nodiscard]] static bool Off(u32 bits) noexcept;
+    /// Object motion only stores positions for the ray tracer: the menu's object motion is off
+    /// (and not BB_RT_VECTORS=1). Pipelines then take a vertex-only motion variant (key value 2:
+    /// no motion attachment, no fragment output, no history loads).
+    [[nodiscard]] static bool PositionsOnly() noexcept;
+
     /// Capture frame: every G-buffer pipeline uses its object-motion variant (so draws without a
     /// bone palette can store positions for a new BLAS). Read by the pipeline cache on any
     /// thread. Off in steady state (BB_RT_CAPTURE=2, the default).
