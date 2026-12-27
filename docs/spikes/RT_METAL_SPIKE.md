@@ -798,7 +798,9 @@ per-frame soup. The live log gives the real triangle counts and times.
   (behind the camera, outside the frustum) are missing and pop with the camera.
 - Tessellated draws (the city's ground), strips/fans and indirect draws are not gathered
   (non-VS-only pipelines are not motion-capable; strips are counted as skipped).
-- Everything is opaque: alpha-tested foliage casts card-shaped shadows.
+- No alpha test in the tracer. Since 0.8 Task 7, draws whose pixel shader discards are traced under
+  their own instance mask, and where only they block a shadow ray the pixel keeps the game's
+  cascade shadow (no card-shaped shadows; see FINDINGS 2026-12-27 "Ray tracing 0.8").
 - Draw capacity 32768 per frame; position capacity 8M vertices; whole draws are dropped past
   `BB_RT_TRIANGLES`.
 - Memory at the defaults: soup 151 MB + AS ~370 MB + scratch ~180 MB + positions 256 MB.
@@ -906,7 +908,8 @@ group gathers one draw) and are read back once the GPU has finished that frame.
 Eviction: not kept and unused for 120 frames (`BB_RT_EVICT_FRAMES`); under pool pressure in the
 policy's order (previous area, then not kept, then kept; oldest first, then farthest) down to the
 cap minus 1/16, never an entry drawn this frame (a pre-pass marks this frame's hits first). Pool
-cap = min(768 MiB, 4% of physical memory) (`BB_RT_BLAS_MB` still overrides). Area change: more than
+cap = min(768 MiB, 4% of physical memory) (`BB_RT_BLAS_MB` still overrides; 0.8: 1536 MiB, and idle
+entries stay until the pool passes 3/4 of the cap, FINDINGS 2026-12-27). Area change: more than
 60% of at least 32 drawn keys never seen before (not within 60 frames of the last one), or no
 G-buffer draws for more than 30 frames (a loading screen). Debug knobs: `BB_RT_KEEP_RADIUS`,
 `BB_RT_KEEP_FRAMES`. CSV columns `kept_offscreen`, `pool_mib`, `area_change`.

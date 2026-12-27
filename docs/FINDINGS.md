@@ -2741,3 +2741,79 @@ eboot "could not be read as a decrypted PS4 executable". `parse_self` now also r
 (`parse_elf`). The 1.09 SELF converted to a plain ELF is 93,667,640 bytes (the reporter's size
 exactly), has the same loaded-image hash, passes the game check, and ran the throughput benchmark
 (123.9 FPS) from a folder holding it.
+
+## 2026-12-27: Ray tracing 0.8 (alpha-tested casters, eviction churn, long frames, ray length)
+
+M4 Max 48 GB, macOS 27.0.1, traversal route (Central Yharnam, 1706x960 → 2560x1440 MetalFX,
+fixed 60), one benchmark pass ≈ 7,800 frames. An iOS Simulator (iPad Pro, SimMetalHost) was
+running throughout and takes about 5% of the GPU: GPU busy per frame varied 8.3–12.8 ms between
+runs of the same build, so only alternating (ABBA) runs are compared.
+
+**Alpha-tested casters.** The full alpha test (a non-opaque BLAS with the texture sampled at the
+hit UV) needs the discard condition's texture, UVs and alpha reference out of the shader
+recompiler, plus a texture argument buffer: several days. Shipped instead: draws whose fragment
+shader discards (`has_discard`, which includes dithered fades) go into the TLAS under their own
+instance mask (`RtMaskAlpha`). The trace first asks the opaque mask, then the alpha mask; a
+pixel occluded only by alpha-tested geometry keeps the game's cascade shadow (the mask pass
+blends by the traced share in alpha). Foliage therefore shadows exactly as without RT, never as
+a solid card. The trace stage did not get slower (avg 0.57–0.62 ms vs 0.60 before).
+
+**Eviction churn.** Before (61312e2): misses 6.5 a frame, of them 3.7 entries evicted earlier.
+Two fixes:
+- Idle entries stay cached while the pool is under its high-water mark (3/4 of the cap); above
+  it, expired entries go oldest first (`RtCachePolicy::IdleEvictions`). Misses after eviction
+  3.7 → 2.0–2.5 a frame: the route's working set is larger than 576 MiB.
+- Pool cap min(768 MiB, 4% of memory) → min(1536 MiB, 4%). Evicted misses 0.17–0.20 a frame
+  (4 runs), all misses 1.9–2.2 a frame, pool holds at 1,152 MiB. Under 38 GB of memory the 4%
+  cap applies as before (16 GB: 655 MiB).
+
+A lower fill budget (`BB_RT_FILL_MS=1 BB_RT_OVERSIZE_MS=1`, 2 runs) cut blas_ms max to 2.2–2.5 but
+made misses 32 a frame and did not remove the slow frames (24 and 18 over 30 ms against 25 and
+25 at the default): the fill budget is not the cause.
+
+**What the 20–70 ms frames are.** A row with frame_ms 33–50 and gpu_ms 25–48 holds two game
+frames in one flip interval: about twice the draws (3,600–3,800 vs ~1,900), twice the upload
+and twice the GPU-thread time; gpu_ms is the union of both frames' command buffers, not one long
+GPU frame. They come where the recording thread (DrawRec) is already near its 16.7 ms budget
+(~5 µs per draw with and without RT); the same spots have the double frames without RT, fewer
+of them. Characterised from the CSV join and a Metal System Trace of bbgpu-host:
+- RT GPU work per frame: BLAS 0.64 ms, TLAS 0.49 ms, shadow trace 0.47 ms, mask 0.1 ms. TLAS
+  cost does not depend on the sized capacity (microbenchmark: 0.15 ms at 50 instances,
+  0.37 ms at 1,500, the same sized for 8,192 or for n).
+- In the long frames the GPU was busy about half the frame; GPU performance state and thermal
+  state don't correlate with them.
+- Build() CPU time on the recording thread (new CSV column `build_us`): p50 82 µs, p95 209 µs,
+  max 746 µs. Not the cause.
+- Slow frames coincide with blas_ms > 3 10–17x more often than chance, but in the late cluster
+  (120–135 s, the tree climb) builds are 0 and the game's own frame time is 18–19 ms.
+- RT adds ~1.6 ms GPU per frame (GPU avg) and ~0.8 ms on the recording thread.
+
+**Final A/B** (9204de8, ABBA, `summ` of the benchmark CSV joined with `BB_RT_CSV`):
+
+| pass | >30 ms | GPU avg / p95 | blas max | blas ≥ 5 rows | trace avg / p95 | misses/f | evicted/f |
+|---|---|---|---|---|---|---|---|
+| RT off 1 | 13 | 11.46 / 13.10 | – | – | – | – | – |
+| RT on 1 | 48 | 12.98 / 15.52 | 3.96 | 0 | 0.57 / 1.24 | 2.08 | 0.17 |
+| RT on 2 | 12 | 12.76 / 15.26 | 4.22 | 0 | 0.62 / 1.34 | 1.91 | 0.20 |
+| RT off 2 | 15 | 11.26 / 12.71 | – | – | – | – | – |
+| keep 0 (1) | 23 | 12.94 / 15.66 | 4.02 | 0 | 0.59 / 1.27 | 2.15 | 0.17 |
+| keep 200 (1) | 38 | 13.69 / 16.69 | 4.25 | 0 | 0.98 / 2.49 | 3.05 | 0.49 |
+| keep 200 (2) | 62 | 13.60 / 19.13 | 4.45 | 0 | 1.40 / 3.78 | 2.17 | 0.25 |
+| keep 0 (2) | 16 | 12.96 / 15.44 | 4.00 | 0 | 0.58 / 1.24 | 1.91 | 0.17 |
+
+- blas_ms < 5 on every row of every RT run: met (max 4.45; before: 6.46–7.38).
+- Frames over 30 ms, RT on (4 default runs, avg 24.8) vs RT off (avg 14): +10.8, **not met**
+  (target +5). The excess is in one place: 120–135 s gives 23, 1, 9, 5 of them with RT on and
+  none without. Outside that window RT on has 18, 11, 14, 11 against 13 and 15.
+- Persistence (`BB_RT_KEEP_RADIUS=200`): GPU p95 +1.0 to +3.7 ms and +30 frames over 30 ms
+  against keep 0. Fails the Task 5 acceptance; the default stays 0.
+
+Earlier runs at the default for reference: 25, 25, 21 (768 MiB cap with idle keep), 22 at
+61312e2. RT off: 10, 9, 7, 10.
+
+**Ray length** (150 near → 400 far, unchanged). Bridge after the first lamp (25 s into the route),
+RT off vs RT on, harness screenshots `rt/t7shotoff-25.png` and `rt/t7shoton-25.png`: without RT
+the cascade leaves moonlit patches on the ground and the sandbags at the far end of the bridge;
+with RT the whole far end and the lower facades lie in shadow.
+So the traced shadows reach at least as far as cascade 3. Whether the extra shadow is right
+(occluders beyond the cascade's range) or too dark is for the owner to judge.
