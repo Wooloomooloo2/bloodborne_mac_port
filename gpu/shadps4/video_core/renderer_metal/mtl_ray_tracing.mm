@@ -2344,8 +2344,9 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         return;
     }
     Impl& s = *impl;
-    // cbLight: LightSetParam sets of 288 bytes (225 live); the 864-byte buffer is cbSceneParam,
-    // bound only by the shadowed variant.
+    // cbLight: LightSetParam sets of 288 bytes (225 live); cbSceneParam: the 864-byte scene
+    // constants (IsSceneParams; also bound by the ambient light draw, and other 864-byte buffers
+    // are point-light batches).
     const void* sets = nullptr;
     bool scene_params = false;
     const float* scene = nullptr; ///< cbSceneParam (IsSceneParams)
@@ -2421,7 +2422,11 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
             }
         }
     }
-    const bool shadowed = scene_params || u32(in.ps_hash) == ShadowedLightPs;
+    // The shadowed directional draw binds cbLight and the scene constants. The ambient light
+    // draw before it (3fe9e964) binds the scene constants without cbLight, and its first colour
+    // texture with a blue channel is a 1x1 target: taking it for the shadowed draw wrote the
+    // traced shadow into that 1x1 texture and skipped the real mask for the frame.
+    const bool shadowed = (scene_params && sets) || u32(in.ps_hash) == ShadowedLightPs;
     if (!shadowed || s.light_done) {
         return;
     }
@@ -2460,7 +2465,11 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
         }
         const bool gbuffer = std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
                                        in.textures[i]) != s.gbuffer_targets.end();
-        if (!gbuffer && HasBlue(t.pixelFormat) && (t.usage & MTLTextureUsageRenderTarget)) {
+        // A screen-space mask: not a small lookup target (at least 1/4 of the scene each way).
+        const bool screen = u64(t.width) * 4 >= in.width && u64(t.height) * 4 >= in.height &&
+                            t.width >= 16 && t.height >= 16;
+        if (!gbuffer && screen && HasBlue(t.pixelFormat) &&
+            (t.usage & MTLTextureUsageRenderTarget)) {
             if (!mask) {
                 mask = t;
             }

@@ -584,8 +584,28 @@ void TestRenderer() {
     /// One frame: the draws, then the shadowed directional light draw; the camera at z = cam_z
     /// (world units); `with_c`: a character (skinned) draw too; `draws` false: none (a loading
     /// screen).
+    // The game's ambient light draw (3fe9e964) comes before the shadowed one: it binds the scene
+    // constants too (no cbLight) and, first among its colour textures, a 1x1 RGBA16Float render
+    // target.
+    id<MTLTexture> tiny = [&] {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                               width:1
+                                                              height:1
+                                                           mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        return [dev newTextureWithDescriptor:d];
+    }();
+    const std::array<u16, 4> tiny_init{0x3c00, 0x3c00, 0x3c00, 0x3c00}; // 1.0 (half)
+    [tiny replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:tiny_init.data()
+            bytesPerRow:8];
+    std::vector<float> ambient_cb(52, 0.0f);
+    const std::array<std::pair<u32, const void*>, 2> ambient_buffers{
+        {{208, ambient_cb.data()}, {864, scene_params.data()}}};
+    void* ambient_textures[3] = {(__bridge void*)depth, (__bridge void*)tiny, (__bridge void*)mask};
     const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
-                           bool draws = true, bool with_d = false) {
+                           bool draws = true, bool with_d = false, bool ambient = false) {
         std::array<float, 12> view = identity, inv_view = identity;
         view[11] = -cam_z;
         inv_view[11] = cam_z;
@@ -601,6 +621,21 @@ void TestRenderer() {
         }
         if (draws && with_d) {
             draw(0xd0d, 1); // another LOD of A, at A's place
+        }
+        if (ambient) {
+            rt.OnLightDraw({
+                .ps_hash = 0x3fe9e964u,
+                .buffers = ambient_buffers.data(),
+                .num_buffers = u32(ambient_buffers.size()),
+                .textures = ambient_textures,
+                .num_textures = 3,
+                .width = W,
+                .height = H,
+                .proj = {xs, ys, zs, zo},
+                .view = view,
+                .inv_view = inv_view,
+                .jitter = {0.0f, 0.0f},
+            });
         }
         rt.OnLightDraw({
             .ps_hash = 0xd92266b9u,
@@ -663,12 +698,24 @@ void TestRenderer() {
           c.cached, (unsigned long long)c.builds);
     CHECK(mask_changed() > 0, "on again: the traced shadow reaches the mask");
 
+    // With the ambient light draw first (as in play): the moon shadow still goes into the
+    // shadowed draw's mask, and nothing into the ambient draw's 1x1 target.
+    reset_mask();
+    frame(true, 0.0f, false, true, false, true);
+    CHECK(mask_changed() > 0, "ambient draw first: the traced shadow reaches the mask (%u px)",
+          mask_changed());
+    std::array<u16, 4> tiny_px{};
+    [tiny getBytes:tiny_px.data() bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 1, 1)
+       mipmapLevel:0];
+    CHECK(tiny_px == tiny_init, "ambient draw first: its 1x1 target untouched (%04x %04x %04x)",
+          tiny_px[0], tiny_px[1], tiny_px[2]);
+
     // Off again (F10): the mask stays the game's.
     RayTracing::ToggleShadows();
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    CHECK(c.traces == 2 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    CHECK(c.traces == 3 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
