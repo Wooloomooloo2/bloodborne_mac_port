@@ -195,6 +195,18 @@ struct LauncherView: View {
                         }
                     }
                 }
+            }
+            .formStyle(.grouped)
+            Form {
+                if showsBetaRetirement {
+                    betaRetirement
+                }
+                Section("Effects") {
+                    ForEach(GameSettings.visualEffects) { effect in
+                        Toggle(effect.label, isOn: effectBinding(effect.key))
+                    }
+                    Toggle("Show FPS", isOn: $model.settings.showFPS)
+                }
                 Section("Ray tracing") {
                     Picker("Ray tracing", selection: $model.settings.rayTracing) {
                         Text("Auto (\(rtSupport.autoStartsOn ? "on" : "off") for this Mac)").tag(RayTracing.auto)
@@ -209,18 +221,6 @@ struct LauncherView: View {
                         .foregroundStyle(.secondary)
                 }
                 .disabled(rtSupport == .unsupported)
-            }
-            .formStyle(.grouped)
-            Form {
-                if showsBetaRetirement {
-                    betaRetirement
-                }
-                Section("Effects") {
-                    ForEach(GameSettings.visualEffects) { effect in
-                        Toggle(effect.label, isOn: effectBinding(effect.key))
-                    }
-                    Toggle("Show FPS", isOn: $model.settings.showFPS)
-                }
             }
             .formStyle(.grouped)
         }
