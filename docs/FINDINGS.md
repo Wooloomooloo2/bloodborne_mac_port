@@ -3030,11 +3030,20 @@ Trade-off curve. Route at Medium with keep 200; omitted = casters that could rea
 | Keep max | Frames > 30 ms | GPU p95 (ms) | Trace avg / p95 (ms) | Omitted at the owner's turn, mean / max | Door and sandbags |
 |---|---|---|---|---|---|
 | 0 (round 3) | 23–54 | 17.8–23.8 | 1.3–1.6 / 2.4–3.2 | 491 / 897 | pop |
-| 128 | 44 | 21.6 | 1.87 / 4.6 | 397 / 760 | – |
+| 128 (single run, not alternated) | 44 | 21.6 | 1.87 / 4.6 | 397 / 760 | – |
 | 256 | 16 / 34 (A/B pair) | 18.2 / 18.5 | 2.05 / 3.9, 1.56 / 3.2 | 290 / 638 | stay shadowed |
-| 512 | 84 | 24.7 | 2.06 / 5.3 | 108 / 384 | stay shadowed |
-| 1024 (nearest, round 4) | 1055–1214 | 29–32 | 5.1–5.3 / 14–17 | 0 / 0 (527 kept) | stay shadowed |
+| 512 (single run, not alternated) | 84 | 24.7 | 2.06 / 5.3 | 108 / 384 | stay shadowed |
+| 1024 (nearest, round 4) | 1055–1214 | 29–32 | 5.1–5.3 / 14–17 | 0 / 0 at the owner's turn, where 527 were kept on average (on the route 1010–1024 were kept) | stay shadowed |
 
 The 256 row is the alternating A/B (RT off 8 / 10 frames > 30 ms, round 3 behaviour 23 / 54; GPU p95 18.4 vs 17.9 ms; `blas_ms` below 5 on every row). It meets the cost limits. "Omitted near zero" is met only at 1024.
 
-The coverage measure is coarse: any sweep that passes the camera scores 1, so the ranking among those is arbitrary. `DefaultKeepRadius` stays 0 until the owner chooses.
+The coverage measure is coarse: any sweep that passes the camera scores 1, so many candidates tie (fix round 1 orders those ties). `DefaultKeepRadius` stayed 0 here; fix round 1 (ruling W) turns keeping on by default.
+
+**Fix round 1 (2026-12-27).** Keeping is on by default (`DefaultKeepRadius` 200, `DefaultKeepMax` 256). The cap is now deterministic: candidates are ordered by coverage (descending), then whether they were in the TLAS last frame (hysteresis), then draw group, then distance. Nearest-first among the ties (the first try) tripled the route's trace time with the same 256 kept, because it picked heavy nearby buildings: >30 ms 493 vs 43, GPU p95 23.23 vs 16.49 ms, trace avg 4.46 vs 1.38 ms, blas max 7.04 ms. With the group before distance (one alternated pair at Medium, default vs `BB_RT_KEEP_RADIUS=0`):
+
+| Pass | fps | >30 ms | GPU avg/p95 (ms) | trace avg/p95 (ms) | blas max (ms) |
+|---|---|---|---|---|---|
+| default (keep 200/256) | 59.7 | 41 | 13.50 / 17.41 | 1.50 / 2.98 | 4.30 |
+| keep off | 59.8 | 30 | 13.80 / 18.22 | 1.42 / 2.63 | 4.42 |
+
+At the owner's 360° turn, 199 casters were kept on average and the omitted count was 325 mean, 863 max. The door and sandbags keep their shadows through the turn (contact sheet `out/rt-owner-spot/fix1/`). In the still-camera check (half a turn, then 22 s still), the last 1,100 frames kept 256 casters every frame with zero churn. When a drawn entry has no box, the receivers are now the boxed draws unioned with the previous frame's receivers, instead of having no bound.

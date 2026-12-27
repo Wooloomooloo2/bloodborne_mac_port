@@ -50,7 +50,9 @@ opens Personal Effects from any controller and gives the game window the focus a
   renderer: contact shadows under props and characters, soft edges that widen with distance, and
   no shadow-map shimmer or cut-off in the distance. Static scenery is built once and kept in a
   cache, characters are updated every frame, and building stays inside a per-frame time budget,
-  so area loads don't stutter. Foliage and other alpha-tested objects keep the game's own shadow
+  so area loads don't stutter. Scenery behind the camera stays in the scene while its shadow can
+  still reach the view (the 256 casters whose shadows cover the most of the screen), so shadows
+  don't pop when the camera turns. Foliage and other alpha-tested objects keep the game's own shadow
   for now (no solid "card" shadows).
 - **Which Macs:** it needs hardware ray tracing, so an **M3 or newer**. It starts **on by default
   on M3 Pro/Max/Ultra and newer Pro/Max/Ultra chips** (the launcher's *Auto*), is offered but off

@@ -910,12 +910,18 @@ Each item: what was done for now, what the refinement is, and where it lives.
   "Persistent scene"). Keeping only entries whose shadow can reach the view (done, t5b) cut the
   kept instances ~40% but not the trace cost; dropping duplicates of drawn entries and a cap of
   128 (done) brought GPU p95 within +0.5 ms, but frames over 30 ms stayed ~+18 per route, so the
-  persistent scene is **off by default** (`BB_RT_KEEP_RADIUS=200` turns it on). The owner had asked
-  for it on in 0.8; it failed its A/B twice (Task 5, and Task 7: GPU p95 +1.0 to +3.7 ms, +30
-  frames over 30 ms against keep 0), so 0.8 ships without it. Next: find what the
-  extra 20-70 ms GPU frames are (Metal System Trace on an on/off pair). Ideas: merge kept statics into fewer instances (one BLAS per area
-  chunk), refit the TLAS instead of rebuilding it, or tune `BB_RT_KEEP_RADIUS` /
-  `BB_RT_KEEP_FRAMES` with alternating A/Bs.
+  persistent scene was off by default after failing its A/B twice (Task 5, Task 7). **Since rounds
+  4-5 (2026-12-27) it is on by default**: shadows of casters behind the camera popped without it
+  (owner's courtyard), and a cap of the 256 casters with the largest shadow coverage keeps the
+  route at the round 3 cost (FINDINGS "Round 5"). Left: casters the cap leaves out (mean 290 at
+  the owner's turn); ideas: merge kept statics into fewer instances (one BLAS per area chunk),
+  refit the TLAS instead of rebuilding it.
+- **Ray tracing: a near-plane clip for the cap's ScreenCoverage (2026-12-27, review of rounds
+  4-5).** A shadow region that passes the camera scores coverage 1, so many candidates tie and the
+  cap falls back to its tie-breaks (in the TLAS last frame, distance, draw). *Refinement:* clip
+  the box to the near plane (edges between corners in front of and behind the camera) so such
+  regions rank by their real screen share; then measure the omitted casters at the owner's turn
+  against the cap size again.
 
 - **MetalFX with asynchronous submits.** *Now:* MetalFX encodes on MoltenVK's queue right after
   a synchronous `vkQueueSubmit` (commit order). *Refinement:* order it with an MTLSharedEvent
