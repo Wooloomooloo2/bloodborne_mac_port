@@ -3638,9 +3638,10 @@ void RayTracing::OnLocalLightDraw(const LightDraw& in, const float* data, u32 by
             const LocalLight& l = *chosen[k];
             const float dx = l.world[0] - cam[0], dy = l.world[1] - cam[1], dz = l.world[2] - cam[2];
             std::printf("Ray tracing: local light %zu: kind %u world %.2f %.2f %.2f reach %.2f "
-                        "luminance %.3f flag %g, %.2f from the camera\n",
+                        "luminance %.3f colour %.2f %.2f %.2f flag %g, %.2f from the camera\n",
                         k, l.kind, l.world[0], l.world[1], l.world[2], l.Radius(), l.luminance,
-                        l.flag, std::sqrt(dx * dx + dy * dy + dz * dz));
+                        l.colour[0], l.colour[1], l.colour[2], l.flag,
+                        std::sqrt(dx * dx + dy * dy + dz * dz));
         }
     }
     if (!s.lights_logged || (s.log_light && s.frame % 300 == 0)) {

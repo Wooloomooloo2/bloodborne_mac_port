@@ -3501,3 +3501,19 @@ first version's notes). To get them back a light's carrier has to be known and l
 (backlog). **Limits:** an actor that has not moved since it came into view (an ambush, the
 hunter right after a load) casts none until it does; an actor off screen casts none (its pose
 is not known); a prop the hunter has knocked about becomes an actor.
+
+## 2026-12-28: the lit wall in the closed gateway is the game's own fill light
+
+Owner's question at the closed gate behind the pyre (Central Yharnam): a wall lit blue-white as
+if by the moon, with the moon behind the door and the fire far off. From a copy of the save,
+`BB_RT_TOGGLE_TEST=6000`: the wall's mean brightness over six window captures is 32.1 to 33.4
+of 255 with ray tracing on and off alike. Not ours.
+
+`BB_RT_LOG_LIGHT=1` (now with each light's diffuse colour): a point light with inverse-square
+falloff at world -205.04 -38.32 -11.99, reach 5, colour 0.77 1.08 2.00, 3.5 units from the
+hunter at chest height, beside that wall; no lamp is modelled there. The game lights its dark
+corners with such unseen lights (the fill spots of reach 54 to 100 at the pyre are others). The
+moon is ahead and to the left there (view direction -0.65 0.62 0.45), behind the door, as the
+owner says; it does not reach the wall with ray tracing on or off.
+
+Nothing changed. With lamp shadows on, an actor near that light casts a shadow from it.

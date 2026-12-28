@@ -214,6 +214,7 @@ struct LocalLight {
     std::array<float, 3> world{};
     float term = 0.0f; ///< 1 / radius^2 (points), the radius (spots)
     float luminance = 0.0f;
+    std::array<float, 3> colour{}; ///< the diffuse colour (for the log: whose light is this?)
     u32 kind = Point;
     float flag = 0.0f;
     std::array<float, 16> m_world{}; ///< spots: world -> (u, v, zc, wc)
@@ -261,6 +262,7 @@ inline void ReadLocalLights(u32 kind, const float* data, u32 bytes,
         l.kind = kind;
         l.term = f[3];
         l.luminance = 0.2126f * f[4] + 0.7152f * f[5] + 0.0722f * f[6];
+        l.colour = {f[4], f[5], f[6]};
         if (!std::isfinite(f[0] + f[1] + f[2] + f[3] + l.luminance) || !(l.term > 0.0f) ||
             !(l.luminance > 0.0f)) {
             continue;
