@@ -606,6 +606,10 @@ Each item: what was done for now, what the refinement is, and where it lives.
   ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
   for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
   M3 Pro misses, auto there should start at Low or off.
+- **Ray tracing: ambient occlusion has no setting (2026-12-28).** On whenever ray tracing is
+  (`BB_RT_AO=0` only). Wanted: `ray_tracing_ao` in bbport.ini, the launcher and the overlay,
+  strength as a slider; a route A/B (only the turn at the owner's spot is measured: +0.4 ms GPU);
+  the scene depth passed from the rasterizer instead of kept from the frame before.
 - **Ray tracing: the late-frame skip fires on steady frames (2026-12-28).** `BB_RT_LATE_MS` 17.5
   is inside the jitter of a 60 FPS frame's start: 350 of 2072 frames at the owner's spot and
   1876 of 7817 on the route skip their refits (stale character poses for a frame). Make it

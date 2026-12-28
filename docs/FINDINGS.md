@@ -3107,3 +3107,80 @@ cells (see below).
   depth, 1-2 rays, a 3x3 filter): it needs accumulation over frames, which ambient occlusion
   will need as well.
 
+## 2026-12-28: where the game's lights take occlusion from (shader IR)
+
+Read from the recompiler's IR dumps (`BB_DUMP_SHADERS=1`, `out/macdata/user/shader/dumps/`;
+hashes are the low 32 bits). Established by the IR unless marked as inferred.
+
+| Shader | What it is | Occlusion / shadow inputs |
+|---|---|---|
+| `cbbca5dc` | SSAO (8 x 2 depth taps, normal, rotation texture) | writes `.x` = occlusion, `.yzw` = packed depth, into an 854x480 RGBA8 texture (half the 1708x960 scene) |
+| `a291c498` | the mask composite (`GXRend_CompositeShadowMask`, inferred; drawn with the light vertex shader) | mask `.x` = SSAO texture `.x`; mask `.y`, `.z` = G-buffer 1 `.z` x constant + constant (a per-material factor); `.w` = 1 |
+| `f55643de`, `11ffdfb5` | cascade PCF4 and its 13-tap blur | shadow in **`.w`**, `.xyz` packed depth |
+| `3fe9e964` | ambient light | `mask.x * mask.y * mix(1, mix(1, mask.w, FC_ShadowColor), specular accumulation .a)`; no other occlusion texture, no cubemap |
+| `d92266b9` | shadowed directional light | occlusion `mix(1, mask.x, L17.x)` (per light set, on diffuse and specular); shadow `mask.z * mix(1, mask.w, FC_ShadowColor)` on light 0's diffuse, wrap and specular |
+| 11 local-light shaders (`f2531727 d75fe2ff d22cbfd1 c6edb19a bae5454e 896e7242 7cc2c044 370174f7 3105494c 186d69d5 07d07cf3`) | point and spot lights | the 854x480 texture's `.x` directly (binding 4), on diffuse and specular, full strength |
+
+Consequences:
+- **Ambient occlusion has one source**, the SSAO texture's `.x`: the composite copies it into the
+  mask for the ambient and directional passes, the local lights sample it themselves (inferred:
+  the same texture; same size and format). Ray-traced occlusion written there before the composite
+  draw reaches every light.
+- **The mask's `.z` may not be the cascade.** By the writers above the cascade arrives in `.w`
+  and `.z` is a material factor; the traced moon shadow in `.z` would then multiply with the
+  game's cascade (through `FC_ShadowColor`) instead of replacing it. Not proven (render targets
+  and write masks are not in the dumps): to be checked with a view of the mask's channels.
+
+## 2026-12-28: the trace over frames, and ray-traced ambient occlusion
+
+**Accumulation (2aac3ab).** `rt_accumulate` after the moon trace: the history is read where the
+pixel's surface was in the frame before (the two cameras; the world is taken as static), dropped
+where its depth is another surface's, clamped to this frame's 3x3 range (a region that is
+uniformly lit or shadowed now answers at once), blended by 1 / count up to 8 frames. The ray's
+ring in the moon's disc now varies per frame as its angle did. Mask view, slow turn at the
+owner's spot, per-cell change from one frame to the next (32x18 cells, 0-255):
+
+| | outside the character | character |
+|---|---|---|
+| before (2 rays) | 0.276 | 0.774 |
+| accumulated, 2 rays | 0.066 | 0.169 |
+| Low, 1 ray, not accumulated | 0.477 | 1.028 |
+| Low, 1 ray, accumulated | 0.082 | 0.188 |
+
+One ray accumulated is as steady as two (and its trace costs 0.73 against 1.32 ms by the
+stage timer). Sharpness in a fast pan is the same as standing still (gradient energy 21.1 against
+21.0; 24 without accumulation, where the noise counts as detail). A caster that vanishes leaves
+its shadow's edge over about 8 frames. `BB_RT_ACCUMULATE=0`, `BB_RT_HISTORY=n`.
+
+**Ambient occlusion.** At the game's occlusion composite draw (`a291c498`): one short ray a
+pixel over the hemisphere around the surface normal (from the depth), half resolution, cosine
+weighted, reach = radius x sqrt(random) with any hit ending it (so an occluder counts
+1 - (distance / radius)^2 on average), accumulated over 12 frames, a 5x5 filter on the surface,
+then **multiplied into the red channel of the game's SSAO texture**. Every light then has it:
+the composite copies that channel into the mask for the ambient and directional passes, the local
+lights sample the texture themselves. Multiplied, not in its place: the game's SSAO draws the
+fine detail of the depth buffer (cobbles, bricks, folds of cloth) that rays against the
+geometry cannot see, and the rays find what SSAO cannot (under the sandbags, wall feet,
+props against walls, anything larger than its reach or off screen). `BB_RT_AO_REPLACE=1` shows
+the traced one alone. Defaults: radius 1.5, strength 0.8 (`BB_RT_AO_RADIUS`, `_STRENGTH`,
+`_POWER`, `_RAYS`, `_HISTORY`; `BB_RT_AO=0` off). `BB_RT_DEBUG=6` shows the texture as the
+lights read it. Leaves and grass cards do not occlude (opaque instances only).
+
+Cost, slow turn at the owner's spot, Medium, 1440p MetalFX Quality, alternating, no recording:
+
+| | GPU ms avg / p95 | frames > 20 ms |
+|---|---|---|
+| shadows | 15.13 / 16.08, 15.12 / 16.06 | 4, 0 |
+| shadows + ambient occlusion | 15.54 / 16.49, 15.52 / 16.53 | 3, 2 |
+
++0.4 ms of GPU time. The per-stage timers say more (ambient occlusion 1.7 ms, and the moon trace
+1.95 where it was 1.32): they are encoder start to end and overlap other work on the GPU, so the
+frame's GPU time is the number to use. The route has not been measured with it yet.
+
+The depth the occlusion trace reads is the texture the shadowed light draw sampled the frame
+before (the composite draw does not bind it): the same texture every frame here, and in a fast
+pan the occlusion view shows no doubled edges, so the game has filled it by then. A game state
+where that is not so would show as occlusion lagging a frame.
+
+Not done: a setting (launcher, overlay, bbport.ini); the game's own SSAO pass still runs.
+

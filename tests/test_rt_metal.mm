@@ -411,6 +411,205 @@ void TestShadowLength(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 }
 
 /// The quality table (bbport.ini ray_tracing_quality): shadow trace scale, rays, build budget.
+/// rt_trace mode 6, ambient occlusion: a surface facing the camera at z = 10 and a sheet 0.3 in
+/// front of its left half. Under the sheet a cosine-weighted ray at polar angle t meets it at
+/// 0.3 / cos t and counts 1 - (distance / radius)^2 while that is inside the radius: with radius
+/// 1 and gap g the occlusion is (1 - g^2) - g^2 ln(1 / g^2). The open half and a radius shorter than
+/// the gap see nothing.
+void TestAmbientOcclusion(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                          id<MTLComputePipelineState> trace, id<MTLLibrary> lib) {
+    constexpr u32 S = 64;
+    const float z = 10.0f, gap = 0.3f;
+    const float x0 = -30.0f, x1 = 0.0f, y0 = -30.0f, y1 = 30.0f, zq = z - gap;
+    const float v[6][3] = {{x0, y0, zq}, {x1, y0, zq}, {x0, y1, zq},
+                           {x0, y1, zq}, {x1, y0, zq}, {x1, y1, zq}};
+    id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof(v)
+                                       options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureTriangleGeometryDescriptor* g =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = vb;
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = 2;
+    g.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ g ];
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> blas =
+        [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+    Tlas tlas = MakeTlas(dev, blas, InstanceTransform(Identity3x4(), Identity3x4()));
+    const auto tex = [&](MTLPixelFormat f, MTLTextureUsage u) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                    width:S
+                                                                                   height:S
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = u;
+        return [dev newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> depth = tex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> result =
+        tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    std::vector<float> dd(S * S, zs + zo / z);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:dd.data()
+             bytesPerRow:S * 4];
+    bool built = false;
+    const auto run = [&](float radius, u32 rays, u32 frame) {
+        TraceParams tp{};
+        tp.proj = {xs, ys, zs, zo};
+        tp.light = {0.0f, 0.0f, 0.0f, radius};
+        tp.size = {float(S), float(S)};
+        tp.trace_size = {S, S};
+        tp.mode = 6;
+        tp.scale = 1;
+        tp.bias = 0.02f;
+        tp.frame = frame;
+        tp.rays = rays;
+        tp.depth_tol = 0.02f;
+        tp.mask_size = {float(S), float(S)};
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        if (!built) {
+            built = true;
+            id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:blas descriptor:desc scratchBuffer:scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+        }
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t useResource:blas usage:MTLResourceUsageRead];
+        [t setComputePipelineState:trace];
+        [t setBytes:&tp length:sizeof(tp) atIndex:0];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:result atIndex:1];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    // The mean over a block of pixels (x from `xa`), rows 16-47.
+    const auto mean = [&](u32 xa, u32 n) {
+        std::vector<__fp16> px(S * S * 2);
+        [result getBytes:px.data() bytesPerRow:S * 4 fromRegion:MTLRegionMake2D(0, 0, S, S)
+             mipmapLevel:0];
+        double sum = 0.0;
+        for (u32 y = 16; y < 48; ++y) {
+            for (u32 x = xa; x < xa + n; ++x) {
+                sum += double(px[(y * S + x) * 2]);
+            }
+        }
+        return float(sum / double(32 * n));
+    };
+    run(1.0f, 8, 1);
+    // (The rays start bias x (1 + z / 100) above the surface: the gap they see.)
+    const float g2 = (gap - 0.02f * (1.0f + 0.01f * z)) * (gap - 0.02f * (1.0f + 0.01f * z));
+    const float want = 1.0f - ((1.0f - g2) - g2 * std::log(1.0f / g2));
+    CHECK(std::abs(mean(4, 12) - want) < 0.03f, "under the sheet, 8 rays: %g (want %g)",
+          mean(4, 12), want);
+    CHECK(mean(48, 12) > 0.999f, "open half: %g (want 1)", mean(48, 12));
+    // One ray a pixel: the same on average, and another pattern on another frame.
+    run(1.0f, 1, 1);
+    const float one = mean(4, 12);
+    const float first = ResultAt(result, 8, 20) + ResultAt(result, 9, 20) * 2.0f +
+                        ResultAt(result, 10, 21) * 4.0f + ResultAt(result, 11, 22) * 8.0f;
+    CHECK(std::abs(one - want) < 0.08f, "under the sheet, 1 ray: %g (want %g)", one, want);
+    run(1.0f, 1, 2);
+    const float second = ResultAt(result, 8, 20) + ResultAt(result, 9, 20) * 2.0f +
+                         ResultAt(result, 10, 21) * 4.0f + ResultAt(result, 11, 22) * 8.0f;
+    CHECK(first != second, "1 ray: frames 1 and 2 give the same pattern (%g)", first);
+    // A radius shorter than the gap: nothing in reach.
+    run(0.2f, 8, 1);
+    CHECK(mean(4, 12) > 0.999f, "radius 0.2 under a sheet at 0.3: %g (want 1)", mean(4, 12));
+
+    // rt_ao: the filtered result times the game's occlusion (red only: the texture's other
+    // channels hold a packed depth), by `strength`; rt_ao_replace: in its place.
+    run(1.0f, 8, 1);
+    id<MTLTexture> target = tex(MTLPixelFormatRGBA8Unorm,
+                                MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    const auto resolve = [&](NSString* fragment, bool multiply, float strength) {
+        std::vector<u8> init(S * S * 4);
+        for (u32 i = 0; i < S * S; ++i) {
+            init[i * 4] = 200, init[i * 4 + 1] = 100, init[i * 4 + 2] = 50, init[i * 4 + 3] = 25;
+        }
+        [target replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:init.data()
+                  bytesPerRow:S * 4];
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        d.fragmentFunction = [lib newFunctionWithName:fragment];
+        MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+        a.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        a.blendingEnabled = YES;
+        a.writeMask = MTLColorWriteMaskRed;
+        a.sourceRGBBlendFactor = multiply ? MTLBlendFactorZero : MTLBlendFactorSourceAlpha;
+        a.destinationRGBBlendFactor =
+            multiply ? MTLBlendFactorSourceColor : MTLBlendFactorOneMinusSourceAlpha;
+        a.sourceAlphaBlendFactor = MTLBlendFactorZero;
+        a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:d error:&error];
+        CHECK(pso != nil, "%s pipeline: %s", fragment.UTF8String,
+              error ? error.localizedDescription.UTF8String : "");
+        if (!pso) {
+            return;
+        }
+        TraceParams tp{};
+        tp.proj = {xs, ys, zs, zo};
+        tp.size = {float(S), float(S)};
+        tp.trace_size = {S, S};
+        tp.mode = 6;
+        tp.scale = 1;
+        tp.cone = 1.0f; // the power
+        tp.depth_tol = 0.02f;
+        tp.mask_size = {float(S), float(S)};
+        tp.strength = strength;
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:rp];
+        [r setRenderPipelineState:pso];
+        [r setFragmentBytes:&tp length:sizeof(tp) atIndex:0];
+        [r setFragmentTexture:result atIndex:0];
+        [r setFragmentTexture:depth atIndex:1];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [r endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    const auto pixel = [&](u32 x, u32 y) {
+        std::array<u8, 4> px{};
+        [target getBytes:px.data() bytesPerRow:S * 4 fromRegion:MTLRegionMake2D(x, y, 1, 1)
+             mipmapLevel:0];
+        return px;
+    };
+    resolve(@"rt_ao", true, 1.0f);
+    auto under = pixel(10, 32), open = pixel(54, 32);
+    CHECK(std::abs(float(under[0]) - 200.0f * want) < 12.0f && open[0] == 200,
+          "rt_ao: red under the sheet %u (want %.0f), open %u (want 200)", under[0],
+          200.0f * want, open[0]);
+    CHECK(under[1] == 100 && under[2] == 50 && under[3] == 25,
+          "rt_ao: green, blue, alpha written (%u %u %u, want 100 50 25)", under[1], under[2],
+          under[3]);
+    resolve(@"rt_ao", true, 0.5f);
+    under = pixel(10, 32);
+    CHECK(std::abs(float(under[0]) - 200.0f * (1.0f - 0.5f * (1.0f - want))) < 8.0f,
+          "rt_ao at half strength: red %u (want %.0f)", under[0],
+          200.0f * (1.0f - 0.5f * (1.0f - want)));
+    resolve(@"rt_ao_replace", false, 1.0f);
+    under = pixel(10, 32), open = pixel(54, 32);
+    CHECK(std::abs(float(under[0]) - 255.0f * want) < 14.0f && open[0] == 255 && under[2] == 50,
+          "rt_ao_replace: red under the sheet %u (want %.0f), open %u (255), blue %u (50)",
+          under[0], 255.0f * want, open[0], under[2]);
+}
+
 /// rt_accumulate: the trace over frames. History is reprojected with the cameras, rejected
 /// where its depth is another surface's, clamped to what this frame's neighbourhood allows
 /// (a uniform region answers at once: no trailing shadow), and blended by 1 / count.
@@ -1239,6 +1438,41 @@ void TestRenderer() {
     const std::array<std::pair<u32, const void*>, 2> ambient_buffers{
         {{208, ambient_cb.data()}, {864, scene_params.data()}}};
     void* ambient_textures[3] = {(__bridge void*)depth, (__bridge void*)tiny, (__bridge void*)mask};
+    // The game's occlusion composite draw (a291c498) comes before both: it binds a G-buffer
+    // target and the occlusion (SSAO) texture, half the scene's size.
+    id<MTLTexture> occlusion = [&] {
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:W / 2
+                                                              height:H / 2
+                                                           mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        return [dev newTextureWithDescriptor:d];
+    }();
+    const auto reset_occlusion = [&] {
+        std::vector<u8> px((W / 2) * (H / 2) * 4);
+        for (size_t i = 0; i < px.size(); i += 4) {
+            px[i] = 200, px[i + 1] = 100, px[i + 2] = 50, px[i + 3] = 25;
+        }
+        [occlusion replaceRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0
+                       withBytes:px.data() bytesPerRow:(W / 2) * 4];
+    };
+    // Pixels whose red fell, and whose other channels changed.
+    const auto occlusion_changed = [&] {
+        std::vector<u8> px((W / 2) * (H / 2) * 4);
+        [occlusion getBytes:px.data() bytesPerRow:(W / 2) * 4
+                 fromRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0];
+        std::pair<u32, u32> n{0, 0};
+        for (size_t i = 0; i < px.size(); i += 4) {
+            n.first += px[i] < 200;
+            n.second += px[i] > 200 || px[i + 1] != 100 || px[i + 2] != 50 || px[i + 3] != 25;
+        }
+        return n;
+    };
+    reset_occlusion();
+    void* occlusion_textures[1] = {(__bridge void*)occlusion};
+    bool with_occlusion = false;
     const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
                            bool draws = true, bool with_d = false, bool ambient = false) {
         std::array<float, 12> view = identity, inv_view = identity;
@@ -1256,6 +1490,19 @@ void TestRenderer() {
         }
         if (draws && with_d) {
             draw(a_shader, 1); // A drawn twice: its second occurrence, at A's place
+        }
+        if (with_occlusion) {
+            rt.OnLightDraw({
+                .ps_hash = 0xa291c498u,
+                .textures = occlusion_textures,
+                .num_textures = 1,
+                .width = W,
+                .height = H,
+                .proj = {xs, ys, zs, zo},
+                .view = view,
+                .inv_view = inv_view,
+                .jitter = {0.0f, 0.0f},
+            });
         }
         if (ambient) {
             rt.OnLightDraw({
@@ -1355,6 +1602,31 @@ void TestRenderer() {
     CHECK(tiny_px == tiny_init, "ambient draw first: its 1x1 target untouched (%04x %04x %04x)",
           tiny_px[0], tiny_px[1], tiny_px[2]);
 
+    // With the occlusion composite draw first (as in play): ambient occlusion is traced into
+    // the occlusion texture's red channel (times what the game wrote), from the second such
+    // frame on (the depth is the one the shadowed draw of the frame before sampled). Nothing in
+    // this scene is within its radius of the plane: no pixel darkens, no other channel changes,
+    // and the pass runs (two traces a frame). Off: not traced.
+    {
+        with_occlusion = true;
+        const u64 before = rt.GetCounters().traces;
+        frame(true);
+        frame(true);
+        const u64 after = rt.GetCounters().traces;
+        CHECK(after - before == 4, "occlusion draw: %llu traces in 2 frames, want 4",
+              (unsigned long long)(after - before));
+        const auto changed = occlusion_changed();
+        CHECK(changed.first == 0 && changed.second == 0,
+              "occlusion draw: %u pixels darkened, %u with other channels changed (want 0 0)",
+              changed.first, changed.second);
+        RayTracing::SetShadows(false);
+        frame(true);
+        CHECK(rt.GetCounters().traces == after, "occlusion draw, off: traced");
+        RayTracing::SetShadows(true);
+        with_occlusion = false;
+        reset_mask();
+    }
+
     // A frame with a hand-made light-draw list (review I1-I3).
     const auto light_frame = [&](std::initializer_list<RayTracing::LightDraw> lights) {
         rt.OnFrameStart();
@@ -1423,7 +1695,8 @@ void TestRenderer() {
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    CHECK(c.traces == 4 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    // (4 moon traces so far, and 4 traces of the occlusion case's two frames.)
+    CHECK(c.traces == 8 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
@@ -1568,6 +1841,11 @@ void TestRenderer() {
     frame(false);
     const u32 opaque_dark = shadowed();
     alpha_a = true;
+    // (The trace accumulates over frames: the opaque frames' shadow leaves the history's edge
+    // pixels over some frames, as a caster's that vanished would.)
+    for (int i = 0; i < 48; ++i) {
+        frame(false);
+    }
     reset_mask();
     frame(false);
     const u32 alpha_dark = shadowed(), alpha_written = mask_changed();
@@ -1826,6 +2104,7 @@ int main(int argc, char** argv) {
         }
         TestInstanceTransform();
         TestAccumulate(dev, [dev newCommandQueue], lib);
+        TestAmbientOcclusion(dev, [dev newCommandQueue], trace, lib);
         TestShadowLength(dev, [dev newCommandQueue], trace);
         // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
         MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];

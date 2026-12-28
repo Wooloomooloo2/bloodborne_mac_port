@@ -114,7 +114,8 @@ struct alignas(16) TraceParams {
     std::array<float, 2> size;  ///< scene pixels
     std::array<float, 2> jitter;
     std::array<u32, 2> trace_size;
-    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask);
+    u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask),
+                      ///< 6 ambient occlusion (light.w: its radius; rays per pixel);
                       ///< debug views (BB_RT_DEBUG) 4 mask, 5 occluder distance, 7 TLAS vs depth
     float range, bias;
     u32 frame, rays;  ///< soft shadow: noise frame, rays per pixel
@@ -451,7 +452,38 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                 n = -n; // face the camera (at the origin)
             }
             const float3 L = p.light.xyz;
-            if (dot(n, L) <= 0.0) {
+            if (p.mode == 6u) {
+                // Ambient occlusion: rays over the hemisphere around the surface normal (cosine
+                // weighted, rotated per pixel and frame). An occluder counts by how near it is:
+                // 1 - (distance / radius)^2 (radius: light.w), which a ray of length
+                // radius x sqrt(random) that stops at any hit gives on average, at the cost of
+                // a short any-hit ray. Opaque geometry only (leaves and grass cards do not
+                // darken the ground).
+                const float3 origin =
+                    ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z)));
+                const float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0.0, 1.0, 0.0))
+                                                           : cross(n, float3(1.0, 0.0, 0.0)));
+                const float3 b = cross(n, t);
+                const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
+                const float noise = fract(52.9829189 * fract(dot(q, float2(0.06711056, 0.00583715))));
+                const float ring = fract(52.9829189 * fract(dot(q.yx + 31.7, float2(0.06711056, 0.00583715))));
+                const uint count = max(p.rays, 1u);
+                const float radius = max(p.light.w, 1e-3);
+                const float reach = fract(52.9829189 * fract(dot(q + float2(71.3, 13.9), float2(0.06711056, 0.00583715))));
+                float occluded = 0.0;
+                isect.accept_any_intersection(true);
+                for (uint i = 0u; i < count; ++i) {
+                    const float u = (float(i) + ring) / float(count); // sin^2 of the polar angle
+                    const float angle = (noise + float(i) * 0.381966) * 6.2831853;
+                    const float sr = sqrt(u);
+                    const float3 dir = (cos(angle) * t + sin(angle) * b) * sr + n * sqrt(1.0 - u);
+                    const float len = radius * sqrt(fract(reach + float(i) * 0.618034));
+                    ray r(origin, DirToWorld(p.to_world, normalize(dir)), 0.0, len);
+                    occluded += isect.intersect(r, accel, RT_MASK_OPAQUE).type ==
+                                intersection_type::triangle ? 1.0 : 0.0;
+                }
+                value = 1.0 - occluded / float(count);
+            } else if (dot(n, L) <= 0.0) {
                 value = 0.0; // facing away from the light
             } else {
                 // Per ray: opaque geometry in the way = shadowed; else alpha-tested geometry in
@@ -541,10 +573,11 @@ fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[bu
         return v < 1.0 ? float4(1, 0, 0, 1) : v < 10.0 ? float4(1, 1, 0, 1)
              : v < 50.0 ? float4(0, 1, 0, 1) : float4(0, 0, 1, 1);
     }
-    if (p.mode == 4u) { // debug: the mask's blue channel (what the light pass reads), opaque
+    if (p.mode == 4u || p.mode == 6u) { // debug: the mask's blue channel (4: what the light
+                                        // pass reads), or the occlusion texture's red (6), opaque
         const uint2 q = min(uint2(in.pos.xy * p.mask_size / p.size),
                             uint2(show.get_width(), show.get_height()) - 1u);
-        const float m = show.read(q).z;
+        const float m = p.mode == 4u ? show.read(q).z : show.read(q).x;
         return float4(m, m, m, 1.0);
     }
     const float shade = mix(0.35, 1.0, v);
@@ -583,6 +616,46 @@ fragment float4 rt_mask(FsOut in [[stage_in]], constant TraceParams& p [[buffer(
     const float share = traced / max(weight, 1.0);
     const float v = traced > 0.0 ? lit / traced : 1.0;
     return float4(v, v, v, p.strength * share);
+}
+
+// The ambient occlusion (mode 6) into the red channel (.x) of the game's occlusion texture (the
+// one its mask composite and its local lights sample; the pipeline writes red only): a 5x5
+// filter that stays on the pixel's surface, the result to the power `cone` (the contrast).
+// rt_ao multiplies the game's own screen-space occlusion with it (the game's holds the fine
+// detail of the depth buffer: cobbles, bricks, folds; the traced one what is larger than its
+// reach or off screen); rt_ao_replace replaces it (alpha: the weight).
+static float AoFiltered(float4 pos, constant TraceParams& p, texture2d<float, access::read> result,
+                        texture2d<float, access::read> depth) {
+    const float2 scene = floor(pos.xy) * p.size / p.mask_size;
+    const int2 c = min(int2(scene) / int(p.scale), int2(p.trace_size) - 1);
+    const float zc = ViewZ(depth, int2(scene), p);
+    if (zc >= 1e8) {
+        return 1.0; // sky
+    }
+    float sum = 0.0, weight = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int2 q = clamp(c + int2(dx, dy), int2(0), int2(p.trace_size) - 1);
+            const float z = ViewZ(depth, q * int(p.scale), p);
+            const float near = (dx == 0 && dy == 0) || abs(z - zc) <= p.depth_tol * zc ? 1.0 : 0.0;
+            const float w = near * exp(-float(dx * dx + dy * dy) * 0.25);
+            sum += w * result.read(uint2(q)).r;
+            weight += w;
+        }
+    }
+    return pow(saturate(sum / max(weight, 1e-6)), max(p.cone, 0.01));
+}
+fragment float4 rt_ao(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                      texture2d<float, access::read> result [[texture(0)]],
+                      texture2d<float, access::read> depth [[texture(1)]]) {
+    const float v = mix(1.0, AoFiltered(in.pos, p, result, depth), p.strength);
+    return float4(v, v, v, 1.0); // blend: dst * src
+}
+fragment float4 rt_ao_replace(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
+                              texture2d<float, access::read> result [[texture(0)]],
+                              texture2d<float, access::read> depth [[texture(1)]]) {
+    const float v = AoFiltered(in.pos, p, result, depth);
+    return float4(v, v, v, p.strength); // blend: src * a + dst * (1 - a)
 }
 )MSL";
 

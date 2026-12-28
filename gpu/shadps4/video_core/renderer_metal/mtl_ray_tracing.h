@@ -218,12 +218,23 @@ private:
     bool Build(const std::array<float, 12>& view, const std::array<float, 12>& inv_view);
     /// A trace dispatch into `result`, then (with `pipeline`) a fullscreen pass into `target`:
     /// the debug composite, or with `mask` the moon shadow into the mask's blue channel.
-    /// With `accum` the result is accumulated over frames first (rt_accumulate: `history_in`
-    /// -> `history_out`) and the mask pass reads `history_out`.
+    /// What a trace pass does beyond the defaults (the moon mask or a debug view).
+    struct TracePass {
+        /// With `accum` the result is accumulated over frames first (rt_accumulate:
+        /// `history_in` -> `history_out`) and the mask pass reads `history_out`.
+        const RtShaders::AccumParams* accum = nullptr;
+        void* history_in = nullptr;
+        void* history_out = nullptr;
+        u32 stage = 2;           ///< timing stage (2 the moon or debug trace, 3 ambient occlusion)
+        float strength = -1.0f;  ///< the target pass's weight; negative: the moon mask's
+        void* copy_to = nullptr; ///< copy the target here after its pass (a debug view)
+        const char* label = nullptr;
+    };
     void RecordTrace(const RtShaders::TraceParams& params, void* depth, void* result, void* target,
-                     void* pipeline, bool mask, void* show = nullptr,
-                     const RtShaders::AccumParams* accum = nullptr, void* history_in = nullptr,
-                     void* history_out = nullptr);
+                     void* pipeline, bool mask, void* show, const TracePass& pass);
+    /// The game's occlusion composite draw (GXRend_CompositeShadowMask): ray-traced ambient
+    /// occlusion into the red channel of the occlusion texture it and the local lights sample.
+    void OnOcclusionDraw(const LightDraw& draw);
 
     struct Impl;
     Metal::Device& device;

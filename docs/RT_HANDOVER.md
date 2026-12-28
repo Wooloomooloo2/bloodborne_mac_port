@@ -14,8 +14,15 @@ Read this first when picking up the ray tracing work. Then read the design
   use the mask view (`BB_RT_DEBUG=4`). Look at the frames before believing a number.
 - Measured and dropped: single-traversal shadow rays (slower), default-quality builds (no
   effect), keeping every caster (trace 5 / 14.5 ms avg / p95 on the route).
-- Next for a steadier picture: accumulation of the trace over frames (also the base for ambient
-  occlusion), then the keep rules (30 s limit, cap 256) with the rays that saves.
+- **Accumulation over frames** (`rt_accumulate`, 2aac3ab) and **ambient occlusion** (traced at the
+  game's occlusion composite draw `a291c498`, multiplied into its SSAO texture's red channel) are
+  in. FINDINGS "the trace over frames, and ray-traced ambient occlusion" and "where the game's
+  lights take occlusion from".
+- `tools/rt_flicker/run.sh` (like `run.sh`) rebuilds before each run: do not edit sources while
+  runs are queued.
+- Next: the keep rules (30 s limit, cap 256) with 1 ray at Medium; shadows for the local lights
+  (they multiply by the SSAO texture's red: a per-pixel visibility can be written there after the
+  composite draw); bounce light into the ambient pass's irradiance texture.
 
 ## Where things are
 
