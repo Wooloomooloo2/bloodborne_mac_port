@@ -29,7 +29,7 @@ PREFIX=$DEPS/$ARCH
 export MACOSX_DEPLOYMENT_TARGET=15.0
 JOBS=$(sysctl -n hw.ncpu)
 
-SDL_TAG=release-3.4.18
+SDL_TAG=preview-3.5.2
 FMT_TAG=11.2.0
 XXHASH_TAG=v0.8.3
 MINIZ_TAG=3.1.2
