@@ -606,6 +606,15 @@ Each item: what was done for now, what the refinement is, and where it lives.
   ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
   for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
   M3 Pro misses, auto there should start at Low or off.
+- **Ray tracing: the late-frame skip fires on steady frames (2026-12-28).** `BB_RT_LATE_MS` 17.5
+  is inside the jitter of a 60 FPS frame's start: 350 of 2072 frames at the owner's spot and
+  1876 of 7817 on the route skip their refits (stale character poses for a frame). Make it
+  relative to the target interval (for example 1.3x the recent median) and re-run the route A/B.
+- **Ray tracing: accumulate the trace over frames (2026-12-28).** The half-resolution, 1-2 ray
+  trace with a 3x3 filter is noisy on characters (their self-shadow changes every frame).
+  Reprojected accumulation with a neighbourhood clamp, then 1 ray at every quality; the rays
+  saved pay for a larger kept set (30 s limit and cap 256 are why a shadow can still change with
+  the camera). Ambient occlusion needs the same accumulator. FINDINGS 2026-12-28.
 - **Ray tracing: the next effects (0.8 design goal 2).** **0.8.1 (owner, 2026-12-27): ray-traced
   ambient occlusion** in place of SSAO. Later, in order of payoff: one-bounce moonlight (indirect light), reflections in water and
   wet stone (Max chips first). Each needs its own budget on the recording thread first (see the

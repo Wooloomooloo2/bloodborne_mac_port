@@ -6,6 +6,17 @@ Read this first when picking up the ray tracing work. Then read the design
 "Ray tracing 0.8" and the owner-fix rounds of 2026-12-27) and the Ray tracing items in
 `docs/MACOS_BACKLOG.md`.
 
+## 2026-12-28 update
+
+- **The flashing in motion is fixed** (0b9b664): the traced shadow's weight no longer follows the
+  missing triangles (`RtFade`: a ramp in once per area). FINDINGS "2026-12-28".
+- **`tools/rt_flicker/`** records the game window during a pad replay and finds flashes and pops;
+  use the mask view (`BB_RT_DEBUG=4`). Look at the frames before believing a number.
+- Measured and dropped: single-traversal shadow rays (slower), default-quality builds (no
+  effect), keeping every caster (trace 5 / 14.5 ms avg / p95 on the route).
+- Next for a steadier picture: accumulation of the trace over frames (also the base for ambient
+  occlusion), then the keep rules (30 s limit, cap 256) with the rays that saves.
+
 ## Where things are
 
 - **Branch:** `release-0.8` in the worktree `/Users/markhall/Developer/GitHub/bb-rt`, cut from master

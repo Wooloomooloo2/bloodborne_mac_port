@@ -3047,3 +3047,63 @@ The coverage measure is coarse: any sweep that passes the camera scores 1, so ma
 | keep off | 59.8 | 30 | 13.80 / 18.22 | 1.42 / 2.63 | 4.42 |
 
 At the owner's 360° turn, 199 casters were kept on average and the omitted count was 325 mean, 863 max. The door and sandbags keep their shadows through the turn (contact sheet `out/rt-owner-spot/fix1/`). In the still-camera check (half a turn, then 22 s still), the last 1,100 frames kept 256 casters every frame with zero churn. When a drawn entry has no box, the receivers are now the boxed draws unioned with the previous frame's receivers, instead of having no bound.
+
+## 2026-12-28: shadows and moonlight flashing in motion (the fade toward the game's mask)
+
+Owner's report on c6982e3: in motion the ray-traced shadows sometimes vanish, and so does
+moonlight on buildings.
+
+**Instrument** (`tools/rt_flicker/`): a 60 fps recording of the game window during a pad replay
+(the owner's spot, 30 s slow turn), per-cell luma on a 32x18 grid, a step detector
+(|L[t+5] - 2 L[t] + L[t-5]|). Recording the final picture finds little (dark scene; the game's
+light particles score as high as any shadow). Recording the mask view (`BB_RT_DEBUG=4`) finds it.
+
+**Cause.** The mask view showed the game's own cascade mask flashing in over the whole screen
+for 1-2 frames, several times in the turn (164 and 167 of 576 cells at once). The ray tracer's
+CSV at those frames: one new draw without a BLAS yet (1 miss, 20-40k triangles), `blend`
+0.87-0.93 for that frame or two. The fade from iteration 8 lowered the traced shadow's weight
+for the *whole screen* by missing triangles / 300k. That was written when the trace went
+nowhere; since the owner-fix rounds the two masks differ everywhere (the game's shadow map holds
+characters and small props only: lit facades, no building shadows), so each new object coming
+into view weakened every shadow and lit every facade for a frame or two. Both reported symptoms
+are that flash. Earlier CSVs agree: 37 dips in the 32 s 360-degree turn, 8-23% of the route's
+frames with `blend` under 1.
+
+**Fix (0b9b664).** `RtFade`: the weight ramps in once (after turning on, or an area change, when
+at most 10% of the frame's triangles lack a BLAS) and then stays 1. A draw without a BLAS only
+lacks the shadow it casts, for the frame or two its build takes. `BB_RT_MISS_TRIS` is gone.
+
+| Slow turn at the owner's spot, Medium | RT off | before | after |
+|---|---|---|---|
+| frames with `blend` < 1 (of ~2050) | – | 55 | 0 |
+| mask view: flashes over 60+ cells | – | 5 | 0 |
+| mask view: cell steps > 20 outside the character | – | 1891 | 269 |
+| final picture: cell steps > 8 | 1 | 47 | 4 |
+
+What is left in the mask view is picture content moving through cells, and the character's own
+cells (see below).
+
+**Tried and dropped the same night** (each measured, none kept):
+- *Late-frame skip as the cause of the character's flickering self-shadow.* With
+  `BB_RT_SKIP_LATE=0` the character cells score the same (3707 vs 2822 steps > 8, noise). But
+  the skip itself fires on 15-40% of frames at a steady 60 FPS (350 of 2072 at the spot, 1876
+  of 7817 on the route): 17.5 ms is too close to 16.7. Backlog.
+- *One traversal per shadow ray* (any-hit over opaque and alpha-tested instances, opaque first in
+  the TLAS, a second traversal only after an alpha-tested hit): slower, trace 1.49 vs 1.30 ms at
+  the spot. Rays that meet ground clutter first pay twice; the opaque-first query ends most
+  rays of this mostly shadowed scene early.
+- *Default-quality builds instead of `PreferFastBuild`* (BLAS, and BLAS + TLAS), all casters
+  kept, 360-degree turn: trace 2.18 and 2.22 vs 2.23 ms. No effect.
+- *Keeping every caster* (`BB_RT_KEEP_MAX=4096`, no 30 s limit) on the route, Medium: 1615 kept
+  on average, trace 4.98 / 14.5 ms (avg / p95) vs 1.73 / 3.61 at the cap of 256; 322 frames
+  over 30 ms vs 3. The cost is the rays crossing many overlapping per-draw structures, as round 5
+  found; neither of the two cheap ideas above changes it.
+
+**Still open** (backlog, Ray tracing):
+- Casters leave the TLAS 30 s after they were last drawn (`BB_RT_KEEP_FRAMES` 1800) and by the
+  cap of 256, and one never drawn casts nothing until the camera has seen it. With the flash gone
+  these are the remaining ways a shadow can change with the camera.
+- The character's self-shadow is noisy from frame to frame (half-resolution trace, normals from
+  depth, 1-2 rays, a 3x3 filter): it needs accumulation over frames, which ambient occlusion
+  will need as well.
+
