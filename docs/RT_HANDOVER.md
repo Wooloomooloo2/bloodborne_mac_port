@@ -33,6 +33,9 @@ Read this first when picking up the ray tracing work. Then read the design
   are no better; one bounce of diffuse light is about 5 % of the game's diffuse light: right
   and not visible. FINDINGS "the game's own reflections, traced reflections and bounce light".
   Better reflections need the material at the hit and geometry that was never drawn.
+- The late-frame skip is relative now (over 1.3 x the usual interval between frame starts): the
+  fixed 17.5 ms fired on a quarter of steady 60 FPS frames and left moving things a frame old.
+  FINDINGS "the late-frame skip fired on a quarter of steady frames".
 - Debug tools: `BB_RT_DEBUG=9` + `BB_RT_VIEW_TEX=...` shows any input texture of a light draw
   (or `bounce`); `BB_RT_AB=<ao|lights|reflect|gi>:<frames>` switches an effect within one run.
   Route replays do not land on the same place at different frame rates: compare within a run.

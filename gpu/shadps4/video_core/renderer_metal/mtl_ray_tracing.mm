@@ -1273,8 +1273,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.max_dist = std::max(EnvFloat("BB_RT_SHADOW_RAY", EnvFloat("BB_RT_SHADOW_MAX", 150.0f)), 1e-3f);
     s.oversize_every = EnvU32("BB_RT_OVERSIZE_EVERY", 8);
     s.fill_ms = std::max(0.0f, EnvFloat("BB_RT_FILL_MS", 4.0f));
-    s.late_skip.late_ms = EnvU32("BB_RT_SKIP_LATE", 1) ? std::max(0.0f, EnvFloat("BB_RT_LATE_MS", 17.5f))
+    // Late-frame skip: over BB_RT_LATE_FACTOR (1.3) x the usual interval between frame starts,
+    // or over a fixed BB_RT_LATE_MS; BB_RT_SKIP_LATE=0: off.
+    s.late_skip.late_ms = EnvU32("BB_RT_SKIP_LATE", 1) ? std::max(0.0f, EnvFloat("BB_RT_LATE_MS", 0.0f))
                                                        : 0.0;
+    s.late_skip.factor = EnvU32("BB_RT_SKIP_LATE", 1)
+                             ? std::max(0.0f, EnvFloat("BB_RT_LATE_FACTOR", 1.3f))
+                             : 0.0;
     s.oversize_ms = std::max(0.0f, EnvFloat("BB_RT_OVERSIZE_MS", 6.0f));
     s.fill_misses = EnvU32("BB_RT_FILL_MISSES", 8);
     s.ray_far = EnvFloat("BB_RT_SHADOW_RAY_FAR", 400.0f);
@@ -1417,6 +1422,11 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         std::printf("Ray tracing: no capture, builds or refits on a frame starting over %.1f ms after "
                     "the last (at most %u in a row; BB_RT_SKIP_LATE=0: off)\n",
                     s.late_skip.late_ms, s.late_skip.max_run);
+    } else if (s.late_skip.factor > 0.0) {
+        std::printf("Ray tracing: no capture, builds or refits on a frame starting over %.2f x the "
+                    "usual interval after the last (at most %u in a row; BB_RT_LATE_MS: a fixed "
+                    "time, BB_RT_SKIP_LATE=0: off)\n",
+                    s.late_skip.factor, s.late_skip.max_run);
     } else {
         std::printf("Ray tracing: late-frame skip off (BB_RT_SKIP_LATE=0)\n");
     }
@@ -1464,6 +1474,7 @@ void RayTracing::SetLateSkip(double late_ms) {
         return;
     }
     impl->late_skip.late_ms = std::max(late_ms, 0.0);
+    impl->late_skip.factor = 0.0; // the fixed threshold, or off
     impl->late_skip.run = 0;
 }
 

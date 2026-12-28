@@ -627,14 +627,37 @@ struct RtFade {
 /// predecessor was late: the recording thread is behind, and the cached scene plus the fade cover
 /// a frame. The signal is the wall time between frame starts on the recording thread. At most
 /// max_run frames in a row are skipped, so moving geometry still updates in long heavy stretches.
-/// late_ms 0 disables it (BB_RT_SKIP_LATE=0).
+/// Late: over `factor` x the median of the last 31 intervals (the frame rate the game holds,
+/// whatever the cap; a paced frame's start moves by 1.5 ms either way, which a fixed 17.5 ms
+/// took for late on a quarter of the frames at a steady 60). late_ms > 0: that fixed threshold
+/// in its place (BB_RT_LATE_MS; tests). Both 0: off (BB_RT_SKIP_LATE=0).
 struct RtLateSkip {
-    double late_ms = 17.5; ///< a 60 FPS frame plus slack
+    static constexpr u32 Window = 31, MinSamples = 8;
+    double factor = 1.3;
+    double late_ms = 0.0;
     u32 max_run = 2;
     u32 run = 0;
+    std::array<double, Window> recent{};
+    u32 count = 0, at = 0;
+    /// The median of the intervals seen (0: too few yet).
+    double Typical() const noexcept {
+        if (count < MinSamples) {
+            return 0.0;
+        }
+        std::array<double, Window> sorted = recent;
+        const auto mid = sorted.begin() + count / 2;
+        std::nth_element(sorted.begin(), mid, sorted.begin() + count);
+        return *mid;
+    }
     /// The decision for the frame that starts now; `prev_ms`: the previous frame's interval.
     bool Next(double prev_ms) noexcept {
-        if (late_ms > 0.0 && prev_ms > late_ms && run < max_run) {
+        const double limit = late_ms > 0.0 ? late_ms : factor * Typical();
+        if (prev_ms > 0.0) {
+            recent[at] = prev_ms;
+            at = (at + 1) % Window;
+            count = std::min(count + 1, Window);
+        }
+        if (limit > 0.0 && prev_ms > limit && run < max_run) {
             ++run;
             return true;
         }

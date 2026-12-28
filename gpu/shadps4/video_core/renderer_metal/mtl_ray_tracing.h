@@ -82,9 +82,9 @@ public:
     void Disable(const char* reason);
     /// The persistent scene's keep radius (BB_RT_KEEP_RADIUS at creation; 0: off). Debug/tests.
     void SetKeepRadius(float radius);
-    /// The late-frame skip's threshold in ms (BB_RT_LATE_MS, 17.5; BB_RT_SKIP_LATE=0: 0 = off):
-    /// a frame starting more than this after the previous one does no capture, builds or refits
-    /// (RtLateSkip, at most 2 in a row). Debug/tests.
+    /// The late-frame skip with a fixed threshold in ms in place of the default (1.3 x the usual
+    /// interval; BB_RT_LATE_MS), 0 = off: a frame starting more than this after the previous one
+    /// does no capture, builds or refits (RtLateSkip, at most 2 in a row). Debug/tests.
     void SetLateSkip(double late_ms);
     /// Object motion's position capacity per frame while ray tracing (BB_RT_POSITIONS).
     static u32 PositionsPerFrame(u32 normal);

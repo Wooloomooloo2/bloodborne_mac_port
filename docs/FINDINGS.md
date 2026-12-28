@@ -3362,3 +3362,29 @@ reflect|gi>:<frames>` switches one effect off and on in turns within a run (a lo
 change), because **the route replay does not land on the same place in two runs at different
 frame rates** (it steps by host flips) and standing shots differ by the mist.
 
+## 2026-12-28: the late-frame skip fired on a quarter of steady frames
+
+The skip (no capture, builds or refits on a frame that starts late after the last one, at most
+2 in a row) compared the interval between frame starts with a fixed 17.5 ms. At a paced 60 FPS
+the start moves by about 1.5 ms either way (18.3 after 15.0, and so on): of 8,700 route frames
+1,380-2,280 intervals are over 17.5 ms, 140-210 over 20 ms, 60-130 over 22 ms. So moving things
+(the character, enemies, swaying trees) kept the pose of the frame before on every fourth frame.
+
+Now: late = over 1.3 x the median of the last 31 intervals (`RtLateSkip`; `BB_RT_LATE_FACTOR`;
+`BB_RT_LATE_MS` gives a fixed time again, `BB_RT_SKIP_LATE=0` turns it off). It follows whatever
+rate the game holds (60, 90, 120, or a long slow stretch, which is then not "late").
+
+Route, Medium, alternating (the machine as in the drift note above):
+
+| Rule | frames skipped | stale entries (sum) | refits a frame | GPU avg ms | frames > 20 ms | > 30 ms |
+|---|---|---|---|---|---|---|
+| 1.3 x usual | 127 | 10,842 | 60.7 | 13.08 | 33 | 8 |
+| fixed 17.5 ms | 1,924 | 137,267 | 46.3 | 13.26 | 25 | 4 |
+| 1.3 x usual | 123 | 10,842 | 61.0 | 15.26 | 87 | 14 |
+| fixed 17.5 ms | 2,053 | 154,968 | 44.9 | 15.07 | 73 | 6 |
+
+Sixteen times fewer skipped frames and a thirteenth of the stale poses; the refits that were
+being dropped run again (a third more a frame). Frames over 30 ms: 22 against 10 in 15,600, both
+pairs the same way, so the old rule's skipping did save a few long frames; the price was a
+frame-old shadow under everything that moves, a quarter of the time. Kept the new rule.
+

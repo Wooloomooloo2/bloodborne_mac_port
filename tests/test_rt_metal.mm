@@ -1458,7 +1458,8 @@ void TestQuality() {
 /// expire, and the eviction order under pool pressure. No GPU.
 void TestLateSkip() {
     // Ruling P: no new RT work (capture, builds, refits) on a frame that follows a late one.
-    Vulkan::RtLateSkip skip{.late_ms = 17.5, .max_run = 2};
+    // A fixed threshold (BB_RT_LATE_MS).
+    Vulkan::RtLateSkip skip{.factor = 0.0, .late_ms = 17.5, .max_run = 2};
     CHECK(!skip.Next(16.7), "on time: work");
     CHECK(!skip.Next(17.5), "at the threshold: work");
     CHECK(skip.Next(17.6), "late: skip");
@@ -1467,10 +1468,43 @@ void TestLateSkip() {
     CHECK(skip.Next(25.0), "late after a worked frame: skip again");
     CHECK(!skip.Next(16.6), "on time: work, the run resets");
     CHECK(skip.Next(20.0) && skip.Next(20.0), "a new run of 2");
-    Vulkan::RtLateSkip off{.late_ms = 0.0, .max_run = 2};
-    CHECK(!off.Next(100.0), "late_ms 0 (BB_RT_SKIP_LATE=0): never skips");
-    CHECK(Vulkan::RtLateSkip{}.late_ms == 17.5 && Vulkan::RtLateSkip{}.max_run == 2,
-          "defaults: 17.5 ms, 2 in a row");
+    Vulkan::RtLateSkip off{.factor = 0.0, .late_ms = 0.0, .max_run = 2};
+    for (int i = 0; i < 40; ++i) {
+        off.Next(16.7);
+    }
+    CHECK(!off.Next(100.0), "factor and late_ms 0 (BB_RT_SKIP_LATE=0): never skips");
+    CHECK(Vulkan::RtLateSkip{}.late_ms == 0.0 && Vulkan::RtLateSkip{}.factor == 1.3 &&
+              Vulkan::RtLateSkip{}.max_run == 2,
+          "defaults: 1.3 x the usual interval, 2 in a row");
+    // The default: late against the median of the last 31 intervals. A paced 60 FPS frame
+    // starts up to 1.6 ms early or late (measured: 18.3 after 15.0 and so on): not late.
+    Vulkan::RtLateSkip rel;
+    CHECK(!rel.Next(0.0) && !rel.Next(40.0) && !rel.Next(16.7), "too few intervals yet: work");
+    u32 skipped = 0;
+    for (int i = 0; i < 200; ++i) {
+        skipped += rel.Next(i % 2 ? 18.3 : 15.1) ? 1 : 0;
+    }
+    CHECK(skipped == 0 && std::abs(rel.Typical() - 18.3) < 3.3,
+          "a jittering steady 60: %u frames skipped (want 0), usual interval %g", skipped,
+          rel.Typical());
+    CHECK(!rel.Next(21.0), "21 ms at 60 FPS: work");
+    rel.Next(16.7);
+    CHECK(rel.Next(33.3), "a missed flip: skip");
+    CHECK(rel.Next(33.3) && !rel.Next(33.3), "at most 2 in a row");
+    // A long slow stretch is the usual interval after a while: no skipping through it.
+    skipped = 0;
+    for (int i = 0; i < 100; ++i) {
+        skipped += rel.Next(24.0) ? 1 : 0;
+    }
+    CHECK(skipped <= 12 && !rel.Next(24.0) && rel.Next(40.0),
+          "a stretch at 24 ms: %u skipped while the median followed (want <= 12), then none",
+          skipped);
+    // At 120 FPS the same rule: 12 ms is late.
+    Vulkan::RtLateSkip fast;
+    for (int i = 0; i < 40; ++i) {
+        fast.Next(i % 2 ? 9.1 : 7.6);
+    }
+    CHECK(!fast.Next(10.0) && fast.Next(12.5), "120 FPS: 10 ms works, 12.5 ms skips");
 }
 
 /// The traced shadow's weight in the mask (RtFade): a ramp in once the scene is built, then full

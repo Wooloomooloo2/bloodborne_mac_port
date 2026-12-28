@@ -624,10 +624,6 @@ Each item: what was done for now, what the refinement is, and where it lives.
   nearest distinct lights; occluders within 0.35 of a light ignored (a lamp whose mesh is larger
   would lose its light: not seen, not searched for); shader `02cd8f9b` (three lights) was not in
   the dump and is read as points; a spot's weight for the choice ignores its specular.
-- **Ray tracing: the late-frame skip fires on steady frames (2026-12-28).** `BB_RT_LATE_MS` 17.5
-  is inside the jitter of a 60 FPS frame's start: 350 of 2072 frames at the owner's spot and
-  1876 of 7817 on the route skip their refits (stale character poses for a frame). Make it
-  relative to the target interval (for example 1.3x the recent median) and re-run the route A/B.
 - **Ray tracing: accumulate the trace over frames (2026-12-28).** The half-resolution, 1-2 ray
   trace with a 3x3 filter is noisy on characters (their self-shadow changes every frame).
   Reprojected accumulation with a neighbourhood clamp, then 1 ray at every quality; the rays
