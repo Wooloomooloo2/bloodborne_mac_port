@@ -30,6 +30,10 @@ struct RtCacheEntryInfo {
     bool skinned;         ///< a character (its pose changes): never kept while not drawn
     bool drawn_this_frame;
     bool shadows_view;    ///< RtCachePolicy::CanShadowView this frame
+    /// Frames since it was last drawn in which it was in view (RtCachePolicy::CentreInView) and
+    /// still not drawn: the game no longer draws it (destroyed, hidden). Time spent out of view
+    /// does not count: a building behind the camera keeps its shadow however long one stands.
+    u32 unseen_frames = 0;
 };
 
 /// Far plane of the frustum used by CanShadowView (view-space units; conservative: the game's own
@@ -75,13 +79,17 @@ public:
     /// (DefaultKeepMax) the traversal route stays at the round 3 cost (FINDINGS rounds 4-5).
     static constexpr float DefaultKeepRadius = 200.0f;
     static constexpr float TunedKeepRadius = 200.0f;
-    static constexpr u32 DefaultIdleFrames = 1800;     ///< 30 s at 60 FPS
+    /// In view and not drawn for this many frames (30 s at 60 FPS): gone. Until 2026-12-28 this
+    /// counted every frame since the entry was drawn, so the casters behind the camera all left
+    /// 30 s after one stopped turning and their shadows with them (FINDINGS 2026-12-28).
+    static constexpr u32 DefaultIdleFrames = 1800;
     /// Kept (undrawn) TLAS instances, those with the largest shadow coverage. 256: the route's
     /// cost stayed at the round 3 level, the owner's courtyard kept its shadows (round 5).
     static constexpr size_t DefaultKeepMax = 256;
     static constexpr float OverlapIoU = 0.5f;          ///< a duplicate of a drawn entry
 
-    /// `idle_frames`: how long an undrawn static entry stays in the TLAS; `evict_frames`: how
+    /// `idle_frames`: how long an undrawn static entry that is in view stays in the TLAS
+    /// (RtCacheEntryInfo::unseen_frames); `evict_frames`: how
     /// long an entry that is not kept stays in the cache (BB_RT_EVICT_FRAMES).
     /// `keep_max`: at most this many undrawn entries in the TLAS (those with the largest shadow coverage: ChooseKept;
     /// BB_RT_KEEP_MAX).
@@ -147,7 +155,24 @@ public:
         return pool_cap;
     }
 
-    /// In the TLAS this frame: drawn, or a static entry drawn within idle_frames, within
+    /// Whether the centre of a world box is inside the view frustum (`planes`: RtFrustumPlanes).
+    /// The centre, not any corner: an entry the game culled at the screen edge is not "in view
+    /// and not drawn".
+    [[nodiscard]] static bool CentreInView(const RtShaders::RtBounds& world_box,
+                                           const float planes[6][4]) noexcept {
+        const auto lo = world_box.Min(), hi = world_box.Max();
+        const float c[3] = {(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
+        for (int i = 0; i < 6; ++i) {
+            const float* p = planes[i];
+            if (p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] < 0.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// In the TLAS this frame: drawn, or a static entry that is not gone (in view yet undrawn
+    /// for more than idle_frames), within
     /// keep_radius of the camera, drawn since the last area change, and whose shadow can reach
     /// the view (shadows_view).
     [[nodiscard]] bool KeepInTlas(const RtCacheEntryInfo& e) const noexcept {
@@ -568,11 +593,11 @@ private:
     [[nodiscard]] u64 Idle(const RtCacheEntryInfo& e) const noexcept {
         return frame > e.last_used_frame ? frame - e.last_used_frame : 0;
     }
-    /// Near, static, recent, of this area: kept in the TLAS when its shadow reaches the view,
-    /// kept in the cache either way.
+    /// Near, static, of this area and not gone (in view yet undrawn for idle_frames): kept in
+    /// the TLAS when its shadow reaches the view, kept in the cache either way.
     [[nodiscard]] bool Retained(const RtCacheEntryInfo& e) const noexcept {
         return keep_radius > 0.0f && !OldArea(e) && !e.skinned && e.distance <= keep_radius &&
-               Idle(e) <= idle_frames;
+               e.unseen_frames <= idle_frames;
     }
     [[nodiscard]] bool OldArea(const RtCacheEntryInfo& e) const noexcept {
         return area_set && !e.drawn_this_frame && e.last_used_frame < area_frame;

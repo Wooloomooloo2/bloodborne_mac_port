@@ -46,9 +46,10 @@ opens Personal Effects from any controller and gives the game window the focus a
 
 ### Coming in 0.8: ray-traced shadows and ambient occlusion
 
-- **Ray-traced moonlight shadows** replace the game's cascaded shadow maps in the native Metal
-  renderer: contact shadows under props and characters, soft edges that widen with distance, and
-  no shadow-map shimmer or cut-off in the distance. Static scenery is built once and kept in a
+- **Ray-traced moonlight shadows** in the native Metal renderer, on top of the game's own:
+  every object casts one (trees, fences, props and scenery that have none in the game), with
+  contact shadows under props and characters, soft edges that widen with distance and no
+  cut-off in the distance. Where the game already has a shadow, it stays. Static scenery is built once and kept in a
   cache, characters are updated every frame, and building stays inside a per-frame time budget,
   so area loads don't stutter. Scenery behind the camera stays in the scene while its shadow can
   still reach the view (the 256 casters whose shadows cover the most of the screen), so shadows

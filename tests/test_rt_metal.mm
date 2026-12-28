@@ -1592,14 +1592,37 @@ void TestCachePolicy() {
     CHECK(!p.KeepInTlas(entry(400, 250.0f)), "static at 250: not kept");
     CHECK(!p.KeepInTlas(entry(400, INFINITY)), "bounds not known yet: not kept");
     CHECK(!p.KeepInTlas(entry(400, NAN)), "NaN distance: not kept");
-    // Idle longer than idle_frames: not kept, and expired.
+    // Not drawn for however long while out of view: still kept (the buildings behind the
+    // camera while one stands still; the owner's courtyard, FINDINGS 2026-12-28). In view yet
+    // not drawn for more than idle_frames: gone, not kept and expired.
     {
         RtCachePolicy q(100 * MiB, 200.0f, 1800);
-        q.BeginFrame(5000);
-        const RtCacheEntryInfo idle{MiB, 5000 - 1801, 10.0f, false, false, true};
-        const RtCacheEntryInfo held{MiB, 5000 - 1800, 10.0f, false, false, true};
-        CHECK(!q.KeepInTlas(idle) && q.Expired(idle), "idle past 1800 frames: not kept, expired");
-        CHECK(q.KeepInTlas(held), "idle 1800 frames: still kept");
+        q.BeginFrame(500000);
+        const RtCacheEntryInfo behind{MiB, 1, 10.0f, false, false, true};
+        const RtCacheEntryInfo gone{MiB, 500000 - 1801, 10.0f, false, false, true, 1801};
+        const RtCacheEntryInfo held{MiB, 500000 - 1801, 10.0f, false, false, true, 1800};
+        CHECK(q.KeepInTlas(behind) && !q.Expired(behind),
+              "out of view for 500000 frames: kept, not expired");
+        CHECK(!q.KeepInTlas(gone) && q.Expired(gone),
+              "in view and undrawn past 1800 frames: not kept, expired");
+        CHECK(q.KeepInTlas(held), "in view and undrawn for 1800 frames: still kept");
+    }
+    // In view: the box's centre inside the frustum (identity view, z forward, 90 degrees).
+    {
+        const std::array<float, 12> eye{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+        float planes[6][4];
+        Vulkan::RtFrustumPlanes(eye, 1.0f, 1.0f, planes);
+        const auto in_view = [&](std::array<float, 3> lo, std::array<float, 3> hi) {
+            return RtCachePolicy::CentreInView(Vulkan::RtShaders::RtBounds::FromBox(lo, hi), planes);
+        };
+        CHECK(in_view({-1, -1, 9}, {1, 1, 11}), "ahead: in view");
+        CHECK(in_view({3, -1, 9}, {5, 1, 11}), "ahead, off centre: in view");
+        CHECK(!in_view({-1, -1, -11}, {1, 1, -9}), "behind the camera: not in view");
+        CHECK(!in_view({19, -1, 9}, {21, 1, 11}), "beside the frustum: not in view");
+        CHECK(!in_view({-1, 19, 9}, {1, 21, 11}), "above the frustum: not in view");
+        CHECK(!in_view({-30, -1, -30}, {2, 1, 2}),
+              "a corner in view, the centre behind: not in view");
+        CHECK(!in_view({-1, -1, 4999}, {1, 1, 5001}), "past the far plane: not in view");
     }
     CHECK(!p.Expired(entry(400, 150.0f)), "a kept entry does not expire");
     // Characters off screen: never kept (stale poses); drawn ones always are.
@@ -2061,6 +2084,10 @@ void TestRenderer() {
     Shader::MotionVectors::positions_address = pos_buf.gpuAddress;
 
     RayTracing rt(device, scheduler);
+    // The cases below read the traced value itself in the mask: the traced shadow replaces the
+    // game's there. The default, the darker of the two, has its own case.
+    CHECK(rt.ShadowMin(), "the traced shadow is combined with the game's by default");
+    rt.SetShadowMin(false);
     rt.SetLateSkip(0.0); // the cases below time nothing; the late-frame skip has its own case
     const bool apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
     CHECK(settings.rt_support.load() ==
@@ -2645,6 +2672,37 @@ void TestRenderer() {
     }
 
     // Off again (F10): the mask stays the game's.
+    // The default combine (set aside at the top for the cases above): the darker of the game's
+    // value and the traced one. Replacing, lit pixels rise above the game's 30; with the
+    // minimum none does, and the blocker's shadow still goes below it.
+    {
+        const auto below_above = [&] {
+            std::vector<u8> px(W * H * 4);
+            [mask getBytes:px.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H)
+               mipmapLevel:0];
+            std::pair<u32, u32> n{0, 0};
+            for (u32 i = 0; i < W * H; ++i) {
+                n.first += px[i * 4 + 2] < 30 ? 1 : 0;
+                n.second += px[i * 4 + 2] > 30 ? 1 : 0;
+            }
+            return n;
+        };
+        reset_mask();
+        frame(true);
+        const auto replaced = below_above();
+        rt.SetShadowMin(true);
+        reset_mask();
+        frame(true);
+        const auto darker = below_above();
+        CHECK(replaced.first > 0 && replaced.second > 0,
+              "replace: %u pixels below the game's value, %u above (want both > 0)",
+              replaced.first, replaced.second);
+        CHECK(darker.first == replaced.first && darker.second == 0,
+              "minimum: %u pixels below the game's value (want %u), %u above (want 0)",
+              darker.first, replaced.first, darker.second);
+        rt.SetShadowMin(false);
+        reset_mask();
+    }
     const u64 traced_on = rt.GetCounters().traces; // (each case above counts its own)
     RayTracing::ToggleShadows();
     reset_mask();

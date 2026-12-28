@@ -22,6 +22,14 @@ Read this first when picking up the ray tracing work. Then read the design
   runs are queued.
 - **Shadows for the game's local lights** (7adece7; `rt_lights`, written into the SSAO texture's
   red before the frame's first local-light draw). FINDINGS "the game's local lights".
+- **The traced moon shadow is combined with the game's, not put in its place** (2026-12-28,
+  owner's report of the scene lighting up while standing): the mask gets min(game, traced);
+  `BB_RT_SHADOW_MIN=0` is the old replace. The game's mask holds shadows from casters the traced
+  scene never saw. And kept casters no longer leave 1800 frames after they were drawn: only
+  frames in view yet undrawn count (`unseen_frames`). FINDINGS "the whole scene lit up while
+  standing". The renderer test runs its older cases in replace mode (`SetShadowMin(false)`).
+- **Screenshots of a test run:** capture the game window by id (`screencapture -l`), not a
+  screen region: the owner may have other windows in front.
 - **Quality levels are a ladder now:** Low = moon only; Medium = moon + ambient occlusion +
   local-light shadows at half resolution; High = the same at full resolution; one moon ray
   everywhere. The quality table further down this file is the old one. Costs: FINDINGS "what

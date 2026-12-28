@@ -606,6 +606,15 @@ Each item: what was done for now, what the refinement is, and where it lives.
   ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
   for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
   M3 Pro misses, auto there should start at Low or off.
+- **Ray tracing: what the combine with the game's shadow leaves open (2026-12-28).** The mask
+  is min(game, traced) now (FINDINGS "the whole scene lit up while standing"). Open: (1) where
+  the game's large static shadow comes from (the per-frame atlas has only characters and small
+  props): if its casters can be captured, the traced scene could be complete and the game's
+  soft edges replaced again; (2) a caster never drawn still casts nothing on characters;
+  (3) the kept selection's CPU time rose about 15% with casters no longer timing out (p95 2.2
+  to 2.5 ms on the duplicate test's frames): rank by coverage first and test only the top few
+  hundred for duplicates; (4) no fade for the traced shadow in this mode while an area streams
+  in.
 - **Ray tracing: ambient occlusion and local-light shadows, what is left (2026-12-28).** The
   switches and the strength are in bbport.ini, the launcher and the overlay now. Left: the scene
   depth passed from the rasterizer instead of kept from the frame before; the launcher reads

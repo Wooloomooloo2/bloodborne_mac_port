@@ -577,6 +577,7 @@ struct RayTracing::Impl {
         id<MTLAccelerationStructure> blas;
         u64 palette = 0;
         u64 last_used = 0, built_frame = 0;
+        u32 unseen = 0; ///< frames in view but not drawn since last drawn (RtCacheEntryInfo)
         u64 bytes = 0, refit_scratch = 0;
         u32 tris = 0;
         bool refittable = false;
@@ -643,7 +644,8 @@ struct RayTracing::Impl {
                            RtCachePolicy::CanShadowView(e.box, shadow_light, shadow_len, planes,
                                                         &receivers);
         }
-        return {e.bytes, e.last_used, distance, e.character, e.last_used == frame, shadows_view};
+        return {e.bytes, e.last_used, distance, e.character, e.last_used == frame, shadows_view,
+                e.unseen};
     }
     void AreaChange() {
         policy.OnAreaChange();
@@ -1306,7 +1308,10 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                       3.14159265f / 180.0f);
     s.depth_tol = std::max(EnvFloat("BB_RT_SHADOW_DEPTH_TOL", 0.02f), 0.0f);
     s.strength = std::clamp(EnvFloat("BB_RT_SHADOW_STRENGTH", 1.0f), 0.0f, 1.0f);
-    s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
+    // The darker of the game's own shadow and the traced one (BB_RT_SHADOW_MIN=0: the traced one
+    // replaces the game's, the default until 2026-12-28; FINDINGS "the game's own static
+    // shadow").
+    s.shadow_min = !EnvOff("BB_RT_SHADOW_MIN");
     s.accumulate = !EnvOff("BB_RT_ACCUMULATE");
     s.max_history = std::clamp(EnvFloat("BB_RT_HISTORY", 8.0f), 1.0f, 64.0f);
     // Reflections (BB_RT_REFLECT=1: where the game's own found nothing, 2: in their place;
@@ -1404,7 +1409,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                 QualityNames[s.quality]);
     std::printf("Ray tracing: capture %s%s; BLAS cache: pool cap %llu MB (%s), undrawn static "
                 "entries kept in the TLAS within %.0f units (BB_RT_KEEP_RADIUS; 0: persistent scene "
-                "off) for %u frames when their shadow can "
+                "off) until in view yet undrawn for %u frames, when their shadow can "
                 "reach a receiver in view and they duplicate no newer occurrence of their draw (the %zu "
                 "with the largest shadow coverage; duplicate test every %u frames), others "
                 "evicted after "
@@ -1489,6 +1494,16 @@ void RayTracing::SetKeepRadius(float radius) {
                              s.evict_frames,
                              EnvU32("BB_RT_KEEP_MAX", u32(RtCachePolicy::DefaultKeepMax)));
     s.policy.BeginFrame(s.frame);
+}
+
+void RayTracing::SetShadowMin(bool min) {
+    if (impl) {
+        impl->shadow_min = min;
+    }
+}
+
+bool RayTracing::ShadowMin() const noexcept {
+    return impl && impl->shadow_min;
 }
 
 void RayTracing::SetLateSkip(double late_ms) {
@@ -2123,6 +2138,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         }
         // Drawn this frame: never evicted to make room for this frame's builds.
         it->second.last_used = s.frame;
+        it->second.unseen = 0;
         it->second.character = fd.character;
         it->second.alpha_tested = fd.alpha_tested;
         if (fd.skinned || fd.palette != it->second.palette) {
@@ -2253,6 +2269,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         if (it != s.cache.end()) {
             Impl::Entry& e = it->second;
             e.last_used = s.frame;
+            e.unseen = 0;
             entry_of[i] = &e;
             if (!fd.skinned && fd.palette == e.palette) {
                 st.hits += 1;
@@ -2445,7 +2462,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         for (auto& [key, e] : s.cache) {
             // Cheap tests first (most of the cache fails one), then the policy's own.
             if (e.last_used >= s.frame || !e.blas || !e.has_bounds || e.character ||
-                s.frame - e.last_used > s.policy.IdleFrames()) {
+                e.unseen > s.policy.IdleFrames()) {
                 continue;
             }
             const auto lo = e.box.Min(), hi = e.box.Max();
@@ -2456,6 +2473,10 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             }
             if (d2 > r2) {
                 continue;
+            }
+            // In view and still not drawn: counts toward "gone" (out of view never does).
+            if (RtCachePolicy::CentreInView(e.box, s.planes)) {
+                ++e.unseen;
             }
             const RtCacheEntryInfo info = s.Info(e);
             if (!s.policy.KeepInTlas(info)) {
@@ -2562,7 +2583,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
                 }
                 continue;
             }
-            if (e.character || s.frame - e.last_used > s.policy.IdleFrames() ||
+            if (e.character || e.unseen > s.policy.IdleFrames() ||
                 (s.area_changes && e.last_used < s.last_area_change)) {
                 continue;
             }

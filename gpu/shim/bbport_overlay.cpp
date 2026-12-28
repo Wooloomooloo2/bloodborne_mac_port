@@ -679,8 +679,8 @@ void RayTracingCard() {
     if (!row.usable) {
         DisabledReason(row.note);
     } else {
-        HintBelow("Traces the moon's shadow with the GPU's ray tracing hardware instead of the "
-                  "game's shadow map. F10 flips it too. Not saved: the launcher's setting is "
+        HintBelow("Traces the moon's shadow with the GPU's ray tracing hardware, on top of the "
+                  "game's own shadows. F10 flips it too. Not saved: the launcher's setting is "
                   "the start state.");
         static const char* qualities[] = {"Low", "Medium", "High"};
         static const char* quality_tips[] = {

@@ -3102,7 +3102,9 @@ cells (see below).
 **Still open** (backlog, Ray tracing):
 - Casters leave the TLAS 30 s after they were last drawn (`BB_RT_KEEP_FRAMES` 1800) and by the
   cap of 256, and one never drawn casts nothing until the camera has seen it. With the flash gone
-  these are the remaining ways a shadow can change with the camera.
+  these are the remaining ways a shadow can change with the camera. (The 30 s limit and the
+  thrown-away game shadow were fixed later the same day: "the whole scene lit up while
+  standing".)
 - The character's self-shadow is noisy from frame to frame (half-resolution trace, normals from
   depth, 1-2 rays, a 3x3 filter): it needs accumulation over frames, which ambient occlusion
   will need as well.
@@ -3388,3 +3390,58 @@ being dropped run again (a third more a frame). Frames over 30 ms: 22 against 10
 pairs the same way, so the old rule's skipping did save a few long frames; the price was a
 frame-old shadow under everything that moves, a quarter of the time. Kept the new rule.
 
+
+## 2026-12-28: the whole scene lit up while standing (the game's own shadow thrown away, casters timing out)
+
+Owner's report, three screenshots 8 s apart facing a wall in Central Yharnam: the courtyard in
+shadow, then "randomly the entire scene is lit just by moving slightly"; the character's back
+dark, then lit. Two causes, both in how the traced moon shadow relates to the game's.
+
+**What the session log showed.** Camera not turning (492 draws in every 5 s line), yet the
+kept off-screen casters went 256, 256, 152, 76 between 09:36:44 and 09:36:54, the moment the
+ground lit up. The game ran at 94 FPS: `BB_RT_KEEP_FRAMES` 1800 frames = 19 s after the owner
+stopped turning. Reproduced at 60 FPS (turn, then stand): 256 kept until 1800 frames after the
+turn, then 0, with nothing on screen changing.
+
+**What the game does at that wall** (a copy of the owner's save, `BB_RT_TOGGLE_TEST`): with ray
+tracing off the courtyard and the wall are in shadow. Traced and *replacing* the game's value
+(the default until today) both are moonlit after a turn on the spot, because the building that
+shades them was never drawn by the camera and is not in the traced scene. So the game's mask
+holds shadows from casters the traced scene does not have, and replacing it threw them away:
+what was lit depended on what the camera had looked at, and for how long ago.
+
+- Where the game's large shadow comes from is not established. The shadow atlas seen on
+  2026-12-27 drew only characters and small props each frame; a static or baked source would
+  explain it. Not needed for the fix.
+
+**Fix 1: the darker of the two** (`BB_RT_SHADOW_MIN`, now the default; `=0`: replace). The mask
+gets min(game's value, traced). A shadow the game has can no longer vanish with the traced
+scene's contents, and the traced one still adds what the game lacks: in a moonlit view the
+trees' shadows across the cobbles are there with it and absent with ray tracing off. Given up:
+where the game has a shadow its soft, low-resolution edge shows again (the traced one cannot
+light what the game darkens). The fade while an area streams in does not apply to this mode.
+
+**Fix 2: casters behind the camera no longer time out.** The 1800 frames now count only frames
+in which the entry's box centre is inside the view frustum and it is still not drawn
+(`RtCacheEntryInfo::unseen_frames`, `RtCachePolicy::CentreInView`): the game stopped drawing
+it (destroyed, hidden). Out of view the count stands still. With fix 1 this matters for what the
+game's own shadow does not cover: characters and whatever only the traced shadow shades.
+
+**Checked** (owner's spot, facing the wall, Medium, 60 FPS cap):
+
+| | before | after |
+|---|---|---|
+| kept off-screen casters, standing 65 s | 256, then 0 from 30 s | 256 throughout |
+| mean of the lower half of 10 window captures 6 s apart | – | 30.31 to 30.42 of 255 |
+| the courtyard against ray tracing off | lit (game: in shadow) | in shadow, as the game |
+
+Route (Medium, one run each, after the change): frame p99 23.9 ms, 94 frames over 20 ms, 9 over
+30, GPU 14.32 ms; with `BB_RT_SHADOW_MIN=0` 24.95, 117, 2, 15.14. The night's runs of the build
+before: 33 to 87 over 20 ms, so no difference beyond what repeats show. The kept selection's
+CPU time rose with the larger candidate set: average 0.52 to 0.59 ms against 0.45 to 0.47, p95
+2.2 to 2.5 against 2.0, worst 2.9 to 3.1 against 2.4 to 2.5 (the duplicate test's frames). The
+BLAS pool is at its 1536 MB cap on the route before and after.
+
+**Still true:** a caster the camera never saw casts no traced shadow. With fix 1 that no longer
+lights the scenery; a character standing in such a building's shadow is moonlit until the
+camera has seen the building (the game alone lights the character there too).

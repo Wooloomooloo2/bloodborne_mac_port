@@ -82,6 +82,10 @@ public:
     void Disable(const char* reason);
     /// The persistent scene's keep radius (BB_RT_KEEP_RADIUS at creation; 0: off). Debug/tests.
     void SetKeepRadius(float radius);
+    /// How the traced moon shadow goes into the game's mask: the darker of both (the default;
+    /// BB_RT_SHADOW_MIN=0 at creation: false) or in place of the game's. Debug/tests.
+    void SetShadowMin(bool min);
+    [[nodiscard]] bool ShadowMin() const noexcept;
     /// The late-frame skip with a fixed threshold in ms in place of the default (1.3 x the usual
     /// interval; BB_RT_LATE_MS), 0 = off: a frame starting more than this after the previous one
     /// does no capture, builds or refits (RtLateSkip, at most 2 in a row). Debug/tests.
