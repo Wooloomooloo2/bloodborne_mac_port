@@ -27,12 +27,15 @@ Read this first when picking up the ray tracing work. Then read the design
   everywhere. The quality table further down this file is the old one. Costs: FINDINGS "what
   each ray-traced effect costs on the route". A larger kept set (512, 1024) was measured and
   dropped.
-- Next: reflections and bounce light. The ambient draw (`3fe9e964`) blends a screen-space
-  reflection texture into the specular (image 6: mip by gloss, weight in alpha) and takes its
-  diffuse from a screen-space irradiance texture (image 7); the combine draw (`32e47788`) sums
-  the lit diffuse, specular and a third input before fog, which is where a copy of the lit scene
-  for the hit colour can be made. Which texture the game binds in each slot is not yet verified
-  by eye.
+- **Reflections and bounce light were built and are off** (`BB_RT_REFLECT=1` fill / `2`
+  replace, `BB_RT_GI=1`; in no quality level). The game has its own screen-space reflections
+  (the ambient draw's image 6), and traced ones with only a lit-scene copy for the hit colour
+  are no better; one bounce of diffuse light is about 5 % of the game's diffuse light: right
+  and not visible. FINDINGS "the game's own reflections, traced reflections and bounce light".
+  Better reflections need the material at the hit and geometry that was never drawn.
+- Debug tools: `BB_RT_DEBUG=9` + `BB_RT_VIEW_TEX=...` shows any input texture of a light draw
+  (or `bounce`); `BB_RT_AB=<ao|lights|reflect|gi>:<frames>` switches an effect within one run.
+  Route replays do not land on the same place at different frame rates: compare within a run.
 
 ## Where things are
 

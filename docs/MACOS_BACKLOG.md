@@ -611,6 +611,14 @@ Each item: what was done for now, what the refinement is, and where it lives.
   override). Wanted: switches in bbport.ini, the launcher and the overlay, the occlusion's
   strength as a slider, and the launcher's quality hint saying what each level traces; the scene
   depth passed from the rasterizer instead of kept from the frame before.
+- **Ray tracing: reflections and bounce light are experiments (2026-12-28).** `BB_RT_REFLECT`
+  and `BB_RT_GI`, off, in no quality level (FINDINGS "the game's own reflections..."). To make
+  reflections worth it: albedo and the lamps' light at the hit (a per-instance material in the
+  TLAS, the light list from the local-light draws) and casters that were never on screen. For
+  bounce light the same hit shading would also fix thin objects taking their front's colour.
+  If neither is taken up, remove both paths (`rt_lit`, `rt_bounce*`, `rt_reflect`, `rt_gi`,
+  the combine and ambient hooks) rather than carry them. Open question found on the way: the
+  ambient draw's normal slot holds a 1x1 texture (the game's intent, or a wrong binding?).
 - **Ray tracing: local-light shadows, known limits (2026-12-28).** One visibility for all of a
   pixel's local lights (two overlapping lights with one blocked mix slightly wrong); the 40
   nearest distinct lights; occluders within 0.35 of a light ignored (a lamp whose mesh is larger

@@ -3272,3 +3272,93 @@ resolution; Medium = moon + ambient occlusion + local-light shadows at half reso
 the same at full resolution. One moon ray at every level. `BB_RT_AO` / `BB_RT_LIGHTS` = 0 or 1
 override the level.
 
+## 2026-12-28: the game's own reflections, traced reflections and bounce light (both experiments)
+
+**What the light draws read** (seen with the texture viewer, `BB_RT_DEBUG=9`
+`BB_RT_VIEW_TEX=<pixel shader>:<index>[:rgb|r|g|b|a[:gain[:mip]]][,...]`, a list cycles every 180
+frames; pictures in `out/rt-owner-spot/session-2026-12-28/`, not in git):
+
+- **The game has screen-space reflections.** The ambient draw (`3fe9e964`) binds, in shader
+  order: [0] G-buffer (gloss in .x, material id in .w), [1] depth, [2] a 1x1 RGBA16F texture in
+  the slot the shader reads as the normal (black: the fresnel term uses a constant direction;
+  whether the game means that or the port binds the wrong texture is open), [3] G-buffer (F0),
+  [4] the mask, [5] the specular accumulation, [6] **an 854x480 RGBA16F render target with 10
+  mip levels: the reflected colour, alpha = how sure the hit is, fading out in an ellipse toward
+  the screen's edge**, [7] the screen-space irradiance. Decompiled:
+  `spec = mask x mix(spec accumulation, (F0^2 + (1 - F0^2)(1 - n.v)^5 gloss^2) x reflection.rgb
+  (mip = min(6, 6.5 - 6.5 gloss)), reflection.a)`. (An earlier note here called this slot empty:
+  wrong.)
+- The ambient constants' floats 32-42 are the inverse view rotation: **the G-buffer normals
+  (the shadowed draw's image 1, n = 2x - 1) are world space.**
+- The mask: `.x` the occlusion, `.y` about 1, `.z` the moon's shadow (ours when ray tracing is
+  on), `.w` a separate dynamic shadow (the character's silhouette, a railing) that the shadowed
+  draw still multiplies in. The traced `.z` replaces the static term only; nothing to change.
+- The combine draw (`32e47788`) sums [3] specular, [4] albedo x diffuse (RG11B10) and [5]
+  emissive before fog. The diffuse accumulation (the ambient draw's colour target, 1708x960
+  RG11B10) is the target of the light draws after it; `8650418f` multiplies it by the albedo.
+
+**Traced reflections (`BB_RT_REFLECT=1`, off by default): no better than the game's.** One ray
+a pixel at a quarter of the resolution along the mirror direction of the G-buffer normal; the
+hit takes its colour from a copy of the last frame's lit scene (made at the combine draw) where
+it was on screen at that depth, otherwise the screen's mean moonlit or shadowed colour by a moon
+shadow ray; written into the game's reflection texture before the ambient draw, which then
+blends it itself. Same run, switched every 4 s (`BB_RT_AB=reflect:240`):
+
+- In place of the game's (`BB_RT_REFLECT=2`): the same picture within 3.9/255, a little
+  flatter (an even sheen on the cobbles, less sparkle and less contrast in the gaps): every hit
+  counts fully and an off-screen hit can only take a flat colour.
+- Filling only where the game's found nothing (`=1`, blended by the game's alpha): the alpha
+  goes to 1 nearly everywhere and the filled part is flat or speckled colour over what was the
+  game's fallback highlight. Not better either.
+- Cost: +2.65 ms GPU at half resolution, about +0.8 at a quarter (g2a against g1a/g1b below).
+- What it would take: the material and light at the hit (albedo, the lamps), which the
+  acceleration structures do not carry, and geometry that was never drawn (the TLAS holds what
+  was on screen lately).
+
+**Bounce light (`BB_RT_GI=1`, off by default): right, cheap, and not visible.** One
+cosine-weighted ray a pixel at a quarter of the resolution, 12 units long; a hit gives its lit
+colour above the scene's mean shadowed colour (found as for reflections, cut to 4 x the moonlit
+mean's luminance); 24 frames of history where the surface was (checked against the lit copy's
+depth), a 7x7 depth-aware filter, added to the diffuse accumulation before the shadowed draw.
+
+- Shown by itself (`BB_RT_VIEW_TEX=bounce:60` against `8650418f:0:rgb:6`): **about 5 % of the
+  game's diffuse light** where it lands (0.005-0.01 against 0.1-0.16): shadowed ground and walls
+  beside moonlit ground, the character's lower half, warm near the lamps. That is what one
+  bounce gives here: a third of the hemisphere x an albedo of a third x half the lit level
+  (the game's ambient term keeps shadows at about half).
+- Screenshots cannot show it: at the owner's spot the drifting mist changes the mean by 2-5/255
+  between two shots of the same state; on/off over four pairs +1.7 with that noise.
+- Two faults found by the tests while writing them, both fixed: rays that hit nothing added the
+  mean shadowed colour (a faint even veil, which is what an earlier on/off picture mostly
+  showed), and bounce light and reflections ran only if an earlier trace had built the frame's
+  scene (never without ambient occlusion).
+- Route, alternating (1708x960 to 1440p, Medium; iOS Simulator open):
+
+| Run | GPU avg / p95 ms | frame p99 ms | frames > 20 ms | > 30 ms |
+|---|---|---|---|---|
+| Medium | 16.65 / 18.66 | 25.18 | 236 | 4 |
+| Medium + bounce (with the veil fault) | 16.63 / 19.83 | 25.28 | 539 | 12 |
+| Medium | 16.40 / 18.35 | 25.09 | 153 | 2 |
+| Medium + bounce (with the veil fault) | 16.53 / 18.98 | 25.18 | 369 | 4 |
+| Medium + bounce + reflections (replacing) | 17.47 / 20.28 | 25.30 | 885 | 2 |
+
+  No measurable GPU average, about twice the frames over 20 ms (inside the 3x that repeats
+  differ by, but both pairs the same way).
+- **The machine drifted by about 2 ms over the night**: an hour later, same build path and
+  settings, ray tracing off 11.08 ms GPU (12.93 before), Medium 12.32 and 14.18 (15.6-16.7
+  before) with 19 and 39 frames over 20 ms and frame p99 17.2 (150-350 and 25 before). The
+  frames over 20 ms above come from Medium sitting at the 16.7 ms limit at that hour, not from
+  Medium as such: only runs alternated within minutes compare, and "Medium misses one flip in a
+  hundred" in the section before this one holds for a loaded machine only.
+- A hit seen from behind on a thin object takes the colour of its front (the lit copy is the
+  camera's view); stronger than physical (`BB_RT_GI_STRENGTH`) lifts shadows by the same small
+  pattern times the factor, with the quarter-resolution blotches of the history.
+
+**Decision for now:** neither is in a quality level. Shadows, ambient occlusion and local-light
+shadows are what ray tracing visibly adds to this game with the data the tracer has.
+
+**Tools from this session:** the texture viewer and `bounce` view above; `BB_RT_AB=<ao|lights|
+reflect|gi>:<frames>` switches one effect off and on in turns within a run (a log line at each
+change), because **the route replay does not land on the same place in two runs at different
+frame rates** (it steps by host flips) and standing shots differ by the mist.
+

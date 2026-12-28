@@ -610,6 +610,469 @@ void TestAmbientOcclusion(id<MTLDevice> dev, id<MTLCommandQueue> queue,
           under[0], 255.0f * want, open[0], under[2]);
 }
 
+/// Reflections and bounce light: rt_lit (the lit scene and its mean colours), rt_bounce (the
+/// ray and the colour of what it hits), rt_bounce_accum, rt_bounce_filter, and the fragments
+/// that write them (rt_reflect, rt_gi).
+void TestBounce(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    using Vulkan::RtShaders::BounceParams;
+    const auto kernel = [&](NSString* name) {
+        NSError* e = nil;
+        id<MTLComputePipelineState> pso =
+            [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
+        CHECK(pso != nil, "%s pipeline: %s", name.UTF8String,
+              e ? e.localizedDescription.UTF8String : "");
+        return pso;
+    };
+    id<MTLComputePipelineState> lit_pso = kernel(@"rt_lit"), bounce_pso = kernel(@"rt_bounce");
+    id<MTLComputePipelineState> accum_pso = kernel(@"rt_bounce_accum");
+    id<MTLComputePipelineState> filter_pso = kernel(@"rt_bounce_filter");
+    if (!lit_pso || !bounce_pso || !accum_pso || !filter_pso) {
+        return;
+    }
+    constexpr u32 S = 64;
+    const auto tex = [&](MTLPixelFormat f, MTLTextureUsage u, u32 size = S) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                    width:size
+                                                                                   height:size
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = u;
+        return [dev newTextureWithDescriptor:d];
+    };
+    const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const auto fill = [&](id<MTLTexture> t, float r, float g, float b, float a) {
+        std::vector<__fp16> px(size_t(t.width) * t.height * 4);
+        for (size_t i = 0; i < px.size(); i += 4) {
+            px[i] = r, px[i + 1] = g, px[i + 2] = b, px[i + 3] = a;
+        }
+        [t replaceRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0
+               withBytes:px.data() bytesPerRow:t.width * 8];
+    };
+    const auto at = [&](id<MTLTexture> t, u32 x, u32 y) {
+        __fp16 v[4] = {0, 0, 0, 0};
+        [t getBytes:v bytesPerRow:t.width * 8 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+        return std::array<float, 4>{float(v[0]), float(v[1]), float(v[2]), float(v[3])};
+    };
+    const auto near4 = [](const std::array<float, 4>& v, float r, float g, float b, float a,
+                          float tol = 0.01f) {
+        return std::abs(v[0] - r) < tol && std::abs(v[1] - g) < tol && std::abs(v[2] - b) < tol &&
+               std::abs(v[3] - a) < tol;
+    };
+    // The scene the depth shows: a surface facing the camera at z = 10, the sky in the top row.
+    const float z = 10.0f;
+    id<MTLTexture> depth = tex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    std::vector<float> dd(S * S, zs + zo / z);
+    for (u32 x = 0; x < S; ++x) {
+        dd[x] = 1.0f;
+    }
+    [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:dd.data()
+             bytesPerRow:S * 4];
+    BounceParams base{};
+    base.proj = base.prev_proj = {xs, ys, zs, zo};
+    base.size = {float(S), float(S)};
+    base.trace_size = {S, S};
+    base.scale = 1;
+    base.moon_scale = 1;
+    base.depth_tol = 0.05f;
+
+    // rt_lit: two colour inputs summed, the view depth, the moon's visibility as the weight.
+    id<MTLTexture> ca = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> cb2 = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> moon = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> lit = tex(MTLPixelFormatRGBA16Float, rw);
+    id<MTLTexture> sum_lit = tex(MTLPixelFormatRGBA16Float, rw);
+    id<MTLTexture> sum_shadow = tex(MTLPixelFormatRGBA16Float, rw);
+    fill(ca, 1.0f, 2.0f, 3.0f, 9.0f);
+    fill(cb2, 0.5f, 0.5f, 0.5f, 9.0f);
+    fill(moon, 0.25f, 0.0f, 0.0f, 0.0f);
+    {
+        BounceParams p = base;
+        p.mode = 2;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t setComputePipelineState:lit_pso];
+        [t setBytes:&p length:sizeof(p) atIndex:0];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:ca atIndex:1];
+        [t setTexture:cb2 atIndex:2];
+        [t setTexture:ca atIndex:3];
+        [t setTexture:moon atIndex:4];
+        [t setTexture:lit atIndex:5];
+        [t setTexture:sum_lit atIndex:6];
+        [t setTexture:sum_shadow atIndex:7];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        CHECK(near4(at(lit, 20, 20), 1.5f, 2.5f, 3.5f, 10.0f, 0.02f),
+              "rt_lit: %g %g %g depth %g (want 1.5 2.5 3.5 at 10)", at(lit, 20, 20)[0],
+              at(lit, 20, 20)[1], at(lit, 20, 20)[2], at(lit, 20, 20)[3]);
+        CHECK(near4(at(sum_lit, 20, 20), 0.375f, 0.625f, 0.875f, 0.25f) &&
+                  near4(at(sum_shadow, 20, 20), 1.125f, 1.875f, 2.625f, 0.75f),
+              "rt_lit: moonlit sum %g weight %g, shadowed sum %g weight %g",
+              at(sum_lit, 20, 20)[0], at(sum_lit, 20, 20)[3], at(sum_shadow, 20, 20)[0],
+              at(sum_shadow, 20, 20)[3]);
+        CHECK(near4(at(lit, 20, 0), 0, 0, 0, 0) && near4(at(sum_shadow, 20, 0), 0, 0, 0, 0),
+              "rt_lit: the sky is not empty (%g, depth %g)", at(lit, 20, 0)[0], at(lit, 20, 0)[3]);
+        // Without a moon trace everything counts as shadowed.
+        p.moon_scale = 0;
+        c = [queue commandBuffer];
+        t = [c computeCommandEncoder];
+        [t setComputePipelineState:lit_pso];
+        [t setBytes:&p length:sizeof(p) atIndex:0];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:ca atIndex:1];
+        [t setTexture:cb2 atIndex:2];
+        [t setTexture:ca atIndex:3];
+        [t setTexture:depth atIndex:4];
+        [t setTexture:lit atIndex:5];
+        [t setTexture:sum_lit atIndex:6];
+        [t setTexture:sum_shadow atIndex:7];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        CHECK(near4(at(sum_lit, 20, 20), 0, 0, 0, 0) &&
+                  near4(at(sum_shadow, 20, 20), 1.5f, 2.5f, 3.5f, 1.0f, 0.02f),
+              "rt_lit without a moon: moonlit weight %g, shadowed weight %g",
+              at(sum_lit, 20, 20)[3], at(sum_shadow, 20, 20)[3]);
+    }
+
+    // rt_bounce. A sheet 4 in front of the surface (z = 6, x and y in -1..1): the mirror ray
+    // of a pixel at (x, y) on the surface comes back through (1.4 x, 1.4 y) there, so pixels
+    // 32 and 34 of row 32 (x = 0.10, 0.52) hit it and pixel 40 (x = 1.77) passes it.
+    const float v[6][3] = {{-1.0f, -1.0f, 6.0f}, {1.0f, -1.0f, 6.0f}, {-1.0f, 1.0f, 6.0f},
+                           {-1.0f, 1.0f, 6.0f},  {1.0f, -1.0f, 6.0f}, {1.0f, 1.0f, 6.0f}};
+    id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof(v)
+                                       options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureTriangleGeometryDescriptor* g =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = vb;
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = 2;
+    g.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ g ];
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> blas =
+        [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+    Tlas tlas = MakeTlas(dev, blas, InstanceTransform(Identity3x4(), Identity3x4()));
+    {
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+        [a buildAccelerationStructure:blas descriptor:desc scratchBuffer:scratch
+                  scratchBufferOffset:0];
+        [a endEncoding];
+        a = [c accelerationStructureCommandEncoder];
+        [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                  scratchBufferOffset:0];
+        [a endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    }
+    id<MTLTexture> normals = tex(MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead);
+    const auto set_normal = [&](u8 r, u8 gr, u8 b) {
+        std::vector<u8> px(S * S * 4);
+        for (u32 i = 0; i < S * S; ++i) {
+            px[i * 4] = r, px[i * 4 + 1] = gr, px[i * 4 + 2] = b, px[i * 4 + 3] = 255;
+        }
+        [normals replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:px.data()
+                   bytesPerRow:S * 4];
+    };
+    set_normal(128, 128, 0);
+    // The means: moonlit (1.6, 0.8, 0.4), shadowed (0.2, 0.2, 0.4).
+    id<MTLTexture> mean_lit = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead, 1);
+    id<MTLTexture> mean_shadow = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead, 1);
+    fill(mean_lit, 0.8f, 0.4f, 0.2f, 0.5f);
+    fill(mean_shadow, 0.1f, 0.1f, 0.2f, 0.5f);
+    id<MTLTexture> result = tex(MTLPixelFormatRGBA16Float, rw);
+    const auto bounce = [&](const BounceParams& p) {
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t setComputePipelineState:bounce_pso];
+        [t setBytes:&p length:sizeof(p) atIndex:0];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:normals atIndex:1];
+        [t setTexture:lit atIndex:2];
+        [t setTexture:mean_lit atIndex:3];
+        [t setTexture:mean_shadow atIndex:4];
+        [t setTexture:result atIndex:5];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    BounceParams rp = base;
+    rp.mode = 0;
+    rp.has_lit = 1;
+    rp.range = 50.0f;
+    rp.bias = 0.02f;
+    rp.moon = {0.0f, 1.0f, 0.0f, 50.0f};
+    // The lit copy shows the surface at 10 where the hit (at 6) lands: not what was hit. The
+    // moon is free above the sheet: the moonlit mean. A ray that passes: alpha 0.
+    fill(lit, 0.5f, 0.25f, 0.125f, 10.0f);
+    bounce(rp);
+    CHECK(near4(at(result, 32, 32), 1.6f, 0.8f, 0.4f, 1.0f) &&
+              near4(at(result, 34, 32), 1.6f, 0.8f, 0.4f, 1.0f),
+          "reflection of an unseen moonlit hit: %g %g %g alpha %g (want 1.6 0.8 0.4, 1)",
+          at(result, 32, 32)[0], at(result, 32, 32)[1], at(result, 32, 32)[2],
+          at(result, 32, 32)[3]);
+    CHECK(near4(at(result, 40, 32), 0.2f, 0.2f, 0.4f, 0.0f),
+          "a reflection ray that hits nothing: alpha %g (want 0), colour %g (want 0.2)",
+          at(result, 40, 32)[3], at(result, 40, 32)[0]);
+    CHECK(near4(at(result, 20, 0), 0, 0, 0, 0), "the sky reflects (alpha %g)", at(result, 20, 0)[3]);
+    // No moon known: the shadowed mean.
+    rp.moon = {0.0f, 1.0f, 0.0f, 0.0f};
+    bounce(rp);
+    CHECK(near4(at(result, 32, 32), 0.2f, 0.2f, 0.4f, 1.0f),
+          "reflection of an unseen hit without a moon: %g %g %g (want 0.2 0.2 0.4)",
+          at(result, 32, 32)[0], at(result, 32, 32)[1], at(result, 32, 32)[2]);
+    // The lit copy shows the hit's depth there: its colour.
+    fill(lit, 0.5f, 0.25f, 0.125f, 6.0f);
+    bounce(rp);
+    CHECK(near4(at(result, 32, 32), 0.5f, 0.25f, 0.125f, 1.0f),
+          "reflection of a hit seen in the last frame: %g %g %g (want 0.5 0.25 0.125)",
+          at(result, 32, 32)[0], at(result, 32, 32)[1], at(result, 32, 32)[2]);
+    // No lit copy: the mean again.
+    rp.has_lit = 0;
+    bounce(rp);
+    CHECK(near4(at(result, 32, 32), 0.2f, 0.2f, 0.4f, 1.0f), "without a lit copy: %g (want 0.2)",
+          at(result, 32, 32)[0]);
+    rp.has_lit = 1;
+    // The G-buffer normal: facing the camera it changes nothing; tilted (0.6, 0, -0.8) the
+    // centre's mirror ray leaves sideways and passes the sheet.
+    rp.has_normal = 1;
+    bounce(rp);
+    CHECK(at(result, 32, 32)[3] == 1.0f, "G-buffer normal facing the camera: alpha %g (want 1)",
+          at(result, 32, 32)[3]);
+    set_normal(204, 128, 26);
+    bounce(rp);
+    CHECK(at(result, 32, 32)[3] == 0.0f, "tilted G-buffer normal: alpha %g (want 0)",
+          at(result, 32, 32)[3]);
+    set_normal(128, 128, 0);
+    rp.has_normal = 0;
+    // A ray shorter than the way to the sheet.
+    rp.range = 3.0f;
+    bounce(rp);
+    CHECK(at(result, 32, 32)[3] == 0.0f, "a reflection ray of 3 for a sheet at 4: alpha %g",
+          at(result, 32, 32)[3]);
+    rp.range = 50.0f;
+
+    // Bounce light (mode 1): cosine-weighted rays. The sheet (2 x 2 at 4) takes
+    // 2/pi x 2 x (x / sqrt(1 + x^2)) atan(x / sqrt(1 + x^2)), x = 1/4, = 0.0735 of them from the
+    // centre; the colour is what the hit gives above the shadowed mean
+    // (0.5 0.25 0.125 - 0.2 0.2 0.4).
+    rp.mode = 1;
+    rp.clamp_to = 4.0f;
+    double hits = 0.0, missed_light = 0.0;
+    std::array<float, 4> sample{};
+    for (u32 frame = 0; frame < 64; ++frame) {
+        rp.frame = frame;
+        bounce(rp);
+        for (u32 y = 30; y < 34; ++y) {
+            for (u32 x = 30; x < 34; ++x) {
+                const auto px = at(result, x, y);
+                hits += px[3];
+                if (px[3] == 1.0f) {
+                    sample = px;
+                } else {
+                    missed_light += double(px[0] + px[1] + px[2]);
+                }
+            }
+        }
+    }
+    CHECK(missed_light == 0.0, "bounce rays that hit nothing bring light (%g in all)",
+          missed_light);
+    const float share = float(hits / (64.0 * 16.0));
+    CHECK(std::abs(share - 0.0735f) < 0.02f, "bounce rays that hit the sheet: %g (want 0.0735)",
+          share);
+    CHECK(near4(sample, 0.3f, 0.05f, 0.0f, 1.0f),
+          "bounce light from a hit: %g %g %g (want 0.3 0.05 0)", sample[0], sample[1], sample[2]);
+    // A hit far brighter than the scene is cut to 4 x the brighter mean's luminance
+    // (moonlit: 0.994).
+    fill(lit, 100.0f, 100.0f, 100.0f, 6.0f);
+    sample = {};
+    for (u32 frame = 0; frame < 64 && sample[3] != 1.0f; ++frame) {
+        rp.frame = frame;
+        bounce(rp);
+        for (u32 x = 30; x < 34; ++x) {
+            if (at(result, x, 32)[3] == 1.0f) {
+                sample = at(result, x, 32);
+            }
+        }
+    }
+    CHECK(std::abs(0.299f * sample[0] + 0.587f * sample[1] + 0.114f * sample[2] - 3.976f) < 0.05f,
+          "a very bright hit: %g %g %g (want luminance 3.98)", sample[0], sample[1], sample[2]);
+
+    // rt_bounce_accum: the history where the surface was (the lit copy's depth agrees), by
+    // 1 / count up to the most frames; reset when it does not agree or there is no history.
+    id<MTLTexture> current = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> history = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> out = tex(MTLPixelFormatRGBA16Float, rw);
+    fill(current, 0.0f, 0.0f, 0.0f, 1.0f);
+    fill(history, 1.0f, 1.0f, 1.0f, 3.0f);
+    const auto accumulate = [&](u32 usable, float most) {
+        BounceParams p = base;
+        p.mode = usable;
+        p.target = {float(S), float(S), 1.0f, most};
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t setComputePipelineState:accum_pso];
+        [t setBytes:&p length:sizeof(p) atIndex:0];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:current atIndex:1];
+        [t setTexture:history atIndex:2];
+        [t setTexture:lit atIndex:3];
+        [t setTexture:out atIndex:4];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    fill(lit, 0.0f, 0.0f, 0.0f, 10.0f);
+    accumulate(1, 24.0f);
+    CHECK(near4(at(out, 20, 20), 0.75f, 0.75f, 0.75f, 4.0f),
+          "accumulated: %g count %g (want 0.75, 4)", at(out, 20, 20)[0], at(out, 20, 20)[3]);
+    accumulate(1, 2.0f);
+    CHECK(near4(at(out, 20, 20), 0.5f, 0.5f, 0.5f, 2.0f),
+          "accumulated, at most 2 frames: %g count %g (want 0.5, 2)", at(out, 20, 20)[0],
+          at(out, 20, 20)[3]);
+    accumulate(0, 24.0f);
+    CHECK(near4(at(out, 20, 20), 0.0f, 0.0f, 0.0f, 1.0f), "no history: %g count %g (want 0, 1)",
+          at(out, 20, 20)[0], at(out, 20, 20)[3]);
+    fill(lit, 0.0f, 0.0f, 0.0f, 20.0f);
+    accumulate(1, 24.0f);
+    CHECK(near4(at(out, 20, 20), 0.0f, 0.0f, 0.0f, 1.0f),
+          "another surface there in the last frame: %g count %g (want 0, 1)", at(out, 20, 20)[0],
+          at(out, 20, 20)[3]);
+    CHECK(near4(at(out, 20, 0), 0, 0, 0, 0), "the sky accumulates (%g)", at(out, 20, 0)[3]);
+
+    // rt_bounce_filter: smooth over one surface, nothing across a depth edge (left half at 10,
+    // right half at 20; the source 1 on the left, 0 on the right).
+    std::vector<float> edge(S * S);
+    std::vector<__fp16> src(S * S * 4, 0);
+    for (u32 y = 0; y < S; ++y) {
+        for (u32 x = 0; x < S; ++x) {
+            edge[y * S + x] = zs + zo / (x < S / 2 ? 10.0f : 20.0f);
+            src[(y * S + x) * 4] = x < S / 2 ? 1.0f : 0.0f;
+        }
+    }
+    id<MTLTexture> edge_depth = tex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    [edge_depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:edge.data()
+                  bytesPerRow:S * 4];
+    [current replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:src.data()
+               bytesPerRow:S * 8];
+    {
+        BounceParams p = base;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t setComputePipelineState:filter_pso];
+        [t setBytes:&p length:sizeof(p) atIndex:0];
+        [t setTexture:edge_depth atIndex:0];
+        [t setTexture:current atIndex:1];
+        [t setTexture:out atIndex:2];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+        CHECK(std::abs(at(out, 31, 32)[0] - 1.0f) < 1e-3f && std::abs(at(out, 32, 32)[0]) < 1e-3f,
+              "filter across a depth edge: %g | %g (want 1 | 0)", at(out, 31, 32)[0],
+              at(out, 32, 32)[0]);
+        CHECK(std::abs(at(out, 31, 32)[3] - 10.0f) < 0.02f &&
+                  std::abs(at(out, 32, 32)[3] - 20.0f) < 0.05f,
+              "filter: view depth %g | %g (want 10 | 20)", at(out, 31, 32)[3], at(out, 32, 32)[3]);
+    }
+
+    // rt_gi adds the filtered light (x strength) to the target's colour, on its surface only;
+    // rt_reflect writes the trace's colour and alpha x strength.
+    const auto draw = [&](NSString* fragment, bool add, id<MTLTexture> source, id<MTLTexture> d,
+                          id<MTLTexture> target, const BounceParams& p) {
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"rt_fs_vertex"];
+        pd.fragmentFunction = [lib newFunctionWithName:fragment];
+        MTLRenderPipelineColorAttachmentDescriptor* a = pd.colorAttachments[0];
+        a.pixelFormat = target.pixelFormat;
+        if (add) {
+            a.blendingEnabled = YES;
+            a.sourceRGBBlendFactor = MTLBlendFactorOne;
+            a.destinationRGBBlendFactor = MTLBlendFactorOne;
+            a.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        }
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&error];
+        CHECK(pso != nil, "%s pipeline: %s", fragment.UTF8String,
+              error ? error.localizedDescription.UTF8String : "");
+        if (!pso) {
+            return;
+        }
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> r = [c renderCommandEncoderWithDescriptor:pass];
+        [r setRenderPipelineState:pso];
+        [r setFragmentBytes:&p length:sizeof(p) atIndex:0];
+        [r setFragmentTexture:source atIndex:0];
+        [r setFragmentTexture:d atIndex:1];
+        [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [r endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    id<MTLTexture> target = tex(MTLPixelFormatRGBA16Float,
+                                MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    {
+        // (out: the filter's result over the depth edge, 1 at view depth 10 on the left.)
+        fill(target, 1.0f, 1.0f, 1.0f, 7.0f);
+        BounceParams p = base;
+        p.target = {float(S), float(S), 0.5f, 0.0f};
+        draw(@"rt_gi", true, out, edge_depth, target, p);
+        CHECK(near4(at(target, 20, 32), 1.5f, 1.0f, 1.0f, 7.0f) &&
+                  near4(at(target, 31, 32), 1.5f, 1.0f, 1.0f, 7.0f) &&
+                  near4(at(target, 32, 32), 1.0f, 1.0f, 1.0f, 7.0f),
+              "rt_gi: red %g, at the edge %g | %g (want 1.5, 1.5 | 1), alpha %g (want 7)",
+              at(target, 20, 32)[0], at(target, 31, 32)[0], at(target, 32, 32)[0],
+              at(target, 20, 32)[3]);
+        // At a quarter of the resolution: the scene pixel takes the trace pixels of its surface.
+        id<MTLTexture> small = tex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead, S / 4);
+        std::vector<__fp16> sp(size_t(S / 4) * (S / 4) * 4);
+        for (u32 y = 0; y < S / 4; ++y) {
+            for (u32 x = 0; x < S / 4; ++x) {
+                __fp16* q = &sp[(y * (S / 4) + x) * 4];
+                q[0] = x < S / 8 ? 1.0f : 0.0f, q[1] = q[2] = 0.0f;
+                q[3] = x < S / 8 ? 10.0f : 20.0f;
+            }
+        }
+        [small replaceRegion:MTLRegionMake2D(0, 0, S / 4, S / 4) mipmapLevel:0 withBytes:sp.data()
+                 bytesPerRow:(S / 4) * 8];
+        fill(target, 1.0f, 1.0f, 1.0f, 7.0f);
+        p.scale = 4;
+        p.trace_size = {S / 4, S / 4};
+        p.target[2] = 1.0f;
+        draw(@"rt_gi", true, small, edge_depth, target, p);
+        CHECK(near4(at(target, 31, 32), 2.0f, 1.0f, 1.0f, 7.0f) &&
+                  near4(at(target, 32, 32), 1.0f, 1.0f, 1.0f, 7.0f),
+              "rt_gi from a quarter: at the edge %g | %g (want 2 | 1)", at(target, 31, 32)[0],
+              at(target, 32, 32)[0]);
+    }
+    {
+        fill(target, 9.0f, 9.0f, 9.0f, 9.0f);
+        fill(current, 0.5f, 0.25f, 0.125f, 1.0f);
+        BounceParams p = base;
+        p.target = {float(S), float(S), 0.5f, 0.0f};
+        draw(@"rt_reflect", false, current, depth, target, p);
+        CHECK(near4(at(target, 20, 20), 0.5f, 0.25f, 0.125f, 0.5f),
+              "rt_reflect: %g %g %g alpha %g (want 0.5 0.25 0.125, 0.5)", at(target, 20, 20)[0],
+              at(target, 20, 20)[1], at(target, 20, 20)[2], at(target, 20, 20)[3]);
+    }
+}
+
 /// The game's local lights: reading a light draw's buffer (ReadLocalLights, LightToView) and
 /// rt_lights, the visibility of the lights weighted by what each gives a pixel.
 void TestLocalLights(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
@@ -1535,6 +1998,7 @@ void TestRenderer() {
     setenv("BB_RT_KEEP_RADIUS", "200", 1);
     setenv("BB_RT_DISTINCT_EVERY", "1", 1); // the duplicate test every frame (counters below)
     settings.rt_quality = BbSettings::RtMedium;
+    setenv("BB_RT_GI", "1", 1); // bounce light (in no quality level), for its case below
     Metal::Device device;
     Vulkan::Scheduler scheduler(device, false);
     id<MTLDevice> dev = (__bridge id<MTLDevice>)device.NativeDevice();
@@ -1705,6 +2169,66 @@ void TestRenderer() {
         {{208, local_cb.data()}, {144, local_light.data()}}};
     void* local_textures[2] = {(__bridge void*)depth, (__bridge void*)occlusion};
     bool with_local = false;
+    // Bounce light: the ambient draw and the shadowed draw render into the diffuse light (here
+    // RGBA16Float, 1 1 1 7); the combine draw (32e47788) at the frame's end binds the depth and
+    // the lit colour, here a frame that shows B (x 3..4, y -1..0, z 8: columns 50-55, rows
+    // 32-39) bright in front of the dark plane.
+    id<MTLTexture> diffuse = texture(MTLPixelFormatRGBA16Float,
+                                     MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    id<MTLTexture> lit_colour = texture(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead);
+    const auto reset_diffuse = [&] {
+        std::vector<__fp16> px(W * H * 4);
+        for (u32 i = 0; i < W * H; ++i) {
+            px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = 1.0f, px[i * 4 + 3] = 7.0f;
+        }
+        [diffuse replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px.data()
+                   bytesPerRow:W * 8];
+    };
+    /// The diffuse target's mean over a block of pixels.
+    const auto diffuse_mean = [&](u32 x0, u32 x1, u32 y0, u32 y1) {
+        std::vector<__fp16> px(W * H * 4);
+        [diffuse getBytes:px.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H)
+              mipmapLevel:0];
+        std::array<double, 4> sum{};
+        for (u32 y = y0; y < y1; ++y) {
+            for (u32 x = x0; x < x1; ++x) {
+                for (u32 k = 0; k < 4; ++k) {
+                    sum[k] += double(px[(y * W + x) * 4 + k]);
+                }
+            }
+        }
+        const double n = double((x1 - x0) * (y1 - y0));
+        return std::array<float, 4>{float(sum[0] / n), float(sum[1] / n), float(sum[2] / n),
+                                    float(sum[3] / n)};
+    };
+    {
+        std::vector<__fp16> px(W * H * 4);
+        for (u32 y = 0; y < H; ++y) {
+            for (u32 x = 0; x < W; ++x) {
+                const bool dark = !(x >= 50 && x < 56 && y >= 32 && y < 40);
+                __fp16* q = &px[(y * W + x) * 4];
+                q[0] = dark ? 0.1f : 4.0f, q[1] = dark ? 0.1f : 2.0f, q[2] = dark ? 0.1f : 1.0f;
+                q[3] = 1.0f;
+            }
+        }
+        [lit_colour replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px.data()
+                      bytesPerRow:W * 8];
+    }
+    reset_diffuse();
+    id<MTLTexture> lit_depth = texture(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    {
+        std::vector<float> d(W * H, zs + zo / 10.0f);
+        for (u32 y = 32; y < 40; ++y) {
+            for (u32 x = 50; x < 56; ++x) {
+                d[y * W + x] = zs + zo / 8.0f;
+            }
+        }
+        [lit_depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:d.data()
+                     bytesPerRow:W * 4];
+    }
+    void* diffuse_targets[1] = {(__bridge void*)diffuse};
+    void* combine_textures[2] = {(__bridge void*)lit_depth, (__bridge void*)lit_colour};
+    bool with_bounce = false;
     const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
                            bool draws = true, bool with_d = false, bool ambient = false) {
         std::array<float, 12> view = identity, inv_view = identity;
@@ -1736,13 +2260,15 @@ void TestRenderer() {
                 .jitter = {0.0f, 0.0f},
             });
         }
-        if (ambient) {
+        if (ambient || with_bounce) {
             rt.OnLightDraw({
                 .ps_hash = 0x3fe9e964u,
                 .buffers = ambient_buffers.data(),
                 .num_buffers = u32(ambient_buffers.size()),
                 .textures = ambient_textures,
                 .num_textures = 3,
+                .targets = diffuse_targets,
+                .num_targets = with_bounce ? 1u : 0u,
                 .width = W,
                 .height = H,
                 .proj = {xs, ys, zs, zo},
@@ -1757,6 +2283,8 @@ void TestRenderer() {
             .num_buffers = u32(buffers.size()),
             .textures = textures,
             .num_textures = 2,
+            .targets = diffuse_targets,
+            .num_targets = with_bounce ? 1u : 0u,
             .width = W,
             .height = H,
             .proj = {xs, ys, zs, zo},
@@ -1764,6 +2292,19 @@ void TestRenderer() {
             .inv_view = inv_view,
             .jitter = {0.0f, 0.0f},
         });
+        if (with_bounce) {
+            rt.OnLightDraw({
+                .ps_hash = 0x32e47788u,
+                .textures = combine_textures,
+                .num_textures = 2,
+                .width = W,
+                .height = H,
+                .proj = {xs, ys, zs, zo},
+                .view = view,
+                .inv_view = inv_view,
+                .jitter = {0.0f, 0.0f},
+            });
+        }
         if (with_local) {
             rt.OnLightDraw({
                 .ps_hash = 0x7cc2c044u,
@@ -1904,6 +2445,52 @@ void TestRenderer() {
         with_local = false;
         reset_mask();
     }
+    // Bounce light: from the second frame with a combine draw on (the lit scene is the frame
+    // before's), one more trace a frame, added to the diffuse light before the shadowed draw.
+    // Rays from the plane that hit the blocker's back (not in the lit scene, in its own shadow)
+    // bring nothing; those that hit B bring its colour in the lit scene above the shadowed
+    // mean, to the plane behind it (columns 46-51) and next to nothing far from it (a ray that
+    // hits nothing brings none). Alpha is not written. Off: not traced.
+    {
+        with_bounce = true;
+        const u64 before = rt.GetCounters().traces;
+        frame(true);
+        const u64 first = rt.GetCounters().traces;
+        const auto untouched = diffuse_mean(0, W, 0, H);
+        for (int i = 0; i < 12; ++i) {
+            if (i == 11) {
+                reset_diffuse();
+            }
+            frame(true);
+        }
+        const u64 after = rt.GetCounters().traces;
+        CHECK(first - before == 1 && after - first == 24,
+              "bounce light: %llu traces in its first frame (want 1: the moon), %llu in the next "
+              "12 (want 24)",
+              (unsigned long long)(first - before), (unsigned long long)(after - first));
+        CHECK(untouched[0] == 1.0f && untouched[3] == 7.0f,
+              "bounce light, no lit scene yet: the diffuse light changed (%g, alpha %g)",
+              untouched[0], untouched[3]);
+        const auto near_b = diffuse_mean(44, 54, 28, 44), far = diffuse_mean(2, 12, 20, 44);
+        // (B is far brighter than the scene's means: its light is cut to 4 x the moonlit mean's
+        // luminance, about a fifth of it. Measured: 1.029 1.014 1.006.)
+        CHECK(near_b[0] > 1.01f && near_b[0] < 1.2f && near_b[1] > 1.005f &&
+                  near_b[1] < near_b[0] && near_b[2] > 1.0f && near_b[2] < near_b[1],
+              "bounce light around B: %g %g %g (want red 1.01-1.2, green and blue less each)",
+              near_b[0], near_b[1], near_b[2]);
+        CHECK(far[0] < 1.02f && far[0] >= 1.0f, "bounce light far from B: %g (want about 1)",
+              far[0]);
+        CHECK(near_b[3] == 7.0f && far[3] == 7.0f, "bounce light: alpha written (%g, want 7)",
+              near_b[3]);
+        RayTracing::SetShadows(false);
+        reset_diffuse();
+        frame(true);
+        CHECK(rt.GetCounters().traces == after && diffuse_mean(0, W, 0, H)[0] == 1.0f,
+              "bounce light, off: traced (diffuse %g)", diffuse_mean(0, W, 0, H)[0]);
+        RayTracing::SetShadows(true);
+        with_bounce = false;
+        reset_mask();
+    }
 
     // A frame with a hand-made light-draw list (review I1-I3).
     const auto light_frame = [&](std::initializer_list<RayTracing::LightDraw> lights) {
@@ -1974,8 +2561,8 @@ void TestRenderer() {
     frame(true);
     c = rt.GetCounters();
     // (4 moon traces so far, 4 traces of the occlusion case's two frames, 5 of the local light
-    // case's three.)
-    CHECK(c.traces == 13 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    // case's three, 25 of the bounce light case's thirteen.)
+    CHECK(c.traces == 38 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
@@ -2385,6 +2972,7 @@ int main(int argc, char** argv) {
         TestAccumulate(dev, [dev newCommandQueue], lib);
         TestAmbientOcclusion(dev, [dev newCommandQueue], trace, lib);
         TestLocalLights(dev, [dev newCommandQueue], lib);
+        TestBounce(dev, [dev newCommandQueue], lib);
         TestShadowLength(dev, [dev newCommandQueue], trace);
         // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
         MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];

@@ -114,6 +114,10 @@ constexpr u32 ShadowedLightPs = 0xd92266b9u;
 /// the directional sets take their occlusion from mask.x, the local lights from the SSAO texture
 /// itself (FINDINGS 2026-12-28 "Where the game's lights take occlusion from").
 constexpr u32 OcclusionCompositePs = 0xa291c498u;
+/// The ambient light draw (reads the screen-space reflection and irradiance textures) and the
+/// combine draw (lit diffuse + specular + emissive, then fog). FINDINGS 2026-12-28.
+constexpr u32 AmbientPs = 0x3fe9e964u;
+constexpr u32 CombinePs = 0x32e47788u;
 /// The game's local-light shaders (points and spots, 1-8 lights a draw; 02cd8f9b: three lights,
 /// not in the dumps, taken as points). They bind 208 bytes of camera constants and 144 bytes a
 /// light, and multiply their sum by the occlusion (SSAO) texture's red channel.
@@ -213,14 +217,16 @@ struct RayTracing::Impl {
     static constexpr u32 MaxDraws = 32768;     ///< gathered (built/refit) draws per frame
     static constexpr u32 MaxInstances = 8192;  ///< TLAS instances per frame
     static constexpr u32 TimingSlots = 40;
-    static constexpr u32 Stages = 5;           ///< BLAS, TLAS, moon (or debug) trace, ambient
-                                               ///< occlusion, local lights: start and end each
+    static constexpr u32 Stages = 7;           ///< BLAS, TLAS, moon (or debug) trace, ambient
+                                               ///< occlusion, local lights, reflections, bounce
+                                               ///< light: start and end each
     static constexpr u32 SamplesPerFrame = Stages * 2;
     static constexpr u64 RetireFrames = DrawSlots + 2;
 
     id<MTLDevice> dev;
     id<MTLLibrary> library;
-    id<MTLComputePipelineState> gather_pso, trace_pso, accum_pso, lights_pso;
+    id<MTLComputePipelineState> gather_pso, trace_pso, accum_pso, lights_pso, lit_pso, bounce_pso;
+    id<MTLComputePipelineState> bounce_accum_pso, bounce_filter_pso;
     struct Composite {
         id<MTLRenderPipelineState> over, mask_replace, mask_min, ao, ao_replace;
         bool ok = false; ///< every pipeline was created
@@ -310,6 +316,128 @@ struct RayTracing::Impl {
     History lights_history;
     id<MTLTexture> last_ao = nil; ///< debug view 6: a copy of the occlusion texture as the lights read it
     Target ao_copy;
+    // Reflections and bounce light. The lit scene of the last frame (rt_lit at the game's
+    // combine draw: colour, view depth), its camera, and the mean colours of its moonlit and
+    // shadowed surfaces (the top mip levels of sum_lit / sum_shadow).
+    bool reflect_on = false, reflect_done = false, reflect_logged = false, reflect_warned = false;
+    bool lit_warned = false;
+    int env_reflect = -1; ///< BB_RT_REFLECT = 0, 1 or 2 (2: in place of the game's reflection)
+    bool reflect_fill = true;
+    // Bounce light (BB_RT_GI=0/1; BB_RT_GI_RANGE, _STRENGTH, _HISTORY, _SCALE, _CLAMP): added to
+    // the diffuse light accumulation at the light draw after the ambient draw.
+    bool gi_on = false, gi_done = false, gi_logged = false;
+    int env_gi = -1;
+    float gi_range = 12.0f, gi_strength = 1.0f, gi_max_history = 24.0f, gi_clamp = 4.0f;
+    u32 gi_scale = 4;
+    void* gi_target = nullptr; ///< the ambient draw's first colour target, this frame
+    Target gi_result, gi_filtered, gi_history[2];
+    u32 gi_next = 0;
+    u64 gi_frame = ~0ull - 1, gi_area = 0;
+    std::unordered_map<u64, id<MTLRenderPipelineState>> gi_pipelines;
+    id<MTLRenderPipelineState> GiPipeline(MTLPixelFormat format) {
+        auto it = gi_pipelines.find(u64(format));
+        if (it != gi_pipelines.end()) {
+            return it->second;
+        }
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [library newFunctionWithName:@"rt_fs_vertex"];
+        d.fragmentFunction = [library newFunctionWithName:@"rt_gi"];
+        MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+        a.pixelFormat = format;
+        a.blendingEnabled = YES; // dst + src, colour only
+        a.rgbBlendOperation = MTLBlendOperationAdd;
+        a.sourceRGBBlendFactor = MTLBlendFactorOne;
+        a.destinationRGBBlendFactor = MTLBlendFactorOne;
+        a.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        NSError* e = nil;
+        id<MTLRenderPipelineState> state = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!state) {
+            std::printf("Ray tracing: bounce light pipeline (format %lu): %s\n",
+                        (unsigned long)format, e ? e.localizedDescription.UTF8String : "failed");
+        }
+        gi_pipelines.emplace(u64(format), state);
+        return state;
+    }
+    std::string ab_name;
+    u64 ab_frames = 0;
+    bool ab_off = false;
+    float reflect_range = 80.0f, reflect_strength = 1.0f, bounce_clamp = 1e4f;
+    u32 reflect_scale = 4; ///< BB_RT_REFLECT_SCALE: scene pixels per reflection ray
+    Target lit, sum_lit, sum_shadow, reflect_result;
+    std::array<float, 12> lit_view{};
+    std::array<float, 4> lit_proj{};
+    std::array<float, 2> lit_jitter{};
+    u64 lit_frame = ~0ull - 1, lit_area = 0, moon_traced_frame = ~0ull;
+    void* normal_tex = nullptr; ///< the shadowed light draw's image 1 (world-space normals)
+    std::unordered_map<u64, id<MTLRenderPipelineState>> reflect_pipelines;
+    id<MTLTexture> EnsureMipTarget(Target& t, u32 w, u32 h, const char* label,
+                                   Scheduler& scheduler) {
+        if (t.texture && t.width == w && t.height == h) {
+            return t.texture;
+        }
+        if (t.texture) {
+            scheduler.Finish(); // the old texture may be in flight (unretained references)
+        }
+        MTLTextureDescriptor* d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                               width:w
+                                                              height:h
+                                                           mipmapped:YES];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                  MTLTextureUsageRenderTarget;
+        t.texture = [dev newTextureWithDescriptor:d];
+        t.width = t.texture ? w : 0;
+        t.height = t.texture ? h : 0;
+        t.texture.label = @(label);
+        return t.texture;
+    }
+    id<MTLRenderPipelineState> ReflectPipeline(MTLPixelFormat format) {
+        auto it = reflect_pipelines.find(u64(format));
+        if (it != reflect_pipelines.end()) {
+            return it->second;
+        }
+        MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [library newFunctionWithName:@"rt_fs_vertex"];
+        d.fragmentFunction = [library newFunctionWithName:@"rt_reflect"];
+        d.colorAttachments[0].pixelFormat = format;
+        if (reflect_fill) {
+            // Where the game's own reflection found something (its alpha) it stays; the traced
+            // one fills the rest.
+            MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+            a.blendingEnabled = YES;
+            a.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+            a.destinationRGBBlendFactor = MTLBlendFactorDestinationAlpha;
+            a.sourceAlphaBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+            a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        }
+        NSError* e = nil;
+        id<MTLRenderPipelineState> state = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+        if (!state) {
+            std::printf("Ray tracing: reflection pipeline (format %lu): %s\n",
+                        (unsigned long)format, e ? e.localizedDescription.UTF8String : "failed");
+        }
+        reflect_pipelines.emplace(u64(format), state);
+        return state;
+    }
+    /// BB_RT_DEBUG=9 with BB_RT_VIEW_TEX=<ps hash>:<index>[:rgb|r|g|b|a[:gain[:mip]]][,...]: one
+    /// input texture of a light draw, copied at that draw (the first of the frame) and shown;
+    /// bounce[:gain]: the bounce light as it is added.
+    /// A list is cycled, 180 frames each; ticks at the top left count the entry.
+    struct View {
+        u32 ps, index, channel, level;
+        float gain;
+    };
+    static constexpr u32 ViewBounce = 1; ///< in place of a pixel shader: our bounce light
+    std::vector<View> views;
+    u32 view_at = 0;
+    u32 view_ps = 0, view_index = 0, view_channel = 0, view_level = 0;
+    float view_gain = 1.0f;
+    u64 view_frame = ~0ull;
+    id<MTLTexture> last_view = nil;
+    /// One copy target per size and format seen, kept: recorded commands hold bare pointers.
+    std::vector<id<MTLTexture>> view_textures;
+    std::array<float, 2> last_view_size{};
     std::array<float, 2> last_ao_size{};
     id<MTLTexture> last_mask = nil;      ///< debug view 4: a copy of the mask as the light pass read it
     Target mask_copy;
@@ -358,7 +486,7 @@ struct RayTracing::Impl {
         double unix_ms = 0;
         FrameCounters c;
         u32 events[3]{};
-        float gpu[Stages]{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+        float gpu[Stages]{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
         bool waiting = false;
     };
     std::deque<Row> rows;
@@ -379,7 +507,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f,%.0f,%.3f,%.3f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f,%.0f,%.3f,%.3f,%.3f,%.3f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -390,7 +518,7 @@ struct RayTracing::Impl {
                              c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
                              c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded,
                              c.kept_tris, c.kept_box_dup, c.kept_box_dup_tris, c.cam[0], c.cam[1], c.cam[2], c.omitted_cover, c.kept_churn,
-                             r.gpu[3], r.gpu[4]);
+                             r.gpu[3], r.gpu[4], r.gpu[5], r.gpu[6]);
             }
             rows.pop_front();
         }
@@ -747,12 +875,30 @@ struct RayTracing::Impl {
         budget_ms = env_budget >= 0.0f ? env_budget : q.budget_ms;
         ao = env_ao < 0 ? q.ao : env_ao != 0;
         lights_on = env_lights < 0 ? q.lights : env_lights != 0;
+        reflect_on = env_reflect > 0; // an experiment too
+        gi_on = env_gi > 0; // an experiment: in no quality level (FINDINGS 2026-12-28)
+        // BB_RT_AB=<ao|lights|reflect>:<frames>: that effect off and on in turns (a like for
+        // like comparison within one run; a log line at each change).
+        if (ab_frames) {
+            const bool off = ((frame / ab_frames) & 1) != 0;
+            if (off != ab_off) {
+                ab_off = off;
+                std::printf("Ray tracing: A/B %s %s at frame %llu\n", ab_name.c_str(),
+                            off ? "off" : "on", (unsigned long long)frame);
+                std::fflush(stdout);
+            }
+            if (off) {
+                (ab_name == "ao" ? ao : ab_name == "lights" ? lights_on
+                 : ab_name == "gi" ? gi_on : reflect_on) = false;
+            }
+        }
         if (level != quality) {
             quality = level;
             std::printf("Ray tracing: quality %s (traces at 1/%u resolution, %u moon ray(s), "
-                        "ambient occlusion %s, local-light shadows %s, build budget %.2f ms%s)\n",
+                        "ambient occlusion %s, local-light shadows %s, bounce light %s, build "
+                        "budget %.2f ms%s)\n",
                         QualityNames[level], scale_shadow, rays, ao ? "on" : "off",
-                        lights_on ? "on" : "off", budget_ms,
+                        lights_on ? "on" : "off", gi_on ? "on" : "off", budget_ms,
                         env_scale || env_rays || env_budget >= 0.0f
                             ? "; BB_RT_SHADOW_SCALE/_RAYS/BB_RT_BUDGET_MS override the table"
                             : "");
@@ -1030,6 +1176,11 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     if (Env("BB_RT_SHADOW_RAYS")) {
         s.env_rays = std::clamp(EnvU32("BB_RT_SHADOW_RAYS", 2), 1u, 16u);
     }
+    // The effects' switches (0/1, over the quality level's), before the level is first applied.
+    s.env_lights = Env("BB_RT_LIGHTS") ? (EnvOff("BB_RT_LIGHTS") ? 0 : 1) : -1;
+    s.env_reflect = Env("BB_RT_REFLECT") ? (EnvOff("BB_RT_REFLECT") ? 0 : 1) : -1;
+    s.env_gi = Env("BB_RT_GI") ? (EnvOff("BB_RT_GI") ? 0 : 1) : -1;
+    s.env_ao = Env("BB_RT_AO") ? (EnvOff("BB_RT_AO") ? 0 : 1) : -1;
     s.ApplyQuality();
     s.build_weight = std::max(0.1f, EnvFloat("BB_RT_BUILD_WEIGHT", 6.5f));
     if (const char* w = Env("BB_RT_WATCH_BOX")) {
@@ -1049,7 +1200,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
                          "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late,"
-                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover,kept_churn,ao_ms,lights_ms\n");
+                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover,kept_churn,ao_ms,lights_ms,reflect_ms,gi_ms\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -1089,8 +1240,32 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     // red nearer, yellow farther, blue miss, grey sky).
     s.mode = EnvU32("BB_RT_DEBUG", 0);
     if (s.mode != 1 && s.mode != 3 && s.mode != 4 && s.mode != 5 && s.mode != 6 &&
-        s.mode != 7) {
+        s.mode != 7 && s.mode != 9) {
         s.mode = 0;
+    }
+    if (const char* v = Env("BB_RT_VIEW_TEX")) {
+        std::string list = v;
+        for (size_t at = 0; at < list.size();) {
+            const size_t end = std::min(list.find(',', at), list.size());
+            const std::string item = list.substr(at, end - at);
+            at = end + 1;
+            char channel[8] = "rgb";
+            unsigned hash = 0, index = 0, level = 0;
+            float gain = 1.0f;
+            if (item.rfind("bounce", 0) == 0) { // bounce[:gain]: the bounce light as added
+                std::sscanf(item.c_str(), "bounce:%f", &gain);
+                s.views.push_back({Impl::ViewBounce, 0, 0, 0, gain});
+                continue;
+            }
+            std::sscanf(item.c_str(), "%x:%u:%7[a-z]:%f:%u", &hash, &index, channel, &gain, &level);
+            s.views.push_back({hash, index,
+                               !std::strcmp(channel, "r")   ? 1u
+                               : !std::strcmp(channel, "g") ? 2u
+                               : !std::strcmp(channel, "b") ? 3u
+                               : !std::strcmp(channel, "a") ? 4u
+                                                            : 0u,
+                               level, gain});
+        }
     }
     s.scale = std::clamp(EnvU32("BB_RT_SCALE", 1), 1u, 4u);
     s.range = std::max(EnvFloat("BB_RT_RANGE", 50.0f), 1e-3f);
@@ -1113,13 +1288,29 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
     s.accumulate = !EnvOff("BB_RT_ACCUMULATE");
     s.max_history = std::clamp(EnvFloat("BB_RT_HISTORY", 8.0f), 1.0f, 64.0f);
-    s.env_lights = Env("BB_RT_LIGHTS") ? (EnvOff("BB_RT_LIGHTS") ? 0 : 1) : -1;
+    // Reflections (BB_RT_REFLECT=1: where the game's own found nothing, 2: in their place;
+    // BB_RT_REFLECT_RANGE: ray length, _STRENGTH, _SCALE) and bounce light (BB_RT_GI=1): both
+    // experiments, off without their switch.
+    s.reflect_fill = EnvU32("BB_RT_REFLECT", 1) != 2;
+    s.reflect_range = std::max(EnvFloat("BB_RT_REFLECT_RANGE", 80.0f), 0.1f);
+    s.reflect_scale = std::clamp(EnvU32("BB_RT_REFLECT_SCALE", 4), 1u, 8u);
+    s.gi_range = std::max(EnvFloat("BB_RT_GI_RANGE", 12.0f), 0.1f);
+    s.gi_strength = std::max(EnvFloat("BB_RT_GI_STRENGTH", 1.0f), 0.0f);
+    s.gi_max_history = std::max(EnvFloat("BB_RT_GI_HISTORY", 24.0f), 1.0f);
+    s.gi_clamp = std::max(EnvFloat("BB_RT_GI_CLAMP", 4.0f), 0.1f);
+    s.gi_scale = std::clamp(EnvU32("BB_RT_GI_SCALE", 4), 1u, 8u);
+    if (const char* ab = Env("BB_RT_AB")) {
+        const std::string v = ab;
+        const size_t colon = v.find(':');
+        s.ab_name = v.substr(0, colon);
+        s.ab_frames = colon == std::string::npos ? 240 : std::strtoull(v.c_str() + colon + 1, nullptr, 10);
+    }
+    s.reflect_strength = std::clamp(EnvFloat("BB_RT_REFLECT_STRENGTH", 1.0f), 0.0f, 1.0f);
     s.lights_replace = EnvOn("BB_RT_LIGHTS_REPLACE");
     s.lights_inner = std::clamp(EnvFloat("BB_RT_LIGHTS_INNER", 0.35f), 0.0f, 10.0f);
     s.lights_size = std::clamp(EnvFloat("BB_RT_LIGHTS_SIZE", 0.06f), 0.0f, 2.0f);
     s.lights_strength = std::clamp(EnvFloat("BB_RT_LIGHTS_STRENGTH", 1.0f), 0.0f, 1.0f);
     s.lights_max_history = std::clamp(EnvFloat("BB_RT_LIGHTS_HISTORY", 8.0f), 1.0f, 64.0f);
-    s.env_ao = Env("BB_RT_AO") ? (EnvOff("BB_RT_AO") ? 0 : 1) : -1;
     s.ao_replace = EnvOn("BB_RT_AO_REPLACE");
     s.ao_radius = std::clamp(EnvFloat("BB_RT_AO_RADIUS", 1.5f), 0.05f, 50.0f);
     s.ao_rays = std::clamp(EnvU32("BB_RT_AO_RAYS", 1), 1u, 8u);
@@ -1157,7 +1348,12 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         s.trace_pso = pso("rt_trace");
         s.accum_pso = pso("rt_accumulate");
         s.lights_pso = pso("rt_lights");
-        if (!s.gather_pso || !s.trace_pso || !s.accum_pso || !s.lights_pso) {
+        s.lit_pso = pso("rt_lit");
+        s.bounce_pso = pso("rt_bounce");
+        s.bounce_accum_pso = pso("rt_bounce_accum");
+        s.bounce_filter_pso = pso("rt_bounce_filter");
+        if (!s.gather_pso || !s.trace_pso || !s.accum_pso || !s.lights_pso || !s.lit_pso ||
+            !s.bounce_pso || !s.bounce_accum_pso || !s.bounce_filter_pso) {
             fail("pipeline creation failed");
             return;
         }
@@ -1476,7 +1672,7 @@ void RayTracing::OnFrameStart() {
             ms[k] = float(ticks * s.ns_per_tick / 1e6);
         }
         ++s.acc_timed;
-        s.AddCost(ms[0] + ms[1] + ms[2] + ms[3] + ms[4]);
+        s.AddCost(ms[0] + ms[1] + ms[2] + ms[3] + ms[4] + ms[5] + ms[6]);
         // Learn the cost per budget unit from frames with enough work to measure.
         if (t.stage[0] && t.units > 20000 && ms[0] > 0.0f) {
             const double sample = double(ms[0]) / t.units;
@@ -1679,6 +1875,8 @@ void RayTracing::OnFrameStart() {
     s.skipped_topology = 0;
     s.new_keys = 0;
     s.built = s.light_done = s.traced_debug = s.ao_done = s.lights_done = false;
+    s.reflect_done = s.gi_done = false;
+    s.gi_target = nullptr;
     // The local lights the game drew last frame are this frame's (their draws come after the
     // point where their shadows are written).
     s.lights.swap(s.lights_next);
@@ -2798,14 +2996,92 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
             const bool gbuffer = std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
                                            in.textures[i]) != s.gbuffer_targets.end();
             char line[96];
-            std::snprintf(line, sizeof(line), " [%u] %ux%u fmt %lu usage %lu%s", i, u32(t.width),
-                          u32(t.height), (unsigned long)t.pixelFormat, (unsigned long)t.usage,
+            std::snprintf(line, sizeof(line), " [%u] %ux%u fmt %lu usage %lu mips %u%s", i,
+                          u32(t.width), u32(t.height), (unsigned long)t.pixelFormat,
+                          (unsigned long)t.usage, u32(t.mipmapLevelCount),
                           gbuffer ? " gbuffer" : "");
             textures += line;
         }
         std::printf("Ray tracing: light draw ps %08x: buffers%s; textures%s%s\n", u32(in.ps_hash),
                     sizes.c_str(), textures.c_str(),
                     sets ? (scene_params ? " (directional, shadowed)" : " (directional)") : "");
+        if (u32(in.ps_hash) == 0x3fe9e964u && in.num_buffers && in.buffers[0].first >= 208) {
+            const float* c = static_cast<const float*>(in.buffers[0].second);
+            std::printf("Ray tracing: ambient constants 32-42: %.3f %.3f %.3f | %.3f %.3f %.3f | "
+                        "%.3f %.3f %.3f; inverse view rows: %.3f %.3f %.3f | %.3f %.3f %.3f | "
+                        "%.3f %.3f %.3f\n",
+                        c[32], c[33], c[34], c[36], c[37], c[38], c[40], c[41], c[42],
+                        in.inv_view[0], in.inv_view[1], in.inv_view[2], in.inv_view[4],
+                        in.inv_view[5], in.inv_view[6], in.inv_view[8], in.inv_view[9],
+                        in.inv_view[10]);
+        }
+    }
+    if (u32(in.ps_hash) == AmbientPs) {
+        OnAmbientDraw(in);
+        s.gi_target = in.num_targets ? in.targets[0] : nullptr;
+    } else if (u32(in.ps_hash) == CombinePs) {
+        OnCombineDraw(in);
+    } else if (s.gi_on && !s.gi_done && s.gi_target && in.num_targets &&
+               in.targets[0] == s.gi_target) {
+        // The first light draw into the ambient draw's target after it: whatever that draw did
+        // with the target (written or blended), light added now stays.
+        s.gi_done = true;
+        TraceBounceLight(in, s.gi_target);
+    }
+    if (s.mode == 9 && !s.views.empty()) {
+        s.view_at = u32((s.frame / 180) % s.views.size());
+        const Impl::View& view = s.views[s.view_at];
+        s.view_ps = view.ps, s.view_index = view.index, s.view_channel = view.channel;
+        s.view_level = view.level, s.view_gain = view.gain;
+    }
+    if (s.mode == 9 && u32(in.ps_hash) == s.view_ps && s.view_index < in.num_textures &&
+        s.view_frame != s.frame) {
+        s.view_frame = s.frame;
+        id<MTLTexture> src = (__bridge id<MTLTexture>)in.textures[s.view_index];
+        const u32 level = std::min<u32>(s.view_level, u32(src.mipmapLevelCount) - 1);
+        const u32 vw = std::max<u32>(1, u32(src.width) >> level);
+        const u32 vh = std::max<u32>(1, u32(src.height) >> level);
+        s.last_view = nil;
+        for (id<MTLTexture> t : s.view_textures) {
+            if (t.width == vw && t.height == vh && t.pixelFormat == src.pixelFormat) {
+                s.last_view = t;
+            }
+        }
+        if (!s.last_view) {
+            MTLTextureDescriptor* d =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                   width:vw
+                                                                  height:vh
+                                                               mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageShaderRead;
+            s.last_view = [s.dev newTextureWithDescriptor:d];
+            s.view_textures.push_back(s.last_view);
+        }
+        // The scene's region of the texture (the targets can be larger than the viewport).
+        const float fx = src.width > in.width ? float(in.width) / float(src.width) : 1.0f;
+        const float fy = src.height > in.height ? float(in.height) / float(src.height) : 1.0f;
+        s.last_view_size = {std::max(1.0f, vw * fx), std::max(1.0f, vh * fy)};
+        void* from = (__bridge void*)src;
+        void* to = (__bridge void*)s.last_view;
+        scheduler.EndRendering();
+        scheduler.Record([from, to, level, vw, vh](Metal::Encoder& e) {
+            @autoreleasepool {
+                e.EndEncoding();
+                id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+                id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                [b copyFromTexture:(__bridge id<MTLTexture>)from
+                       sourceSlice:0
+                       sourceLevel:level
+                      sourceOrigin:MTLOriginMake(0, 0, 0)
+                        sourceSize:MTLSizeMake(vw, vh, 1)
+                         toTexture:(__bridge id<MTLTexture>)to
+                  destinationSlice:0
+                  destinationLevel:0
+                 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [b endEncoding];
+            }
+        });
     }
     if (u32(in.ps_hash) == OcclusionCompositePs) {
         OnOcclusionDraw(in);
@@ -3045,6 +3321,10 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     }
     AccumParams accum;
     id<MTLTexture> history_in = nil, history_out = nil;
+    s.moon_traced_frame = s.frame;
+    if (u32(in.ps_hash) == ShadowedLightPs && in.num_textures > 1) {
+        s.normal_tex = in.textures[1];
+    }
     if (!s.BeginHistory(s.moon_history, tw, th, w, h, s.scale_shadow, s.max_history, in,
                         "RtMoonHistory", scheduler, result, accum, history_in, history_out)) {
         Disable("shadow history allocation failed");
@@ -3331,6 +3611,543 @@ void RayTracing::OnLocalLightDraw(const LightDraw& in, const float* data, u32 by
                 nullptr, pass);
 }
 
+namespace {
+/// A light draw's scene depth among its textures (a depth format, or R32Float).
+id<MTLTexture> DepthOf(const RayTracing::LightDraw& in) {
+    id<MTLTexture> depth = nil;
+    for (u32 i = 0; i < in.num_textures; ++i) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+        if (!t || t.textureType != MTLTextureType2D) {
+            continue;
+        }
+        if (IsDepthFormat(t.pixelFormat) || t.pixelFormat == MTLPixelFormatR32Float) {
+            if (!depth || IsDepthFormat(t.pixelFormat)) {
+                depth = t;
+            }
+        }
+    }
+    return depth;
+}
+} // namespace
+
+void RayTracing::OnCombineDraw(const LightDraw& in) {
+    Impl& s = *impl;
+    if ((!s.reflect_on && !s.gi_on) || s.lit_frame == s.frame || !enabled || !ShadowsOn()) {
+        return;
+    }
+    id<MTLTexture> depth = DepthOf(in);
+    // The colour inputs: scene-sized float textures that are no G-buffer (lit diffuse,
+    // specular, emissive).
+    id<MTLTexture> colours[3] = {nil, nil, nil};
+    u32 count = 0;
+    for (u32 i = 0; depth && i < in.num_textures && count < 3; ++i) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+        if (!t || t.textureType != MTLTextureType2D || t.width != depth.width ||
+            t.height != depth.height ||
+            (t.pixelFormat != MTLPixelFormatRGBA16Float &&
+             t.pixelFormat != MTLPixelFormatRG11B10Float) ||
+            std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(), in.textures[i]) !=
+                s.gbuffer_targets.end()) {
+            continue;
+        }
+        colours[count++] = t;
+    }
+    if (!depth || !count || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        if (!s.lit_warned) {
+            s.lit_warned = true;
+            std::printf("Ray tracing: reflections: no lit scene on the combine draw (ps %08x: "
+                        "depth %s, %u colour inputs; BB_RT_LOG_LIGHT=1 lists its textures)\n",
+                        u32(in.ps_hash), depth ? "found" : "missing", count);
+        }
+        return;
+    }
+    const u32 w = in.width ? std::min<u32>(in.width, u32(depth.width)) : u32(depth.width);
+    const u32 h = in.height ? std::min<u32>(in.height, u32(depth.height)) : u32(depth.height);
+    const u32 scale = 2;
+    const u32 tw = (w + scale - 1) / scale, th = (h + scale - 1) / scale;
+    id<MTLTexture> lit =
+        s.EnsureTarget(s.lit, tw, th, "RtLit", scheduler, MTLPixelFormatRGBA16Float);
+    id<MTLTexture> sum_lit = s.EnsureMipTarget(s.sum_lit, tw, th, "RtSumLit", scheduler);
+    id<MTLTexture> sum_shadow = s.EnsureMipTarget(s.sum_shadow, tw, th, "RtSumShadow", scheduler);
+    if (!lit || !sum_lit || !sum_shadow) {
+        Disable("lit scene target allocation failed");
+        return;
+    }
+    // The moon's visibility as traced this frame (its history's newest texture).
+    id<MTLTexture> moon = nil;
+    if (s.moon_traced_frame == s.frame) {
+        moon = s.moon_history.t[s.moon_history.next ^ 1].texture;
+    }
+    BounceParams params{
+        .proj = in.proj,
+        .prev_proj = in.proj,
+        .size = {float(w), float(h)},
+        .jitter = in.jitter,
+        .trace_size = {tw, th},
+        .scale = scale,
+        .mode = count,
+        .frame = u32(s.frame),
+        .moon_scale = moon ? s.scale_shadow : 0u,
+        .clamp_to = s.bounce_clamp,
+    };
+    s.lit_view = in.view;
+    s.lit_proj = in.proj;
+    s.lit_jitter = in.jitter;
+    s.lit_frame = s.frame;
+    s.lit_area = s.area_changes;
+    struct Cmd {
+        Impl* s;
+        BounceParams params;
+        void* depth;
+        void* colours[3];
+        void* moon;
+        void* lit;
+        void* sum_lit;
+        void* sum_shadow;
+    };
+    const Cmd f{&s,
+                params,
+                (__bridge void*)depth,
+                {(__bridge void*)colours[0], (__bridge void*)(colours[1] ? colours[1] : colours[0]),
+                 (__bridge void*)(colours[2] ? colours[2] : colours[0])},
+                (__bridge void*)(moon ? moon : lit),
+                (__bridge void*)lit,
+                (__bridge void*)sum_lit,
+                (__bridge void*)sum_shadow};
+    scheduler.EndRendering();
+    scheduler.Record([f](Metal::Encoder& e) {
+        @autoreleasepool {
+            e.EndEncoding();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+            id<MTLComputeCommandEncoder> t = [cb computeCommandEncoder];
+            t.label = @"RT lit scene";
+            [t setComputePipelineState:f.s->lit_pso];
+            [t setBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [t setTexture:(__bridge id<MTLTexture>)f.depth atIndex:0];
+            for (u32 i = 0; i < 3; ++i) {
+                [t setTexture:(__bridge id<MTLTexture>)f.colours[i] atIndex:1 + i];
+            }
+            // (Without a moon trace the kernel does not read this; the lit target stands in,
+            // which it writes: declared read there, so the depth is bound instead.)
+            [t setTexture:(__bridge id<MTLTexture>)(f.params.moon_scale ? f.moon : f.depth)
+                  atIndex:4];
+            [t setTexture:(__bridge id<MTLTexture>)f.lit atIndex:5];
+            [t setTexture:(__bridge id<MTLTexture>)f.sum_lit atIndex:6];
+            [t setTexture:(__bridge id<MTLTexture>)f.sum_shadow atIndex:7];
+            [t dispatchThreads:MTLSizeMake(f.params.trace_size[0], f.params.trace_size[1], 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b generateMipmapsForTexture:(__bridge id<MTLTexture>)f.sum_lit];
+            [b generateMipmapsForTexture:(__bridge id<MTLTexture>)f.sum_shadow];
+            [b endEncoding];
+        }
+    });
+}
+
+void RayTracing::OnAmbientDraw(const LightDraw& in) {
+    Impl& s = *impl;
+    if (!s.reflect_on || s.reflect_done) {
+        return;
+    }
+    s.reflect_done = true;
+    if (!enabled || !ShadowsOn() || !s.lit.texture || s.lit_frame + 1 != s.frame ||
+        s.lit_area != s.area_changes || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        return;
+    }
+    // (The frame's first trace builds the scene: this one, where no occlusion draw came first.)
+    if (!s.built) {
+        s.build_proj = in.proj;
+    }
+    if (!Build(in.view, in.inv_view) || !enabled) {
+        return;
+    }
+    id<MTLTexture> depth = DepthOf(in);
+    // The screen-space reflection texture: a float render target with a mip chain (the shader
+    // picks the level by gloss), smaller than the scene.
+    id<MTLTexture> target = nil;
+    for (u32 i = 0; depth && i < in.num_textures && !target; ++i) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+        if (t && t.textureType == MTLTextureType2D && t.pixelFormat == MTLPixelFormatRGBA16Float &&
+            t.mipmapLevelCount > 1 && (t.usage & MTLTextureUsageRenderTarget) &&
+            t.width < depth.width && t.width > 1 &&
+            std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(), in.textures[i]) ==
+                s.gbuffer_targets.end()) {
+            target = t;
+        }
+    }
+    if (!depth || !target || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        if (!s.reflect_warned) {
+            s.reflect_warned = true;
+            std::printf("Ray tracing: reflections: no reflection texture on the ambient draw (ps "
+                        "%08x: depth %s; BB_RT_LOG_LIGHT=1 lists its textures)\n",
+                        u32(in.ps_hash), depth ? "found" : "missing");
+        }
+        return;
+    }
+    const u32 w = in.width ? std::min<u32>(in.width, u32(depth.width)) : u32(depth.width);
+    const u32 h = in.height ? std::min<u32>(in.height, u32(depth.height)) : u32(depth.height);
+    const u32 lit_scale = 2;
+    if (s.lit.width != (w + lit_scale - 1) / lit_scale ||
+        s.lit.height != (h + lit_scale - 1) / lit_scale) {
+        return; // the scene changed size: the next combine draw makes a new copy
+    }
+    // A quarter of the scene's resolution: the game reads the texture's first mip level only
+    // for the glossiest surfaces, the coarser ones everywhere else.
+    const u32 scale = s.reflect_scale;
+    const u32 tw = (w + scale - 1) / scale, th = (h + scale - 1) / scale;
+    id<MTLTexture> normals = nil;
+    if (s.normal_tex && std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
+                                  s.normal_tex) != s.gbuffer_targets.end()) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)s.normal_tex;
+        if (t.width == depth.width && t.height == depth.height) {
+            normals = t;
+        }
+    }
+    id<MTLTexture> result = s.EnsureTarget(s.reflect_result, tw, th, "RtReflections", scheduler,
+                                           MTLPixelFormatRGBA16Float);
+    id<MTLRenderPipelineState> pipeline = s.ReflectPipeline(target.pixelFormat);
+    if (!result || !pipeline) {
+        Disable("reflection target or pipeline creation failed");
+        return;
+    }
+    // The scene's region of the reflection texture.
+    const float ratio = float(target.width) / float(depth.width);
+    const u32 mw = std::max(1u, std::min<u32>(u32(w * ratio + 0.5f), u32(target.width)));
+    const u32 mh = std::max(1u, std::min<u32>(u32(h * ratio + 0.5f), u32(target.height)));
+    const bool moon = s.game_light_frame && s.game_light_frame + 2 >= s.frame;
+    const auto light = s.ViewLight(in.view);
+    const BounceParams params{
+        .proj = in.proj,
+        .prev_proj = s.lit_proj,
+        .moon = {light[0], light[1], light[2], moon ? std::max(s.max_dist, s.ray_far) : 0.0f},
+        .target = {float(mw), float(mh), float(s.reflect_strength * s.blend), 0.0f},
+        .size = {float(w), float(h)},
+        .jitter = in.jitter,
+        .prev_jitter = s.lit_jitter,
+        .trace_size = {tw, th},
+        .scale = scale,
+        .mode = 0,
+        .frame = u32(s.frame),
+        .has_lit = 1,
+        .has_normal = normals ? 1u : 0u,
+        .moon_scale = lit_scale,
+        .range = s.reflect_range,
+        .bias = s.bias,
+        .clamp_to = s.bounce_clamp,
+        .to_world = in.inv_view,
+        .cur_to_prev = Multiply3x4(s.lit_view, in.inv_view),
+    };
+    if (!s.reflect_logged) {
+        s.reflect_logged = true;
+        std::printf("Ray tracing: reflections: traced at %ux%u into the game's reflection texture "
+                    "%ux%u (%u mip levels), normals %s, moon %s\n",
+                    tw, th, u32(target.width), u32(target.height), u32(target.mipmapLevelCount),
+                    normals ? "from the G-buffer" : "from the depth", moon ? "known" : "unknown");
+    }
+    RecordReflections(params, (__bridge void*)depth, (__bridge void*)(normals ? normals : depth),
+                      (__bridge void*)result, (__bridge void*)target, (__bridge void*)pipeline);
+}
+
+void RayTracing::TraceBounceLight(const LightDraw& in, void* target_ptr) {
+    Impl& s = *impl;
+    if (!enabled || !ShadowsOn() || !s.lit.texture || s.lit_frame + 1 != s.frame ||
+        s.lit_area != s.area_changes || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        return;
+    }
+    // (The frame's first trace builds the scene: this one, where no occlusion draw came first.)
+    if (!s.built) {
+        s.build_proj = in.proj;
+    }
+    if (!Build(in.view, in.inv_view) || !enabled) {
+        return;
+    }
+    id<MTLTexture> depth = DepthOf(in);
+    id<MTLTexture> target = (__bridge id<MTLTexture>)target_ptr;
+    if (!depth || !target || target.textureType != MTLTextureType2D ||
+        target.width != depth.width || target.height != depth.height ||
+        !(target.usage & MTLTextureUsageRenderTarget) || in.proj[0] == 0.0f ||
+        in.proj[1] == 0.0f) {
+        if (!s.gi_logged) {
+            s.gi_logged = true;
+            std::printf("Ray tracing: bounce light: no scene-sized colour target or no depth on "
+                        "the light draw after the ambient draw (ps %08x)\n", u32(in.ps_hash));
+        }
+        return;
+    }
+    const u32 w = in.width ? std::min<u32>(in.width, u32(depth.width)) : u32(depth.width);
+    const u32 h = in.height ? std::min<u32>(in.height, u32(depth.height)) : u32(depth.height);
+    const u32 lit_scale = 2;
+    if (s.lit.width != (w + lit_scale - 1) / lit_scale ||
+        s.lit.height != (h + lit_scale - 1) / lit_scale) {
+        return;
+    }
+    const u32 scale = s.gi_scale;
+    const u32 tw = (w + scale - 1) / scale, th = (h + scale - 1) / scale;
+    id<MTLTexture> normals = nil;
+    if (s.normal_tex && std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
+                                  s.normal_tex) != s.gbuffer_targets.end()) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)s.normal_tex;
+        if (t.width == depth.width && t.height == depth.height) {
+            normals = t;
+        }
+    }
+    Impl::Target& out = s.gi_history[s.gi_next];
+    Impl::Target& prev = s.gi_history[s.gi_next ^ 1];
+    const bool usable = prev.texture && prev.width == tw && prev.height == th &&
+                        s.gi_frame + 1 == s.frame && s.gi_area == s.area_changes;
+    id<MTLTexture> result =
+        s.EnsureTarget(s.gi_result, tw, th, "RtBounce", scheduler, MTLPixelFormatRGBA16Float);
+    id<MTLTexture> filtered = s.EnsureTarget(s.gi_filtered, tw, th, "RtBounceFiltered", scheduler,
+                                             MTLPixelFormatRGBA16Float);
+    id<MTLTexture> history_out =
+        s.EnsureTarget(out, tw, th, "RtBounceHistory", scheduler, MTLPixelFormatRGBA16Float);
+    id<MTLRenderPipelineState> pipeline = s.GiPipeline(target.pixelFormat);
+    if (!result || !filtered || !history_out || !pipeline) {
+        Disable("bounce light target or pipeline creation failed");
+        return;
+    }
+    id<MTLTexture> history_in = usable ? prev.texture : result;
+    s.gi_frame = s.frame;
+    s.gi_area = s.area_changes;
+    s.gi_next ^= 1;
+    const bool moon = s.game_light_frame && s.game_light_frame + 2 >= s.frame;
+    const auto light = s.ViewLight(in.view);
+    const BounceParams params{
+        .proj = in.proj,
+        .prev_proj = s.lit_proj,
+        .moon = {light[0], light[1], light[2], moon ? std::max(s.max_dist, s.ray_far) : 0.0f},
+        .target = {float(w), float(h), float(s.gi_strength * s.blend), s.gi_max_history},
+        .size = {float(w), float(h)},
+        .jitter = in.jitter,
+        .prev_jitter = s.lit_jitter,
+        .trace_size = {tw, th},
+        .scale = scale,
+        .mode = 1,
+        .frame = u32(s.frame),
+        .has_lit = 1,
+        .has_normal = normals ? 1u : 0u,
+        .moon_scale = lit_scale,
+        .range = s.gi_range,
+        .bias = s.bias,
+        .clamp_to = s.gi_clamp,
+        .to_world = in.inv_view,
+        .cur_to_prev = Multiply3x4(s.lit_view, in.inv_view),
+    };
+    if (!s.gi_logged) {
+        s.gi_logged = true;
+        std::printf("Ray tracing: bounce light: traced at %ux%u (rays of %.1f), added to the "
+                    "diffuse light %ux%u format %lu before ps %08x\n",
+                    tw, th, s.gi_range, u32(target.width), u32(target.height),
+                    (unsigned long)target.pixelFormat, u32(in.ps_hash));
+    }
+    if (s.mode == 9 && s.view_ps == Impl::ViewBounce) {
+        s.last_view = filtered;
+        s.last_view_size = {float(tw), float(th)};
+    }
+    Impl::Slot& slot = s.slots[s.slot];
+    ++s.total_traces;
+    Impl::TimingSlot* timing = s.frame_timing;
+    const u32 stage = 6;
+    const bool timed = timing && !timing->stage[stage];
+    if (timed) {
+        timing->stage[stage] = true;
+        ++timing->expected;
+    }
+    struct Cmd {
+        Impl* s;
+        Impl::Slot* slot;
+        Impl::TimingSlot* timing;
+        void* sample_buffer;
+        u32 sample_base;
+        BounceParams params;
+        bool usable;
+        void* depth;
+        void* normals;
+        void* result;
+        void* history_in;
+        void* history_out;
+        void* filtered;
+        void* target;
+        void* pipeline;
+    };
+    const Cmd f{&s,
+                &slot,
+                timed ? timing : nullptr,
+                timed ? s.timestamps->Native() : nullptr,
+                s.frame_timing_index * Impl::SamplesPerFrame + stage * 2,
+                params,
+                usable,
+                (__bridge void*)depth,
+                (__bridge void*)(normals ? normals : depth),
+                (__bridge void*)result,
+                (__bridge void*)history_in,
+                (__bridge void*)history_out,
+                (__bridge void*)filtered,
+                target_ptr,
+                (__bridge void*)pipeline};
+    scheduler.EndRendering();
+    scheduler.Record([f](Metal::Encoder& e) {
+        Impl& s = *f.s;
+        @autoreleasepool {
+            e.EndEncoding();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+            id<MTLCounterSampleBuffer> samples =
+                (__bridge id<MTLCounterSampleBuffer>)f.sample_buffer;
+            MTLComputePassDescriptor* tpd = [MTLComputePassDescriptor computePassDescriptor];
+            tpd.dispatchType = MTLDispatchTypeSerial;
+            if (samples) {
+                tpd.sampleBufferAttachments[0].sampleBuffer = samples;
+                tpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = f.sample_base;
+                tpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = f.sample_base + 1;
+            }
+            const MTLSize grid = MTLSizeMake(f.params.trace_size[0], f.params.trace_size[1], 1);
+            const MTLSize group = MTLSizeMake(8, 8, 1);
+            id<MTLComputeCommandEncoder> t = [cb computeCommandEncoderWithDescriptor:tpd];
+            t.label = @"RT bounce light";
+            for (id<MTLAccelerationStructure> blas in f.slot->instanced) {
+                [t useResource:blas usage:MTLResourceUsageRead];
+            }
+            [t setComputePipelineState:s.bounce_pso];
+            [t setBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [t setAccelerationStructure:s.tlas atBufferIndex:1];
+            [t setTexture:(__bridge id<MTLTexture>)f.depth atIndex:0];
+            [t setTexture:(__bridge id<MTLTexture>)f.normals atIndex:1];
+            [t setTexture:s.lit.texture atIndex:2];
+            [t setTexture:s.sum_lit.texture atIndex:3];
+            [t setTexture:s.sum_shadow.texture atIndex:4];
+            [t setTexture:(__bridge id<MTLTexture>)f.result atIndex:5];
+            [t dispatchThreads:grid threadsPerThreadgroup:group];
+            BounceParams accum = f.params;
+            accum.mode = f.usable ? 1 : 0;
+            [t setComputePipelineState:s.bounce_accum_pso];
+            [t setBytes:&accum length:sizeof(accum) atIndex:0];
+            [t setTexture:(__bridge id<MTLTexture>)f.result atIndex:1];
+            [t setTexture:(__bridge id<MTLTexture>)f.history_in atIndex:2];
+            [t setTexture:s.lit.texture atIndex:3];
+            [t setTexture:(__bridge id<MTLTexture>)f.history_out atIndex:4];
+            [t dispatchThreads:grid threadsPerThreadgroup:group];
+            [t setComputePipelineState:s.bounce_filter_pso];
+            [t setTexture:(__bridge id<MTLTexture>)f.history_out atIndex:1];
+            [t setTexture:(__bridge id<MTLTexture>)f.filtered atIndex:2];
+            [t dispatchThreads:grid threadsPerThreadgroup:group];
+            [t endEncoding];
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = (__bridge id<MTLTexture>)f.target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+            r.label = @"RT bounce light add";
+            [r setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)f.pipeline];
+            [r setViewport:MTLViewport{0.0, 0.0, f.params.size[0], f.params.size[1], 0.0, 1.0}];
+            [r setScissorRect:MTLScissorRect{0, 0, NSUInteger(f.params.size[0]),
+                                             NSUInteger(f.params.size[1])}];
+            [r setFragmentBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [r setFragmentTexture:(__bridge id<MTLTexture>)f.filtered atIndex:0];
+            [r setFragmentTexture:(__bridge id<MTLTexture>)f.depth atIndex:1];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [r endEncoding];
+            if (f.timing) {
+                Impl::TimingSlot* timing = f.timing;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                  timing->done.fetch_add(1, std::memory_order_release);
+                }];
+            }
+        }
+    });
+}
+
+void RayTracing::RecordReflections(const BounceParams& params, void* depth, void* normals,
+                                   void* result, void* target, void* pipeline) {
+    Impl& s = *impl;
+    Impl::Slot& slot = s.slots[s.slot];
+    ++s.total_traces;
+    Impl::TimingSlot* timing = s.frame_timing;
+    const u32 stage = 5;
+    const bool timed = timing && !timing->stage[stage];
+    if (timed) {
+        timing->stage[stage] = true;
+        ++timing->expected;
+    }
+    struct Cmd {
+        Impl* s;
+        Impl::Slot* slot;
+        Impl::TimingSlot* timing;
+        void* sample_buffer;
+        u32 sample_base;
+        BounceParams params;
+        void* depth;
+        void* normals;
+        void* result;
+        void* target;
+        void* pipeline;
+    };
+    const Cmd f{&s,     &slot,  timed ? timing : nullptr,
+                timed ? s.timestamps->Native() : nullptr,
+                s.frame_timing_index * Impl::SamplesPerFrame + stage * 2,
+                params, depth,  normals,
+                result, target, pipeline};
+    scheduler.EndRendering();
+    scheduler.Record([f](Metal::Encoder& e) {
+        Impl& s = *f.s;
+        @autoreleasepool {
+            e.EndEncoding();
+            id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)e.CommandBuffer();
+            id<MTLCounterSampleBuffer> samples =
+                (__bridge id<MTLCounterSampleBuffer>)f.sample_buffer;
+            MTLComputePassDescriptor* tpd = [MTLComputePassDescriptor computePassDescriptor];
+            tpd.dispatchType = MTLDispatchTypeSerial;
+            if (samples) {
+                tpd.sampleBufferAttachments[0].sampleBuffer = samples;
+                tpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = f.sample_base;
+                tpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = f.sample_base + 1;
+            }
+            id<MTLComputeCommandEncoder> t = [cb computeCommandEncoderWithDescriptor:tpd];
+            t.label = @"RT reflections";
+            for (id<MTLAccelerationStructure> blas in f.slot->instanced) {
+                [t useResource:blas usage:MTLResourceUsageRead];
+            }
+            [t setComputePipelineState:s.bounce_pso];
+            [t setBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [t setAccelerationStructure:s.tlas atBufferIndex:1];
+            [t setTexture:(__bridge id<MTLTexture>)f.depth atIndex:0];
+            [t setTexture:(__bridge id<MTLTexture>)f.normals atIndex:1];
+            [t setTexture:s.lit.texture atIndex:2];
+            [t setTexture:s.sum_lit.texture atIndex:3];
+            [t setTexture:s.sum_shadow.texture atIndex:4];
+            [t setTexture:(__bridge id<MTLTexture>)f.result atIndex:5];
+            [t dispatchThreads:MTLSizeMake(f.params.trace_size[0], f.params.trace_size[1], 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [t endEncoding];
+            id<MTLTexture> target = (__bridge id<MTLTexture>)f.target;
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target;
+            rp.colorAttachments[0].level = 0;
+            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+            r.label = @"RT reflections write";
+            [r setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)f.pipeline];
+            [r setViewport:MTLViewport{0.0, 0.0, f.params.target[0], f.params.target[1], 0.0, 1.0}];
+            [r setScissorRect:MTLScissorRect{0, 0, NSUInteger(f.params.target[0]),
+                                             NSUInteger(f.params.target[1])}];
+            [r setFragmentBytes:&f.params length:sizeof(f.params) atIndex:0];
+            [r setFragmentTexture:(__bridge id<MTLTexture>)f.result atIndex:0];
+            [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [r endEncoding];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b generateMipmapsForTexture:target];
+            [b endEncoding];
+            if (f.timing) {
+                Impl::TimingSlot* timing = f.timing;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                  timing->done.fetch_add(1, std::memory_order_release);
+                }];
+            }
+        }
+    });
+}
+
 void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
                        const std::array<float, 4>& proj, const std::array<float, 12>& view,
                        const std::array<float, 12>& inv_view, const std::array<float, 2>& jitter) {
@@ -3388,11 +4205,12 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
         .scale = s.scale,
         .range = s.range,
         .bias = s.bias,
-        .frame = u32(s.frame),
-        .rays = moon ? s.rays : s.mode == 6 ? s.ao_rays : 1,
-        .cone = moon ? s.cone : 0.0f,
+        .frame = s.mode == 9 ? s.view_at : u32(s.frame),
+        .rays = s.mode == 9 ? s.view_channel : moon ? s.rays : s.mode == 6 ? s.ao_rays : 1,
+        .cone = s.mode == 9 ? s.view_gain : moon ? s.cone : 0.0f,
         .depth_tol = s.depth_tol,
         .mask_size = s.mode == 4 && s.last_mask ? s.last_mask_size
+                     : s.mode == 9 && s.last_view ? s.last_view_size
                      : s.mode == 6 && s.last_ao   ? s.last_ao_size
                                                 : std::array<float, 2>{float(width), float(height)},
         .to_world = inv_view,
@@ -3401,6 +4219,7 @@ void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,
     };
     RecordTrace(params, depth_ptr, (__bridge void*)result, color_ptr, (__bridge void*)composite,
                 false, s.mode == 4   ? (__bridge void*)s.last_mask
+                       : s.mode == 9 ? (__bridge void*)s.last_view
                        : s.mode == 6 ? (__bridge void*)s.last_ao
                                      : nullptr,
                 {});

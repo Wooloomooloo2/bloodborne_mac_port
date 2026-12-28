@@ -1287,6 +1287,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                     textures[num_textures++] = info.texture;
                 }
             }
+            std::array<void*, 8> targets{};
+            u32 num_targets = 0;
+            for (u32 i = 0; i < state.num_colors && num_targets < targets.size(); ++i) {
+                if (state.colors[i].texture) {
+                    targets[num_targets++] = state.colors[i].texture;
+                }
+            }
             const auto& viewport = regs.viewports[0];
             ray_tracing->OnLightDraw({
                 .ps_hash = ps->pgm_hash,
@@ -1294,6 +1301,8 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 .num_buffers = num_buffers,
                 .textures = textures.data(),
                 .num_textures = num_textures,
+                .targets = targets.data(),
+                .num_targets = num_targets,
                 .width = u32(std::abs(viewport.xscale * 2.0f * target_scale[0]) + 0.5f),
                 .height = u32(std::abs(viewport.yscale * 2.0f * target_scale[1]) + 0.5f),
                 .proj = camera_motion->CurrentProjection(),

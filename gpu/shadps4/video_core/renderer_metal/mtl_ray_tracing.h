@@ -50,6 +50,7 @@ namespace RtShaders {
 struct TraceParams;
 struct AccumParams;
 struct RtLight;
+struct BounceParams;
 }
 
 class RayTracing {
@@ -195,6 +196,9 @@ public:
         u32 num_buffers{};
         void* const* textures{};
         u32 num_textures{};
+        /// The draw's colour render targets (id<MTLTexture>), in attachment order.
+        void* const* targets{};
+        u32 num_targets{};
         u32 width{}, height{};
         std::array<float, 4> proj{};
         std::array<float, 12> view{}, inv_view{};
@@ -244,6 +248,19 @@ private:
     /// first of a frame the lights' visibility (rt_lights) is multiplied into the red channel of
     /// the occlusion texture the local-light shaders multiply their sum by.
     void OnLocalLightDraw(const LightDraw& draw, const float* lights, u32 bytes);
+    /// The game's ambient light draw (3fe9e964): the traced reflections go into the screen-space
+    /// reflection texture it blends into the specular.
+    void OnAmbientDraw(const LightDraw& draw);
+    /// The game's combine draw (32e47788): its colour inputs are the frame's lit scene, copied
+    /// for the next frame's reflection and bounce rays.
+    void OnCombineDraw(const LightDraw& draw);
+    /// rt_bounce over the trace pixels into `result`, then rt_reflect into `target`'s first
+    /// mip level and its other levels made from it.
+    /// The bounce light (traced, accumulated, filtered) added to `target`, the diffuse light
+    /// accumulation, before the light draw `draw` that follows the ambient draw.
+    void TraceBounceLight(const LightDraw& draw, void* target);
+    void RecordReflections(const RtShaders::BounceParams& params, void* depth, void* normals, void* result,
+                           void* target, void* pipeline);
 
     struct Impl;
     Metal::Device& device;

@@ -160,6 +160,36 @@ struct alignas(16) AccumParams {
 };
 static_assert(sizeof(AccumParams) == 128);
 
+/// rt_lit and rt_bounce (reflections, bounce light): rays from the scene's surfaces whose hits
+/// take their colour from the last frame's lit scene.
+struct alignas(16) BounceParams {
+    std::array<float, 4> proj;      ///< this frame: x scale, y scale, z scale, z offset
+    std::array<float, 4> prev_proj; ///< the lit copy's frame
+    /// View-space direction to the moon, w: its shadow rays' length (0: no moon known).
+    std::array<float, 4> moon{};
+    /// The write pass: x, y the target's pixels, z the strength.
+    std::array<float, 4> target{};
+    std::array<float, 2> size;      ///< scene pixels
+    std::array<float, 2> jitter, prev_jitter{};
+    std::array<u32, 2> trace_size;
+    u32 scale;          ///< scene pixels per trace pixel
+    u32 mode = 0;       ///< rt_bounce: 0 reflection, 1 diffuse; rt_lit: the colour inputs (1-3)
+    u32 frame = 0;
+    u32 has_lit = 0;    ///< the lit copy is the frame before's
+    u32 has_normal = 0; ///< the G-buffer normals are bound (else the depth's normal)
+    /// rt_lit: scene pixels per pixel of the moon visibility (0: none); rt_bounce: per pixel of
+    /// the lit copy.
+    u32 moon_scale = 0;
+    float range = 0.0f, bias = 0.0f;
+    float depth_tol = 0.05f;
+    float clamp_to = 1e4f; ///< the largest colour component kept
+    std::array<float, 2> pad{};
+    std::array<float, 12> to_world{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    /// This frame's view -> the lit copy's view (3x4 rows).
+    std::array<float, 12> cur_to_prev{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+};
+static_assert(sizeof(BounceParams) == 240);
+
 /// rt_lights: one of the game's local lights in this frame's view space.
 struct alignas(16) RtLight {
     std::array<float, 4> pos;  ///< xyz; w: 1 / radius^2 (points), the radius (spots)
@@ -399,24 +429,28 @@ kernel void rt_gather(constant GatherParams& p [[buffer(0)]],
 }
 
 // The scene depth's view position (as camera_motion.comp: depth = zs + zo / z, NDC y up).
+static float3 ViewAtG(texture2d<float, access::read> depth, int2 px, float2 size, float2 jitter,
+                      float4 proj, thread float& d) {
+    px = clamp(px, int2(0), int2(size) - 1);
+    d = depth.read(uint2(px)).r;
+    const float2 uv = (float2(px) + 0.5) / size - jitter / size;
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float z = proj.w / min(d - proj.z, -1e-8);
+    return float3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
 static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
                      thread float& d) {
-    px = clamp(px, int2(0), int2(p.size) - 1);
-    d = depth.read(uint2(px)).r;
-    const float2 uv = (float2(px) + 0.5) / p.size - p.jitter / p.size;
-    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float z = p.proj.w / min(d - p.proj.z, -1e-8);
-    return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
+    return ViewAtG(depth, px, p.size, p.jitter, p.proj, d);
 }
 
 // The surface normal at a pixel from the depth (view space, facing the camera).
-static float3 NormalAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
-                       float3 pos) {
+static float3 NormalAtG(texture2d<float, access::read> depth, int2 px, float2 size, float2 jitter,
+                        float4 proj, float3 pos) {
     float dl, dr, du, dd;
-    const float3 l = ViewAt(depth, px - int2(1, 0), p, dl);
-    const float3 rt = ViewAt(depth, px + int2(1, 0), p, dr);
-    const float3 u = ViewAt(depth, px - int2(0, 1), p, du);
-    const float3 dn = ViewAt(depth, px + int2(0, 1), p, dd);
+    const float3 l = ViewAtG(depth, px - int2(1, 0), size, jitter, proj, dl);
+    const float3 rt = ViewAtG(depth, px + int2(1, 0), size, jitter, proj, dr);
+    const float3 u = ViewAtG(depth, px - int2(0, 1), size, jitter, proj, du);
+    const float3 dn = ViewAtG(depth, px + int2(0, 1), size, jitter, proj, dd);
     // The neighbour on the same surface: the smaller depth step.
     const float3 dx = abs(rt.z - pos.z) < abs(pos.z - l.z) ? rt - pos : pos - l;
     const float3 dy = abs(dn.z - pos.z) < abs(pos.z - u.z) ? dn - pos : pos - u;
@@ -428,6 +462,10 @@ static float3 NormalAt(texture2d<float, access::read> depth, int2 px, constant T
         n = -n; // face the camera (at the origin)
     }
     return n;
+}
+static float3 NormalAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
+                       float3 pos) {
+    return NormalAtG(depth, px, p.size, p.jitter, p.proj, pos);
 }
 
 struct AccumParams {
@@ -755,6 +793,284 @@ kernel void rt_lights(constant TraceParams& p [[buffer(0)]],
     result.write(float4(value, 0.0, 0.0, 0.0), gid);
 }
 
+struct BounceParams {
+    float4 proj;
+    float4 prev_proj;
+    float4 moon;
+    float4 target;
+    float2 size;
+    float2 jitter;
+    float2 prev_jitter;
+    uint2 trace_size;
+    uint scale, mode, frame, has_lit, has_normal, moon_scale;
+    float range, bias, depth_tol, clamp_to;
+    float2 pad;
+    float4 to_world[3];
+    float4 cur_to_prev[3];
+};
+
+// A world direction in view space (to_world's rotation, transposed).
+static float3 DirToView(constant float4* m, float3 w) {
+    return float3(m[0].x * w.x + m[1].x * w.y + m[2].x * w.z,
+                  m[0].y * w.x + m[1].y * w.y + m[2].y * w.z,
+                  m[0].z * w.x + m[1].z * w.y + m[2].z * w.z);
+}
+
+// The frame's lit scene for the next frame's bounce rays, at the game's combine draw: the sum
+// of that draw's colour inputs (lit diffuse, specular, emissive; no fog), with the view depth
+// in alpha. sum_lit / sum_shadow: the colour weighted by the moon's visibility and by its
+// complement (weight in alpha); their top mip levels are the mean colour of what the moon
+// lights and of what it does not, which a ray that lands off screen takes.
+kernel void rt_lit(constant BounceParams& p [[buffer(0)]],
+                   texture2d<float, access::read> depth [[texture(0)]],
+                   texture2d<float, access::read> a [[texture(1)]],
+                   texture2d<float, access::read> b [[texture(2)]],
+                   texture2d<float, access::read> c [[texture(3)]],
+                   texture2d<float, access::read> moon [[texture(4)]],
+                   texture2d<float, access::write> lit [[texture(5)]],
+                   texture2d<float, access::write> sum_lit [[texture(6)]],
+                   texture2d<float, access::write> sum_shadow [[texture(7)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const uint2 px = min(gid * p.scale, uint2(p.size) - 1u);
+    const float d = depth.read(px).r;
+    if (d >= 1.0) { // sky: no surface
+        lit.write(float4(0.0), gid);
+        sum_lit.write(float4(0.0), gid);
+        sum_shadow.write(float4(0.0), gid);
+        return;
+    }
+    float3 colour = a.read(px).rgb;
+    if (p.mode > 1u) colour += b.read(px).rgb;
+    if (p.mode > 2u) colour += c.read(px).rgb;
+    colour = all(isfinite(colour)) ? clamp(colour, float3(0.0), float3(p.clamp_to)) : float3(0.0);
+    const float z = p.proj.w / min(d - p.proj.z, -1e-8);
+    float v = 0.0;
+    if (p.moon_scale > 0u) {
+        const uint2 m = min(px / p.moon_scale,
+                            uint2(moon.get_width(), moon.get_height()) - 1u);
+        v = saturate(moon.read(m).x);
+    }
+    lit.write(float4(colour, z), gid);
+    sum_lit.write(float4(colour * v, v), gid);
+    sum_shadow.write(float4(colour * (1.0 - v), 1.0 - v), gid);
+}
+
+// One ray a pixel from the scene's surface: the mirror direction of the G-buffer normal
+// (mode 0, reflections) or a cosine-weighted direction over the hemisphere (mode 1, bounce
+// light). Result: the colour of what it hits, alpha 1; nothing hit (the sky): 0.
+// The colour: where the hit point was on screen in the last frame, that frame's lit scene
+// there (rt_lit; the depth must agree); else the mean colour of the screen's moonlit surfaces
+// if a ray from the hit toward the moon is free, of its shadowed surfaces if not.
+kernel void rt_bounce(constant BounceParams& p [[buffer(0)]],
+                      instance_acceleration_structure accel [[buffer(1)]],
+                      texture2d<float, access::read> depth [[texture(0)]],
+                      texture2d<float, access::read> normals [[texture(1)]],
+                      texture2d<float, access::read> lit [[texture(2)]],
+                      texture2d<float, access::read> sum_lit [[texture(3)]],
+                      texture2d<float, access::read> sum_shadow [[texture(4)]],
+                      texture2d<float, access::write> result [[texture(5)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 px = int2(gid * p.scale);
+    float d;
+    const float3 pos = ViewAtG(depth, px, p.size, p.jitter, p.proj, d);
+    if (d >= 1.0) {
+        result.write(float4(0.0), gid);
+        return;
+    }
+    // The mean colours of the last frame's moonlit and shadowed surfaces.
+    const float4 mean_a = sum_lit.read(uint2(0), sum_lit.get_num_mip_levels() - 1u);
+    const float4 mean_b = sum_shadow.read(uint2(0), sum_shadow.get_num_mip_levels() - 1u);
+    const float3 shadowed = mean_b.a > 1e-4 ? mean_b.rgb / mean_b.a
+                            : mean_a.a > 1e-4 ? mean_a.rgb / mean_a.a : float3(0.0);
+    const float3 moonlit = mean_a.a > 1e-3 ? mean_a.rgb / mean_a.a : shadowed;
+    const float3 ng = NormalAtG(depth, px, p.size, p.jitter, p.proj, pos);
+    const float3 view = normalize(pos); // from the camera to the surface
+    float3 n = ng;
+    if (p.has_normal != 0u) {
+        const float3 w = normals.read(uint2(clamp(px, int2(0), int2(p.size) - 1))).xyz * 2.0 - 1.0;
+        const float3 nv = DirToView(p.to_world, w);
+        const float len = length(nv);
+        if (len > 0.5 && dot(nv, view) < 0.0) {
+            n = nv / len;
+        }
+    }
+    float3 dir;
+    if (p.mode == 0u) {
+        dir = reflect(view, n);
+    } else {
+        const float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0.0, 1.0, 0.0))
+                                                   : cross(n, float3(1.0, 0.0, 0.0)));
+        const float3 b = cross(n, t);
+        const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
+        const float2 k = float2(0.06711056, 0.00583715);
+        const float n0 = fract(52.9829189 * fract(dot(q, k)));
+        const float n1 = fract(52.9829189 * fract(dot(q.yx + 31.7, k)));
+        const float angle = n0 * 6.2831853;
+        dir = (cos(angle) * t + sin(angle) * b) * sqrt(n1) + n * sqrt(1.0 - n1);
+    }
+    // Not into the surface the depth shows (a normal map can tilt the direction below it).
+    const float up = dot(dir, ng);
+    if (up < 0.05) {
+        dir = normalize(dir + ng * (0.05 - up));
+    }
+    const float3 origin = pos + ng * (p.bias * (1.0 + 0.01 * pos.z));
+    intersector<instancing> isect;
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    ray r(ToWorld(p.to_world, origin), DirToWorld(p.to_world, dir), 0.0, p.range);
+    const auto hit = isect.intersect(r, accel, RT_MASK_OPAQUE);
+    if (hit.type != intersection_type::triangle) {
+        // A reflection (alpha 0: the game's own specular stays) gets a neutral colour for the
+        // filters that average over hits and misses (the write's upsampling, the mip levels);
+        // bounce light gets none.
+        result.write(float4(p.mode == 1u ? float3(0.0) : shadowed, 0.0), gid);
+        return;
+    }
+    const float3 hv = origin + dir * hit.distance; // the hit, this frame's view space
+    float3 colour = float3(0.0);
+    bool found = false;
+    if (p.has_lit != 0u) {
+        const float3 q = ToWorld(p.cur_to_prev, hv);
+        if (q.z > 1e-3) {
+            const float2 ndc = float2(q.x * p.prev_proj.x, q.y * p.prev_proj.y) / q.z;
+            const float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + p.prev_jitter / p.size;
+            if (all(uv >= float2(0.0)) && all(uv < float2(1.0))) {
+                const uint2 t = min(uint2(uv * p.size / float(p.moon_scale)),
+                                    uint2(lit.get_width(), lit.get_height()) - 1u);
+                const float4 l = lit.read(t);
+                if (l.a > 0.0 && abs(l.a - q.z) < p.depth_tol * q.z + 0.05) {
+                    colour = l.rgb;
+                    found = true;
+                }
+            }
+        }
+    }
+    if (!found) {
+        float lit_share = 0.0;
+        if (p.moon.w > 0.0) {
+            // From just before the hit: a surface that faces away from the moon is in the way
+            // itself.
+            isect.accept_any_intersection(true);
+            const float3 back = hv - dir * (0.02 + 0.002 * hit.distance);
+            ray m(ToWorld(p.to_world, back), DirToWorld(p.to_world, p.moon.xyz), 0.0, p.moon.w);
+            lit_share = isect.intersect(m, accel, RT_MASK_OPAQUE).type ==
+                        intersection_type::triangle ? 0.0 : 1.0;
+        }
+        colour = mix(shadowed, moonlit, lit_share);
+    }
+    if (p.mode == 1u) {
+        // Bounce light: what the surface gives beyond the scene's shadow level (the moon's and
+        // the lamps' light on it; the game's ambient light already stands for the rest), and
+        // no more than a few times the moonlit mean (a ray into a lamp's flame is not a sample
+        // of the surface around it).
+        colour = max(colour - shadowed, float3(0.0));
+        const float3 k = float3(0.299, 0.587, 0.114);
+        const float limit = p.clamp_to * max(dot(moonlit, k), dot(shadowed, k));
+        const float l = dot(colour, k);
+        if (l > limit) {
+            colour *= limit / l;
+        }
+        result.write(float4(colour, 1.0), gid);
+        return;
+    }
+    result.write(float4(min(colour, float3(p.clamp_to)), 1.0), gid);
+}
+
+// The bounce light over frames: the history (colour, frame count) where this pixel's surface
+// was in the last frame (the lit copy's depth there must agree), blended with this frame's
+// sample by 1 / count (target.w: the most frames). mode 1: the history is usable.
+kernel void rt_bounce_accum(constant BounceParams& p [[buffer(0)]],
+                            texture2d<float, access::read> depth [[texture(0)]],
+                            texture2d<float, access::read> current [[texture(1)]],
+                            texture2d<float, access::read> history [[texture(2)]],
+                            texture2d<float, access::read> lit [[texture(3)]],
+                            texture2d<float, access::write> result [[texture(4)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 px = int2(gid * p.scale);
+    float d;
+    const float3 pos = ViewAtG(depth, px, p.size, p.jitter, p.proj, d);
+    if (d >= 1.0) {
+        result.write(float4(0.0), gid);
+        return;
+    }
+    const float3 cur = current.read(gid).rgb;
+    float3 value = cur;
+    float count = 1.0;
+    const float3 q = ToWorld(p.cur_to_prev, pos);
+    if (p.mode == 1u && q.z > 1e-3) {
+        const float2 ndc = float2(q.x * p.prev_proj.x, q.y * p.prev_proj.y) / q.z;
+        const float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + p.prev_jitter / p.size;
+        if (all(uv >= float2(0.0)) && all(uv < float2(1.0))) {
+            const uint2 t = min(uint2(uv * p.size / float(p.moon_scale)),
+                                uint2(lit.get_width(), lit.get_height()) - 1u);
+            const float zp = lit.read(t).a;
+            if (zp > 0.0 && abs(zp - q.z) < p.depth_tol * q.z + 0.05) {
+                const float2 g = uv * p.size / float(p.scale) - 0.5;
+                const float2 base = floor(g);
+                const float2 f = g - base;
+                const int2 last = int2(p.trace_size) - 1;
+                float4 h = float4(0.0);
+                for (int j = 0; j < 2; ++j) {
+                    for (int i = 0; i < 2; ++i) {
+                        const int2 c = clamp(int2(base) + int2(i, j), int2(0), last);
+                        h += history.read(uint2(c)) *
+                             ((i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y));
+                    }
+                }
+                if (h.a >= 0.5) {
+                    count = min(h.a + 1.0, max(p.target.w, 1.0));
+                    value = mix(h.rgb, cur, 1.0 / count);
+                }
+            }
+        }
+    }
+    result.write(float4(value, count), gid);
+}
+
+// The accumulated bounce light smoothed over its surface: 7x7 trace pixels, those within
+// depth_tol of the centre's view depth.
+kernel void rt_bounce_filter(constant BounceParams& p [[buffer(0)]],
+                             texture2d<float, access::read> depth [[texture(0)]],
+                             texture2d<float, access::read> source [[texture(1)]],
+                             texture2d<float, access::write> result [[texture(2)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 last = int2(p.trace_size) - 1;
+    float d;
+    const float zc = ViewAtG(depth, int2(gid * p.scale), p.size, p.jitter, p.proj, d).z;
+    if (d >= 1.0) {
+        result.write(float4(0.0), gid);
+        return;
+    }
+    float3 sum = float3(0.0);
+    float weight = 0.0;
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+            const int2 c = clamp(int2(gid) + int2(dx, dy), int2(0), last);
+            float dq;
+            const float z = ViewAtG(depth, c * int(p.scale), p.size, p.jitter, p.proj, dq).z;
+            if (dq >= 1.0 || abs(z - zc) > p.depth_tol * zc) {
+                continue;
+            }
+            const float w = exp(-float(dx * dx + dy * dy) * 0.12);
+            sum += w * source.read(uint2(c)).rgb;
+            weight += w;
+        }
+    }
+    result.write(float4(sum / max(weight, 1e-6), zc), gid);
+}
+
 // Fullscreen composite into the scene colour (a render target: render pass with blending).
 // View 1: (grey | dark blue, alpha 0.5) blended over; view 2: multiplied (0.35 shadowed).
 struct FsOut {
@@ -799,6 +1115,16 @@ fragment float4 rt_composite(FsOut in [[stage_in]], constant TraceParams& p [[bu
                             uint2(show.get_width(), show.get_height()) - 1u);
         const float m = p.mode == 4u ? show.read(q).z : show.read(q).x;
         return float4(m, m, m, 1.0);
+    }
+    if (p.mode == 9u) { // debug: an input texture of a light draw (rays: 0 rgb, 1-4 one
+                        // channel; cone: the gain)
+        if (px.y < 16u && px.x < 32u * (p.frame + 1u)) { // ticks: which entry of the list
+            return (px.x % 32u) < 16u ? float4(1.0, 1.0, 1.0, 1.0) : float4(0.0, 0.0, 0.0, 1.0);
+        }
+        const uint2 q = min(uint2(in.pos.xy * p.mask_size / p.size),
+                            uint2(show.get_width(), show.get_height()) - 1u);
+        const float4 t = show.read(q) * p.cone;
+        return p.rays == 0u ? float4(t.rgb, 1.0) : float4(float3(t[p.rays - 1u]), 1.0);
     }
     const float shade = mix(0.35, 1.0, v);
     return float4(shade, shade, shade, 1.0);
@@ -871,6 +1197,64 @@ fragment float4 rt_ao(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)
     const float v = mix(1.0, AoFiltered(in.pos, p, result, depth), p.strength);
     return float4(v, v, v, 1.0); // blend: dst * src
 }
+// The reflections into the game's screen-space reflection texture (its ambient pass blends it
+// into the specular by alpha): rt_bounce's result, alpha x strength.
+fragment float4 rt_reflect(FsOut in [[stage_in]], constant BounceParams& p [[buffer(0)]],
+                           texture2d<float, access::read> result [[texture(0)]]) {
+    // Bilinear over the trace's pixels (it is coarser than the target).
+    const float2 g = in.pos.xy * float2(p.trace_size) / p.target.xy - 0.5;
+    const float2 base = floor(g);
+    const float2 f = g - base;
+    const int2 last = int2(p.trace_size) - 1;
+    float4 v = float4(0.0);
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            const int2 t = clamp(int2(base) + int2(i, j), int2(0), last);
+            v += result.read(uint2(t)) * ((i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y));
+        }
+    }
+    return float4(v.rgb, v.a * p.target.z);
+}
+
+// The bounce light added to the game's diffuse light accumulation (blend: dst + src): the
+// filtered trace (rt_bounce_filter: colour, view depth) at the scene's pixel, from the four
+// trace pixels around it that are on its surface.
+fragment float4 rt_gi(FsOut in [[stage_in]], constant BounceParams& p [[buffer(0)]],
+                      texture2d<float, access::read> result [[texture(0)]],
+                      texture2d<float, access::read> depth [[texture(1)]]) {
+    float d;
+    const float zc = ViewAtG(depth, int2(in.pos.xy), p.size, p.jitter, p.proj, d).z;
+    if (d >= 1.0) {
+        return float4(0.0);
+    }
+    const float2 g = in.pos.xy / float(p.scale) - 0.5;
+    const float2 base = floor(g);
+    const float2 f = g - base;
+    const int2 last = int2(p.trace_size) - 1;
+    float3 sum = float3(0.0);
+    float weight = 0.0;
+    float3 nearest = float3(0.0);
+    float nearest_dz = 1e30;
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            const float4 v = result.read(uint2(clamp(int2(base) + int2(i, j), int2(0), last)));
+            const float dz = abs(v.a - zc);
+            if (dz < nearest_dz) {
+                nearest_dz = dz;
+                nearest = v.rgb;
+            }
+            if (dz > p.depth_tol * zc) {
+                continue;
+            }
+            const float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y) + 1e-3;
+            sum += w * v.rgb;
+            weight += w;
+        }
+    }
+    const float3 v = weight > 0.0 ? sum / weight : nearest;
+    return float4(v * p.target.z, 0.0);
+}
+
 fragment float4 rt_ao_replace(FsOut in [[stage_in]], constant TraceParams& p [[buffer(0)]],
                               texture2d<float, access::read> result [[texture(0)]],
                               texture2d<float, access::read> depth [[texture(1)]]) {
