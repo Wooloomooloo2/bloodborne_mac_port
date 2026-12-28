@@ -134,6 +134,23 @@ struct alignas(16) TraceParams {
 };
 static_assert(sizeof(TraceParams) == 160);
 
+/// rt_accumulate: the trace result over frames (history: value, deferred share, view depth,
+/// frame count).
+struct alignas(16) AccumParams {
+    std::array<float, 4> proj;      ///< this frame: x scale, y scale, z scale, z offset
+    std::array<float, 4> prev_proj; ///< the history's frame
+    std::array<float, 2> size;      ///< scene pixels
+    std::array<float, 2> jitter, prev_jitter;
+    std::array<u32, 2> trace_size;
+    u32 scale;
+    u32 reset;        ///< 1: no usable history (first frame, a cut, another size)
+    float depth_tol;  ///< relative view-depth difference that rejects a history sample
+    float max_count;  ///< frames of history a pixel can hold (the new sample weighs 1 / count)
+    /// This frame's view -> the history frame's view (3x4 rows): prev_view * inv_view.
+    std::array<float, 12> cur_to_prev{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+};
+static_assert(sizeof(AccumParams) == 128);
+
 /// TLAS instance masks: opaque draws, and draws whose pixel shader discards (alpha-tested
 /// foliage, cards, dithered fades). Shadow rays stop at opaque geometry; where only alpha-tested
 /// geometry is in the way the pixel keeps the game's own cascade shadow (the game renders its
@@ -285,6 +302,89 @@ static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant Tra
     return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
 }
 
+struct AccumParams {
+    float4 proj;
+    float4 prev_proj;
+    float2 size;
+    float2 jitter;
+    float2 prev_jitter;
+    uint2 trace_size;
+    uint scale, reset;
+    float depth_tol, max_count;
+    float4 cur_to_prev[3];
+};
+
+// The trace result (.r value, .g deferred share) accumulated over frames. The history (value,
+// deferred, view depth, count) is read where this pixel's surface was in its frame (static
+// world: cameras only), bilinear over the samples that are the same surface (depth within
+// depth_tol); clamped to this frame's 3x3 range, so a region that is uniformly lit or shadowed
+// now answers at once (no trailing shadow) and only noisy regions (penumbrae, 1-ray noise)
+// average; then blended with this frame's sample by 1 / count.
+kernel void rt_accumulate(constant AccumParams& p [[buffer(0)]],
+                          texture2d<float, access::read> depth [[texture(0)]],
+                          texture2d<float, access::read> current [[texture(1)]],
+                          texture2d<float, access::read> history [[texture(2)]],
+                          texture2d<float, access::write> result [[texture(3)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 last = int2(p.trace_size) - 1;
+    const int2 px = min(int2(gid * p.scale), int2(p.size) - 1);
+    const float d = depth.read(uint2(px)).r;
+    const float2 cur = current.read(gid).rg;
+    if (d >= 1.0) {
+        result.write(float4(cur, 0.0, 0.0), gid); // sky
+        return;
+    }
+    const float2 uv0 = (float2(px) + 0.5) / p.size - p.jitter / p.size;
+    const float2 ndc0 = float2(uv0.x * 2.0 - 1.0, 1.0 - uv0.y * 2.0);
+    const float z = p.proj.w / min(d - p.proj.z, -1e-8);
+    const float3 pos = float3(ndc0.x * z / p.proj.x, ndc0.y * z / p.proj.y, z);
+    float2 value = cur;
+    float count = 1.0;
+    const float3 q = ToWorld(p.cur_to_prev, pos); // in the history frame's view
+    if (p.reset == 0u && q.z > 1e-3) {
+        const float2 ndc = float2(q.x * p.prev_proj.x, q.y * p.prev_proj.y) / q.z;
+        const float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + p.prev_jitter / p.size;
+        const float2 g = (uv * p.size - 0.5) / float(p.scale); // history texel coordinates
+        const float2 base = floor(g);
+        const float2 f = g - base;
+        float2 sum = float2(0.0);
+        float weight = 0.0, frames = 0.0;
+        for (int j = 0; j < 2; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                const int2 t = int2(base) + int2(i, j);
+                if (any(t < int2(0)) || any(t > last)) {
+                    continue;
+                }
+                const float4 h = history.read(uint2(t));
+                if (h.w < 0.5 || abs(h.z - q.z) > p.depth_tol * q.z) {
+                    continue;
+                }
+                const float w = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+                sum += w * h.xy;
+                frames += w * h.w;
+                weight += w;
+            }
+        }
+        if (weight > 0.05) {
+            float2 lo = cur, hi = cur;
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    const float2 c = current.read(uint2(clamp(int2(gid) + int2(i, j), int2(0), last))).rg;
+                    lo = min(lo, c);
+                    hi = max(hi, c);
+                }
+            }
+            const float2 h = clamp(sum / weight, lo, hi);
+            count = min(frames / weight + 1.0, max(p.max_count, 1.0));
+            value = mix(h, cur, 1.0 / count);
+        }
+    }
+    result.write(float4(value, pos.z, count), gid);
+}
+
 // One shadow ray: (1, 0) lit, (0, 0) opaque geometry in the way, (0, 1) only alpha-tested
 // geometry in the way (the pixel defers to the game's cascade shadow for this ray).
 static float2 ShadowRay(thread intersector<instancing>& isect, ray r,
@@ -375,10 +475,13 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                     const float3 b = cross(L, t);
                     const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
                     const float noise = fract(52.9829189 * fract(dot(q, float2(0.06711056, 0.00583715))));
+                    // The ring within the disc as well (a second noise): with one ray a pixel
+                    // the frames together (rt_accumulate) still cover the whole disc.
+                    const float ring = fract(52.9829189 * fract(dot(q.yx + 31.7, float2(0.06711056, 0.00583715))));
                     const uint count = max(p.rays, 1u);
                     float lit = 0.0, deferred = 0.0;
                     for (uint i = 0u; i < count; ++i) {
-                        const float radius = sqrt((float(i) + 0.5) / float(count)) * p.cone;
+                        const float radius = sqrt((float(i) + ring) / float(count)) * p.cone;
                         const float angle = (noise + float(i) * 0.381966) * 6.2831853;
                         const float3 dir = normalize(L + (cos(angle) * t + sin(angle) * b) * radius);
                         ray r(origin, DirToWorld(p.to_world, dir), 0.0, ray_len);

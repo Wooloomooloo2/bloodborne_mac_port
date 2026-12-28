@@ -411,6 +411,151 @@ void TestShadowLength(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 }
 
 /// The quality table (bbport.ini ray_tracing_quality): shadow trace scale, rays, build budget.
+/// rt_accumulate: the trace over frames. History is reprojected with the cameras, rejected
+/// where its depth is another surface's, clamped to what this frame's neighbourhood allows
+/// (a uniform region answers at once: no trailing shadow), and blended by 1 / count.
+void TestAccumulate(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    using Vulkan::RtShaders::AccumParams;
+    constexpr u32 S = 32;
+    id<MTLComputePipelineState> pso =
+        [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_accumulate"]
+                                           error:nil];
+    CHECK(pso != nil, "rt_accumulate pipeline");
+    if (!pso) {
+        return;
+    }
+    const auto tex = [&](MTLPixelFormat f) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                    width:S
+                                                                                   height:S
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        return [dev newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> depth = tex(MTLPixelFormatR32Float);
+    id<MTLTexture> current = tex(MTLPixelFormatRG16Float);
+    id<MTLTexture> history = tex(MTLPixelFormatRGBA16Float);
+    id<MTLTexture> out = tex(MTLPixelFormatRGBA16Float);
+    const float z = 10.0f;
+    std::vector<float> dd(S * S, zs + zo / z);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:dd.data()
+             bytesPerRow:S * 4];
+    const auto set_current = [&](auto&& lit) {
+        std::vector<__fp16> c(S * S * 2);
+        for (u32 y = 0; y < S; ++y) {
+            for (u32 x = 0; x < S; ++x) {
+                c[(y * S + x) * 2] = __fp16(lit(x, y));
+                c[(y * S + x) * 2 + 1] = 0;
+            }
+        }
+        [current replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:c.data()
+                   bytesPerRow:S * 4];
+    };
+    const auto set_history = [&](auto&& lit, float hz, float count) {
+        std::vector<__fp16> c(S * S * 4);
+        for (u32 y = 0; y < S; ++y) {
+            for (u32 x = 0; x < S; ++x) {
+                __fp16* q = &c[(y * S + x) * 4];
+                q[0] = __fp16(lit(x, y)), q[1] = 0, q[2] = __fp16(hz), q[3] = __fp16(count);
+            }
+        }
+        [history replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:c.data()
+                   bytesPerRow:S * 8];
+    };
+    const auto at = [&](u32 x, u32 y, u32 channel) {
+        __fp16 v[4];
+        [out getBytes:v bytesPerRow:S * 8 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+        return float(v[channel]);
+    };
+    const auto run = [&](bool reset, std::array<float, 12> cur_to_prev = Identity3x4()) {
+        AccumParams ap{};
+        ap.proj = ap.prev_proj = {xs, ys, zs, zo};
+        ap.size = {float(S), float(S)};
+        ap.trace_size = {S, S};
+        ap.scale = 1;
+        ap.reset = reset ? 1 : 0;
+        ap.depth_tol = 0.05f;
+        ap.max_count = 8.0f;
+        ap.cur_to_prev = cur_to_prev;
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+        [e setComputePipelineState:pso];
+        [e setBytes:&ap length:sizeof(ap) atIndex:0];
+        [e setTexture:depth atIndex:0];
+        [e setTexture:current atIndex:1];
+        [e setTexture:history atIndex:2];
+        [e setTexture:out atIndex:3];
+        [e dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [e endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    const auto near = [](float a, float b) { return std::abs(a - b) < 2e-3f; };
+    const auto checker = [](u32 x, u32 y) { return float((x + y) & 1); };
+
+    // A noisy region (this frame's neighbourhood holds 0 and 1): history 0.5 of 4 frames is
+    // kept, the new sample weighs 1/5.
+    set_current(checker);
+    set_history([](u32, u32) { return 0.5f; }, z, 4.0f);
+    run(false);
+    CHECK(near(at(10, 10, 0), 0.4f) && near(at(11, 10, 0), 0.6f) && near(at(10, 10, 3), 5.0f) &&
+              near(at(10, 10, 2), z),
+          "noisy region: %g %g (want 0.4 0.6), count %g (5), depth %g (%g)", at(10, 10, 0),
+          at(11, 10, 0), at(10, 10, 3), at(10, 10, 2), z);
+    // The count stops at max_count.
+    set_history([](u32, u32) { return 0.5f; }, z, 8.0f);
+    run(false);
+    CHECK(near(at(10, 10, 3), 8.0f) && near(at(10, 10, 0), 0.5f - 0.5f / 8.0f),
+          "count capped: %g (8), value %g", at(10, 10, 3), at(10, 10, 0));
+    // A uniform region (all lit now) answers at once: a shadow that moved away leaves no trail.
+    set_current([](u32, u32) { return 1.0f; });
+    set_history([](u32, u32) { return 0.0f; }, z, 8.0f);
+    run(false);
+    CHECK(near(at(10, 10, 0), 1.0f), "uniform now, shadowed history: %g (want 1)", at(10, 10, 0));
+    // History of another surface (its depth differs by more than the tolerance): not used.
+    set_current(checker);
+    set_history([](u32, u32) { return 0.5f; }, 2.0f * z, 6.0f);
+    run(false);
+    CHECK(near(at(10, 10, 0), 0.0f) && near(at(11, 10, 0), 1.0f) && near(at(10, 10, 3), 1.0f),
+          "depth mismatch: %g %g (want this frame's 0 1), count %g (1)", at(10, 10, 0),
+          at(11, 10, 0), at(10, 10, 3));
+    // Reset (first frame, a cut): this frame alone.
+    set_history([](u32, u32) { return 0.5f; }, z, 6.0f);
+    run(true);
+    CHECK(near(at(10, 10, 0), 0.0f) && near(at(10, 10, 3), 1.0f), "reset: %g count %g",
+          at(10, 10, 0), at(10, 10, 3));
+    // Reprojection: the camera moved one pixel's width to the left since the last frame (the
+    // point this pixel shows was one pixel further left in that frame): history is read there.
+    // History: 0.25 in columns under 16, 0.75 from 16 on; the edge shows one column later.
+    {
+        const float dx = 2.0f / float(S) * z / xs; // one pixel at depth z, in view units
+        auto m = Identity3x4();
+        m[3] = -dx; // this view -> the previous view: x - dx
+        set_current(checker);
+        set_history([](u32 x, u32) { return x < 16 ? 0.25f : 0.75f; }, z, 4.0f);
+        run(false, m);
+        const auto want = [&](float h, u32 x, u32 y) { return h + (checker(x, y) - h) / 5.0f; };
+        CHECK(near(at(16, 10, 0), want(0.25f, 16, 10)) && near(at(17, 10, 0), want(0.75f, 17, 10)) &&
+                  near(at(15, 10, 0), want(0.25f, 15, 10)),
+              "reprojected: column 15 %g (%g), 16 %g (%g), 17 %g (%g)", at(15, 10, 0),
+              want(0.25f, 15, 10), at(16, 10, 0), want(0.25f, 16, 10), at(17, 10, 0),
+              want(0.75f, 17, 10));
+        // Column 0 looks at what was outside the previous frame: no history.
+        CHECK(near(at(0, 10, 3), 1.0f) && near(at(0, 10, 0), checker(0, 10)),
+              "off the previous frame: count %g (1), value %g", at(0, 10, 3), at(0, 10, 0));
+    }
+    // Sky keeps no history.
+    {
+        std::vector<float> sky(S * S, 1.0f);
+        [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:sky.data()
+                 bytesPerRow:S * 4];
+        set_history([](u32, u32) { return 0.5f; }, z, 6.0f);
+        run(false);
+        CHECK(near(at(10, 10, 3), 0.0f), "sky: count %g (0)", at(10, 10, 3));
+    }
+}
+
 void TestQuality() {
     const auto low = Vulkan::QualityFor(BbSettings::RtLow);
     CHECK(low.scale == 2 && low.rays == 1 && low.budget_ms == 0.75f, "low %u %u %g", low.scale,
@@ -1680,6 +1825,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         TestInstanceTransform();
+        TestAccumulate(dev, [dev newCommandQueue], lib);
         TestShadowLength(dev, [dev newCommandQueue], trace);
         // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
         MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];

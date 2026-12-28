@@ -48,6 +48,7 @@ namespace Vulkan {
 class Scheduler;
 namespace RtShaders {
 struct TraceParams;
+struct AccumParams;
 }
 
 class RayTracing {
@@ -217,8 +218,12 @@ private:
     bool Build(const std::array<float, 12>& view, const std::array<float, 12>& inv_view);
     /// A trace dispatch into `result`, then (with `pipeline`) a fullscreen pass into `target`:
     /// the debug composite, or with `mask` the moon shadow into the mask's blue channel.
+    /// With `accum` the result is accumulated over frames first (rt_accumulate: `history_in`
+    /// -> `history_out`) and the mask pass reads `history_out`.
     void RecordTrace(const RtShaders::TraceParams& params, void* depth, void* result, void* target,
-                     void* pipeline, bool mask, void* show = nullptr);
+                     void* pipeline, bool mask, void* show = nullptr,
+                     const RtShaders::AccumParams* accum = nullptr, void* history_in = nullptr,
+                     void* history_out = nullptr);
 
     struct Impl;
     Metal::Device& device;
