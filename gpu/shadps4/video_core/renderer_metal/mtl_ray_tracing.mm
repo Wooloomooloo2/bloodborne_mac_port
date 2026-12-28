@@ -312,6 +312,11 @@ struct RayTracing::Impl {
                                  ///< the visibility alone in the occlusion texture
     float lights_inner = 0.35f, lights_size = 0.06f, lights_strength = 1.0f;
     float lights_max_history = 8.0f;
+    /// BB_RT_LIGHTS_REACH_MIN / _MAX (debug): lights with a reach outside cast no shadow.
+    float lights_reach_min = 0.0f, lights_reach_max = 0.0f;
+    /// BB_RT_LIGHTS_STATIC=1: static scenery blocks a local light too (the first version;
+    /// unstable: lights inside the meshes that carry them). Default: actors only.
+    bool lights_static = false;
     std::vector<LocalLight> lights, lights_next;
     Target lights_result;
     History lights_history;
@@ -461,6 +466,7 @@ struct RayTracing::Impl {
         std::array<float, 3> a{}, b{}; ///< model translation as read, and through inv_view
         u64 seen = 0, moved_frame = 0;
         float delta = 0.0f;            ///< last per-frame change in the chosen space
+        bool walked = false;           ///< has moved from its place while tracked (an actor)
     };
     std::unordered_map<DrawKey, Track, DrawKeyHash> tracks;
     std::array<float, 12> cam_cur{}, cam_prev{};
@@ -587,6 +593,8 @@ struct RayTracing::Impl {
         bool distinct = true;         ///< that test's verdict (DistinctKept)
         bool character = false;       ///< drawn last as a character: not kept while off screen
         bool alpha_tested = false;    ///< its pixel shader discards (instance mask RtMaskAlpha)
+        bool actor = false;           ///< skinned and has moved from its place (RtMaskActor:
+                                      ///< blocks local lights)
         bool has_bounds = false;      ///< box read back from a gather
         u64 bounds_frame = 0;         ///< the frame of the gather that gave the box
         RtBounds box = RtBounds::Empty(); ///< world-space bounds
@@ -670,8 +678,13 @@ struct RayTracing::Impl {
         u32 bones = 0;
         float delta = -1.0f;   ///< model translation change (classified draws), -1: unknown
         bool character = false, changing = false;
+        bool actor = false; ///< Classify's `walked`
         bool alpha_tested = false; ///< DrawInput::alpha_tested
     };
+    /// An entry's TLAS instance mask: alpha-tested, or opaque (and an actor).
+    static u32 InstanceMask(const Entry& e) {
+        return e.alpha_tested ? RtMaskAlpha : RtMaskOpaque | (e.actor ? RtMaskActor : 0u);
+    }
     /// Characters (a character-size skeleton, one instance) refit every frame; other changing
     /// draws (wind-animated foliage, small palettes, instanced skinning) every other_every frames,
     /// spread over the frames by their key.
@@ -685,13 +698,18 @@ struct RayTracing::Impl {
         return RefitDue(key, character, frame);
     }
     /// Character or foliage (see classify); updates the draw's track.
+    /// `walked`: it has moved from its place while tracked: an actor (the hunter, an enemy),
+    /// not a prop or a corpse on a skeleton that never left its spot. A standing actor stays
+    /// one (unlike the character class, which falls back to the slower refit cadence).
     bool Classify(const DrawKey& key, u32 vs, const float* model, const float* inv_view,
-                  float& delta) {
+                  float& delta, bool& walked) {
         delta = -1.0f;
+        walked = false;
         if (force_foliage.contains(vs)) {
             return false;
         }
         if (!classify || force_character.contains(vs) || !model) {
+            walked = true;
             return true;
         }
         const std::array<float, 3> a{model[3], model[7], model[11]};
@@ -726,8 +744,14 @@ struct RayTracing::Impl {
             if (t.delta > char_eps) {
                 t.moved_frame = frame;
             }
+            // Moved for certain: in the chosen space once the vote is settled, in both before.
+            if (votes_raw + votes_view >= 256 ? t.delta > char_eps
+                                              : da > char_eps && db > char_eps) {
+                t.walked = true;
+            }
             delta = t.delta;
         }
+        walked = t.walked;
         t.a = a;
         t.b = b;
         t.seen = frame;
@@ -1337,6 +1361,9 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.lights_size = std::clamp(EnvFloat("BB_RT_LIGHTS_SIZE", 0.06f), 0.0f, 2.0f);
     s.lights_strength = std::clamp(EnvFloat("BB_RT_LIGHTS_STRENGTH", 1.0f), 0.0f, 1.0f);
     s.lights_max_history = std::clamp(EnvFloat("BB_RT_LIGHTS_HISTORY", 8.0f), 1.0f, 64.0f);
+    s.lights_reach_min = EnvFloat("BB_RT_LIGHTS_REACH_MIN", 0.0f);
+    s.lights_reach_max = EnvFloat("BB_RT_LIGHTS_REACH_MAX", 0.0f);
+    s.lights_static = EnvOn("BB_RT_LIGHTS_STATIC");
     s.ao_replace = EnvOn("BB_RT_AO_REPLACE");
     s.ao_radius = std::clamp(EnvFloat("BB_RT_AO_RADIUS", 1.5f), 0.05f, 50.0f);
     s.ao_rays = std::clamp(EnvU32("BB_RT_AO_RAYS", 1), 1u, 8u);
@@ -1499,6 +1526,12 @@ void RayTracing::SetKeepRadius(float radius) {
 void RayTracing::SetShadowMin(bool min) {
     if (impl) {
         impl->shadow_min = min;
+    }
+}
+
+void RayTracing::SetLightsStatic(bool on) {
+    if (impl) {
+        impl->lights_static = on;
     }
 }
 
@@ -1976,8 +2009,10 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         s.cam_moved = diff > 1e-4f;
     }
     float delta = -1.0f;
-    const bool character = in.skinned && in.key.instances <= 1 &&
-                           s.Classify(key, u32(in.key.shader), in.model, in.inv_view, delta);
+    bool walked = false;
+    const bool character =
+            in.skinned && in.key.instances <= 1 &&
+            s.Classify(key, u32(in.key.shader), in.model, in.inv_view, delta, walked);
     if (in.skinned && in.key.instances <= 1) {
         (character ? s.stats.characters : s.stats.foliage) += 1;
     }
@@ -2008,6 +2043,7 @@ bool RayTracing::AddDraw(const DrawInput& in) {
         .bones = in.bones,
         .delta = delta,
         .character = character,
+        .actor = walked,
         .changing = in.skinned,
         .alpha_tested = in.alpha_tested,
     });
@@ -2141,6 +2177,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         it->second.unseen = 0;
         it->second.character = fd.character;
         it->second.alpha_tested = fd.alpha_tested;
+        it->second.actor = fd.actor;
         if (fd.skinned || fd.palette != it->second.palette) {
             prio[i] = fd.character ? 0 : 1;
         }
@@ -2315,6 +2352,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         fresh.last_used = s.frame;
         fresh.character = fd.character;
         fresh.alpha_tested = fd.alpha_tested; // its first TLAS already uses the alpha mask
+        fresh.actor = fd.actor;
         if (!build(fd, fresh, fd.skinned)) {
             st.deferred += 1;
             s.need_capture = true;
@@ -2418,7 +2456,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         MTLAccelerationStructureInstanceDescriptor d{};
         std::memcpy(&d.transformationMatrix, m.data(), sizeof(m));
         d.options = MTLAccelerationStructureInstanceOptionOpaque;
-        d.mask = e->alpha_tested ? RtMaskAlpha : RtMaskOpaque;
+        d.mask = Impl::InstanceMask(*e);
         d.intersectionFunctionTableOffset = 0;
         d.accelerationStructureIndex = count;
         inst[count++] = d;
@@ -2539,7 +2577,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
             MTLAccelerationStructureInstanceDescriptor d{};
             std::memcpy(&d.transformationMatrix, identity.data(), sizeof(identity));
             d.options = MTLAccelerationStructureInstanceOptionOpaque;
-            d.mask = e->alpha_tested ? RtMaskAlpha : RtMaskOpaque;
+            d.mask = Impl::InstanceMask(*e);
             d.intersectionFunctionTableOffset = 0;
             d.accelerationStructureIndex = count;
             inst[count++] = d;
@@ -3587,7 +3625,12 @@ void RayTracing::OnLocalLightDraw(const LightDraw& in, const float* data, u32 by
         ++distinct;
         if (count < MaxRtLights) {
             chosen[count] = l;
-            lights[count++] = LightToView(*l, in.view, in.inv_view);
+            lights[count] = LightToView(*l, in.view, in.inv_view);
+            const float reach = l->Radius();
+            lights[count++].misc[3] =
+                    reach < s.lights_reach_min || (s.lights_reach_max > 0.0f && reach > s.lights_reach_max)
+                            ? 1.0f
+                            : 0.0f;
         }
     }
     if (s.log_light && s.frame % 300 == 0) {
@@ -3623,7 +3666,7 @@ void RayTracing::OnLocalLightDraw(const LightDraw& in, const float* data, u32 by
     }
     const TraceParams params{
         .proj = in.proj,
-        .light = {0.0f, 0.0f, 0.0f, s.lights_inner},
+        .light = {s.lights_static ? 0.0f : float(RtMaskActor), 0.0f, 0.0f, s.lights_inner},
         .size = {float(w), float(h)},
         .jitter = in.jitter,
         .trace_size = {tw, th},

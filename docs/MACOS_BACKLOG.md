@@ -626,10 +626,19 @@ Each item: what was done for now, what the refinement is, and where it lives.
   bounce light the same hit shading would also fix thin objects taking their front's colour.
   Owner, 2026-12-28: keep both as experiments (off, environment variables only), do not remove. Open question found on the way: the
   ambient draw's normal slot holds a 1x1 texture (the game's intent, or a wrong binding?).
+- **Ray tracing: lamp shadows from scenery and props (2026-12-28).** Only actors (skinned draws
+  that have moved) block a local light now: the game's lamps and fires sit inside what carries
+  them (FINDINGS "the carriage that went dark"). To let scenery cast lamp shadows again, each
+  light's carrier must be left out: the instances within a share of its reach of the light, and
+  the rest of the same object (draws with the same model matrix), found once per light with a
+  few probe rays; and the casters near a shadowed light must stay in the traced scene whatever
+  their moon shadow covers (the kept set is ranked by the moon's). Until both, `BB_RT_LIGHTS_STATIC=1`
+  is an experiment only. Also open: an actor standing since it came into view casts no lamp
+  shadow until it moves (the bone palette changing would tell an idle actor from a prop).
 - **Ray tracing: local-light shadows, known limits (2026-12-28).** One visibility for all of a
   pixel's local lights (two overlapping lights with one blocked mix slightly wrong); the 40
   nearest distinct lights; occluders within 0.35 of a light ignored (a lamp whose mesh is larger
-  would lose its light: not seen, not searched for); shader `02cd8f9b` (three lights) was not in
+  loses its light: seen the same day, the entry above); shader `02cd8f9b` (three lights) was not in
   the dump and is read as points; a spot's weight for the choice ignores its specular.
 - **Ray tracing: accumulate the trace over frames (2026-12-28).** The half-resolution, 1-2 ray
   trace with a 3x3 filter is noisy on characters (their self-shadow changes every frame).

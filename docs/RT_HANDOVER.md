@@ -28,6 +28,14 @@ Read this first when picking up the ray tracing work. Then read the design
   scene never saw. And kept casters no longer leave 1800 frames after they were drawn: only
   frames in view yet undrawn count (`unseen_frames`). FINDINGS "the whole scene lit up while
   standing". The renderer test runs its older cases in replace mode (`SetShadowMin(false)`).
+- **Lamp shadows are cast by actors only** (2026-12-28, the owner's carriage that went dark
+  with the camera): a skinned draw that has moved from its place (`Track::walked`, mask bit
+  `RtMaskActor`). Scenery and props do not block a local light: the lamps sit inside them.
+  `BB_RT_LIGHTS_STATIC=1` = the first version; `BB_RT_LIGHTS_REACH_MIN` / `_MAX` leave lights
+  out by reach (debug). FINDINGS "the carriage that went dark". The owner's rule for all of
+  this: an effect that flickers with the camera does not ship. A traced effect may add to the
+  game's lighting where the traced scene is sure, and must not take the game's light away on
+  what it happens to hold.
 - **Screenshots of a test run:** capture the game window by id (`screencapture -l`), not a
   screen region: the owner may have other windows in front.
 - **Quality levels are a ladder now:** Low = moon only; Medium = moon + ambient occlusion +

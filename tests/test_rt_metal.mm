@@ -2154,6 +2154,7 @@ void TestRenderer() {
 
     bool alpha_a = false;       // draw A's pixel shader discards (alpha-tested)
     u64 a_shader = 0xa11ce;     // draw A's shader (its key): a new value is a new cache entry
+    bool a_skinned = false;     // draw A is drawn on a skeleton (a character)
     const auto draw = [&](u64 shader, u32 store, bool skinned = false) {
         RayTracing::DrawInput in{};
         in.alpha_tested = shader == a_shader && alpha_a;
@@ -2303,7 +2304,7 @@ void TestRenderer() {
         inv_view[11] = cam_z;
         rt.OnFrameStart();
         if (draws) {
-            draw(a_shader, 1);
+            draw(a_shader, 1, a_skinned);
         }
         if (draws && with_b) {
             draw(0xb0b, 20);
@@ -2514,6 +2515,7 @@ void TestRenderer() {
     // stay.
     {
         with_local = true;
+        rt.SetLightsStatic(true); // the blocker is static scenery: see the default below
         reset_occlusion();
         const u64 before = rt.GetCounters().traces;
         frame(true);
@@ -2535,6 +2537,37 @@ void TestRenderer() {
               centre[0], corner[0]);
         CHECK(occlusion_changed().second == 0, "local light: %u pixels with other channels changed",
               occlusion_changed().second);
+        // The default: static scenery does not block a local light (the game's lamps sit inside
+        // the meshes that carry them), an actor (here a skinned draw without model constants)
+        // does. 60 frames: the shadow above
+        // leaves the accumulated history.
+        const auto centre_after = [&](u32 frames) {
+            for (u32 i = 0; i < frames; ++i) {
+                frame(true);
+            }
+            reset_occlusion();
+            frame(true);
+            frame(true);
+            [occlusion getBytes:px.data() bytesPerRow:(W / 2) * 4
+                     fromRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0];
+            return std::pair<u32, u32>{px[((H / 4) * (W / 2) + W / 4) * 4],
+                                       px[(2 * (W / 2) + 2) * 4]};
+        };
+        rt.SetLightsStatic(false);
+        auto red = centre_after(60);
+        CHECK(red.first >= 198 && red.second == 200,
+              "local light, static blocker, default: red behind it %u (want 198-200), at a "
+              "corner %u (want 200)",
+              red.first, red.second);
+        const u64 static_a = a_shader;
+        a_shader = 0xa11cf, a_skinned = true;
+        red = centre_after(12);
+        CHECK(red.first < 150 && red.second == 200,
+              "local light, skinned blocker: red behind it %u (want < 150), at a corner %u "
+              "(want 200)",
+              red.first, red.second);
+        a_shader = static_a, a_skinned = false;
+        centre_after(60);
         // The player's switch (ray_tracing_lights): off at Medium, only the moon is traced; on
         // at Low, the lamps' shadows too.
         const auto traces_in_two = [&] {
@@ -2737,8 +2770,10 @@ void TestRenderer() {
         frame(true, 0.0f, true, true, true); // builds C and D; every entry's bounds read back
     }
     c = rt.GetCounters();
-    CHECK(c.cached == 4 && c.instances == 4 && c.kept == 0,
-          "all drawn: cached %u, instances %u, kept %u, want 4 4 0", c.cached, c.instances, c.kept);
+    // (Cached: these four and the local-light case's skinned blocker, a character no longer
+    // drawn: not kept.)
+    CHECK(c.cached == 5 && c.instances == 4 && c.kept == 0,
+          "all drawn: cached %u, instances %u, kept %u, want 5 4 0", c.cached, c.instances, c.kept);
     frame(false);
     c = rt.GetCounters();
     CHECK(c.instances == 2 && c.kept == 1 && c.kept_overlap == 1,

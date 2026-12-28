@@ -57,7 +57,8 @@ opens Personal Effects from any controller and gives the game window the focus a
   for now (no solid "card" shadows).
 - **Ambient occlusion and lamp shadows** (quality Medium and High, or their own switches):
   ray-traced occlusion darkens corners and contact points on top of the game's own, and the
-  game's lamps, torches and fires cast shadows, which they never did. All three effects
+  hunter and enemies cast shadows from the game's lamps, torches and fires, which nothing in
+  the game ever did (scenery does not: the game's lamps sit inside it). All three effects
   accumulate over frames, so they stay steady in motion.
 - **Which Macs:** it needs hardware ray tracing, so an **M3 or newer**. It starts **on by default
   on M3 Pro/Max/Ultra and newer Pro/Max/Ultra chips** (the launcher's *Auto*), is offered but off

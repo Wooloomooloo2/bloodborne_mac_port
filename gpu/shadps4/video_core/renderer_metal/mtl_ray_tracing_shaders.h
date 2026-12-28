@@ -196,7 +196,8 @@ static_assert(sizeof(BounceParams) == 240);
 /// rt_lights: one of the game's local lights in this frame's view space.
 struct alignas(16) RtLight {
     std::array<float, 4> pos;  ///< xyz; w: 1 / radius^2 (points), the radius (spots)
-    std::array<float, 4> misc; ///< luminance, kind (LocalLight), the spot's mode flag, 0
+    std::array<float, 4> misc; ///< luminance, kind (LocalLight), the spot's mode flag, 1 = no
+                               ///< shadow (the light counts as visible)
     std::array<float, 16> m;   ///< spots: this frame's view -> (u, v, zc, wc), rows
 };
 static_assert(sizeof(RtLight) == 96);
@@ -296,11 +297,19 @@ inline RtLight LightToView(const LocalLight& l, const std::array<float, 12>& vie
 /// geometry is in the way the pixel keeps the game's own cascade shadow (the game renders its
 /// shadow map with the alpha test; the tracer does not).
 inline constexpr u32 RtMaskOpaque = 1u, RtMaskAlpha = 2u;
+/// Also set on opaque actors: skinned draws that have moved from their place (the hunter,
+/// enemies), the only blockers of a local light by default. The game's lamps and fires sit
+/// inside the scenery and props that carry them (a carriage's lanterns, the pyre's heap of
+/// corpses, both skinned too) and were placed to light through them: what stands still in the
+/// way of one says nothing about whether its light arrives (FINDINGS 2026-12-28 "the carriage
+/// that went dark").
+inline constexpr u32 RtMaskActor = 4u;
 
 inline constexpr const char* kSource = R"MSL(
 #include <metal_stdlib>
 #define RT_MASK_OPAQUE 1u
 #define RT_MASK_ALPHA 2u
+#define RT_MASK_ACTOR 4u
 #include <metal_raytracing>
 using namespace metal;
 using namespace metal::raytracing;
@@ -697,11 +706,12 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
 // what each gives, which the game's local-light shaders multiply their sum by (the occlusion
 // texture's red channel). `rays`: the light count; `range`: the light's size (a soft shadow);
 // light.w: occluders nearer than this to the light are ignored (its own lamp, the hand that
-// holds it). Opaque geometry only.
+// holds it). light.x: the instance mask of what blocks a light (0: all opaque geometry;
+// RT_MASK_ACTOR: characters only). A light with misc.w set casts no shadow.
 struct RtLight {
     float4 pos;  // xyz; w: 1 / radius^2 (points), the radius (spots)
     float4 misc; // x: luminance, y: kind (0 point (1 - d/r)^2, 1 point inverse square, 2 spot),
-                 // z: the spot's mode flag
+                 // z: the spot's mode flag, w: 1 = casts no shadow (counted as visible)
     float4 m[4]; // spots: (pos, 1) -> u, v, zc, wc
 };
 static float LightWeight(constant RtLight& l, float3 pos, float3 n, thread float3& to_light) {
@@ -762,6 +772,7 @@ kernel void rt_lights(constant TraceParams& p [[buffer(0)]],
             const float n1 = fract(52.9829189 * fract(dot(q.yx + 31.7, k)));
             const float n2 = fract(52.9829189 * fract(dot(q + float2(71.3, 13.9), k)));
             float pick = n0 * total;
+            uint picked = 0u;
             for (uint i = 0u; i < p.rays; ++i) {
                 float3 t;
                 const float w = LightWeight(lights[i], pos, n, t);
@@ -769,6 +780,7 @@ kernel void rt_lights(constant TraceParams& p [[buffer(0)]],
                     continue;
                 }
                 to_light = t; // the last light with a weight, if rounding runs past the end
+                picked = i;
                 pick -= w;
                 if (pick <= 0.0) {
                     break;
@@ -781,14 +793,15 @@ kernel void rt_lights(constant TraceParams& p [[buffer(0)]],
                                                  float3(sz * cos(angle), sz * sin(angle), cz);
             const float dist = length(target);
             const float len = dist - p.light.w;
-            if (len > 0.0) {
+            if (len > 0.0 && lights[picked].misc.w < 0.5) {
                 intersector<instancing> isect;
                 isect.assume_geometry_type(geometry_type::triangle);
                 isect.force_opacity(forced_opacity::opaque);
                 isect.accept_any_intersection(true);
                 ray r(ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z))),
                       DirToWorld(p.to_world, target / dist), 0.0, len);
-                value = isect.intersect(r, accel, RT_MASK_OPAQUE).type ==
+                const uint blockers = p.light.x > 0.5 ? uint(p.light.x) : RT_MASK_OPAQUE;
+                value = isect.intersect(r, accel, blockers).type ==
                         intersection_type::triangle ? 0.0 : 1.0;
             }
         }

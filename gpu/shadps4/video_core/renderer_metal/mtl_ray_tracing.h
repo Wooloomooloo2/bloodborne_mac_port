@@ -86,6 +86,9 @@ public:
     /// BB_RT_SHADOW_MIN=0 at creation: false) or in place of the game's. Debug/tests.
     void SetShadowMin(bool min);
     [[nodiscard]] bool ShadowMin() const noexcept;
+    /// Static scenery blocks the game's local lights too (BB_RT_LIGHTS_STATIC; default: only
+    /// skinned draws do). For tests and experiments.
+    void SetLightsStatic(bool on);
     /// The late-frame skip with a fixed threshold in ms in place of the default (1.3 x the usual
     /// interval; BB_RT_LATE_MS), 0 = off: a frame starting more than this after the previous one
     /// does no capture, builds or refits (RtLateSkip, at most 2 in a row). Debug/tests.

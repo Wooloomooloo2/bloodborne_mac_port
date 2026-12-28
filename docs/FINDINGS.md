@@ -3445,3 +3445,59 @@ BLAS pool is at its 1536 MB cap on the route before and after.
 **Still true:** a caster the camera never saw casts no traced shadow. With fix 1 that no longer
 lights the scenery; a character standing in such a building's shadow is moonlit until the
 camera has seen the building (the game alone lights the character there too).
+
+## 2026-12-28: the carriage that went dark (local-light shadows: only what has moved blocks a light)
+
+Owner's report at the pyre square of Central Yharnam, five screenshots: a carriage "from full
+light to darkness just as I move the camera slightly", and two lights (moon, fire) but one
+shadow, at High too. "With shadows flickering on and off, it's really unshippable."
+
+**Reproduced** from a copy of the save (it loads at the spot): turn to the carriage, nudge the
+camera left and right every 3 s. Lamp shadows off (`BB_RT_LIGHTS=0`): the carriage's open front
+is lit in every capture. On: lit or dark by camera angle.
+
+**Which light** (`BB_RT_LIGHTS_REACH_MIN` / `_MAX`, new debug switches: lights with a reach
+outside cast no shadow). Only the large fill spots shadowed (reach 54 to 100, 70 to 90 units
+away): lit everywhere. Only the small lights shadowed: the front dark in every capture. The
+small lights there (`BB_RT_LOG_LIGHT=1`): the fire, a point of reach 10 that flickers
+(luminance 5 to 11) and sits 1.4 below the hunter's lantern, low in the heap; two lanterns on
+the carriage's front (reach 2) and two at its back (reach 4 and 5).
+
+**What blocked them.** Not the off-screen casters (`BB_RT_KEEP_MAX=0`: the same), not only what
+is near the light (`BB_RT_LIGHTS_INNER=3`: one capture in six still dark). With static scenery
+taken out of the light rays (skinned draws only) the front was still dark, and the visibility
+view showed the carriage's own panel blocked: the carriage is drawn on a skeleton (a breakable
+prop), and so are the corpses of the heap. So: **the game's lamps and fires sit inside the
+things that carry them**, static or skinned, and were placed to light through them, since no
+local light in the game is shadowed. A ray toward such a light is blocked by its own carrier
+from most places; which places, and so the flicker, follows what is in the traced scene that
+frame and which lights the game drew. The rule of "nothing within 0.35 of the light counts" was
+far too small a guess (a carriage, a heap 6 units across).
+
+Why only one shadow: the fire's light was blocked by its heap for the ground around it too
+(the visibility view: black over most of its reach), so it lit little and the hunter had no
+shadow from it to cast.
+
+**Fix: only actors block a local light.** An actor is a skinned draw that has moved from its
+place while tracked (`Track::walked`: the model translation changed by more than 0.01 a frame,
+in the classifier's chosen space once its vote is settled; a skinned draw without model
+constants counts). Unlike the character class it does not lapse when the actor stands. Actors
+get the instance mask bit `RtMaskActor`, and `rt_lights` traces against that bit only.
+`BB_RT_LIGHTS_STATIC=1` is the first version (everything opaque blocks).
+
+**Checked** (High, the same nudges): the carriage's front lit in all six captures, with the
+pyre in and out of view; the visibility view white but for the hunter's own self-shadow.
+Walking up to the pyre: the hunter throws a shadow away from the fire across the lit cobbles,
+absent with `BB_RT_LIGHTS=0`. Renderer test: a static blocker leaves the occlusion at 200, a
+skinned one takes it under 150, the old mode as before.
+
+Route (Medium, alternating, the Mac under other load: load average 8, every run slower than
+the morning's): actors only 281 and 401 frames over 20 ms, GPU 16.29 and 16.41 ms; everything
+blocks (`BB_RT_LIGHTS_STATIC=1`) 251 and 544, 16.49 and 16.84. No difference between the two;
+no crash or watchdog stop in any run.
+
+**Given up:** scenery and props cast no shadow from lamps (the balusters and pillars of the
+first version's notes). To get them back a light's carrier has to be known and left out
+(backlog). **Limits:** an actor that has not moved since it came into view (an ambush, the
+hunter right after a load) casts none until it does; an actor off screen casts none (its pose
+is not known); a prop the hunter has knocked about becomes an actor.
