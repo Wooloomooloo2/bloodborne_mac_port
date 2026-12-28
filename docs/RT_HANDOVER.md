@@ -20,9 +20,19 @@ Read this first when picking up the ray tracing work. Then read the design
   lights take occlusion from".
 - `tools/rt_flicker/run.sh` (like `run.sh`) rebuilds before each run: do not edit sources while
   runs are queued.
-- Next: the keep rules (30 s limit, cap 256) with 1 ray at Medium; shadows for the local lights
-  (they multiply by the SSAO texture's red: a per-pixel visibility can be written there after the
-  composite draw); bounce light into the ambient pass's irradiance texture.
+- **Shadows for the game's local lights** (7adece7; `rt_lights`, written into the SSAO texture's
+  red before the frame's first local-light draw). FINDINGS "the game's local lights".
+- **Quality levels are a ladder now:** Low = moon only; Medium = moon + ambient occlusion +
+  local-light shadows at half resolution; High = the same at full resolution; one moon ray
+  everywhere. The quality table further down this file is the old one. Costs: FINDINGS "what
+  each ray-traced effect costs on the route". A larger kept set (512, 1024) was measured and
+  dropped.
+- Next: reflections and bounce light. The ambient draw (`3fe9e964`) blends a screen-space
+  reflection texture into the specular (image 6: mip by gloss, weight in alpha) and takes its
+  diffuse from a screen-space irradiance texture (image 7); the combine draw (`32e47788`) sums
+  the lit diffuse, specular and a third input before fog, which is where a copy of the lit scene
+  for the hit colour can be made. Which texture the game binds in each slot is not yet verified
+  by eye.
 
 ## Where things are
 
@@ -75,7 +85,7 @@ It is the only ray-traced effect.
   - Auto turns it on only on Pro/Max/Ultra chips; base M3/M4 are offered it but start off, and M1/M2 have it greyed out.
   - F10 and the ⌘, overlay toggle it live. The on/off state is not saved; the quality is.
   - The launcher has a Ray tracing section under Effects.
-- **Quality table (scale, rays, budget ms):** low {2,1,0.75}, medium {2,2,1.0}, high {1,2,1.5}.
+- **Quality table (scale, rays, budget ms, occlusion, local lights):** low {2,1,0.75,off,off}, medium {2,1,1.0,on,on}, high {1,1,1.5,on,on}.
 - **Code:**
   - `gpu/shadps4/video_core/renderer_metal/mtl_ray_tracing.{mm,h}`
   - `mtl_ray_tracing_shaders.h`

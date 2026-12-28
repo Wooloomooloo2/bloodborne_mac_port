@@ -3184,3 +3184,91 @@ where that is not so would show as occlusion lagging a frame.
 
 Not done: a setting (launcher, overlay, bbport.ini); the game's own SSAO pass still runs.
 
+## 2026-12-28: the game's local lights (layout from the shader IR) and their shadows
+
+**Layout** (IR of `7cc2c044`, `370174f7`, `186d69d5`, `bae5454e` folded; the others by their
+buffer slots). A local-light draw (light vertex shader `8747a367`) binds 208 bytes of camera
+constants and a light buffer of **144 bytes x n lights**, but its shader reads light i at
+**64 bytes x i** (points) or **128 x i** (spots); n is fixed per shader (1-8 points, 1-2 spots)
+and every light is summed. All in view space (the pixel's position is unprojected with floats
+0-15 of the camera constants; checked at run time: a light's position taken to world with the
+camera's inverse view stays put through a turn).
+
+| Floats | Point light | Spot (`bae5454e`, `896e7242`) |
+|---|---|---|
+| 0-2 | position | position |
+| 3 | 1 / radius^2 | the radius |
+| 4-6 | diffuse colour | diffuse colour |
+| 7, 8-10 | specular source size, specular colour | same |
+| 12, 13 | translucency scale, exponent / 32 | same |
+| 15 | – | mode flag |
+| 16-31 | – | 4x4 rows: (position, 1) -> u, v, zc, wc |
+
+Attenuation: points (1 - d / r)^2 (`370174f7`: max(0, 1/d^2 - 1/r^2)); spots: nothing where
+zc <= 0, cone c = sat(1 - (u^2 + v^2) / wc^2), flag > 0: max(0, 1/d^2 - 1/R^2) c, else
+sat(1 - wc / R)^2 c^2. Diffuse = colour x attenuation x sat(N.L) (a wrap form where G-buffer 1
+`.y` is set), and the sum of a draw's lights is multiplied by the SSAO texture's `.x`. None of
+the 85 fragment shaders in the dump shadows a local light. `02cd8f9b` (three lights) is drawn
+but was not in the dump; it is taken as points.
+
+What the game draws: at the owner's spot 368 lights a frame, **12 distinct** (each drawn about
+30 times): two spots of reach 54 and 66 (27 and 48 away, luminance 5-6: fill lights), a lamp of
+reach 3.5 four units from the camera, small points further off. On the route 130-500 a frame,
+4-70 distinct among the nearest.
+
+**Shadows** (7adece7). Before a frame's first local-light draw, `rt_lights` traces one ray a
+pixel (half resolution) toward one of the last frame's lights, chosen with probability
+proportional to its unshadowed diffuse weight at the pixel; accumulated over 8 frames that is the
+visibility of the lights weighted by what each gives, and it is multiplied into the SSAO
+texture's `.x` (after the composite draw copied that channel for the ambient and directional
+passes, so only the local lights get it). The 40 nearest distinct lights; occluders within 0.35
+of the light are ignored (its lamp, the hand that holds it); the light is a ball of 0.06 (soft
+edges). One factor for all of a pixel's local lights: where two overlap with one blocked, the
+sum is scaled by the blocked one's share, not that light removed (the colours mix slightly
+wrong).
+
+Seen in the visibility view (`BB_RT_DEBUG=6 BB_RT_LIGHTS_REPLACE=1`) on the route's first
+street: the balusters' shadows on the wall beside them, pillars across the walkway, from the
+fill spots. At the owner's spot local lights reach little of the view (2% of cell-frames under
+half visibility in a full turn) and the picture's mean brightness is the same with and without
+(33.5 against 33.6 of 255).
+
+Not checked: a lamp whose own mesh is larger than 0.35 around its light would lose its pool of
+light. The owner should look at street lamps, the pyre and hand-held torches;
+`BB_RT_LIGHTS_INNER` moves the limit, `BB_RT_LIGHTS=0` turns the shadows off.
+
+## 2026-12-28: what each ray-traced effect costs on the route, and the quality levels
+
+Central Yharnam route (`out/benchmark`), 1706x960 -> 1440p MetalFX, 60 FPS cap, M4 Max, no
+recording, runs alternated (two sessions; the owner's iOS Simulator was running). One line a run.
+
+| Run | GPU avg / p95 ms | frame p99 ms | frames > 20 ms | > 30 ms | trace avg / p95 ms |
+|---|---|---|---|---|---|
+| ray tracing off | 12.93 / 13.91 | 17.13 | 21 | 4 | – |
+| Low (moon, 1 ray) | 15.06 / 17.19 | 17.20 | 43 | 7 | 0.97 / 1.80 |
+| moon alone, 2 rays (the old Medium) | 15.41 / 18.30 | 24.96 | 122 | 3 | 1.84 / 3.61 |
+| the same again | 15.97 / 19.24 | 25.21 | 354 | 6 | 2.42 / 4.89 |
+| moon 2 rays + occlusion + local lights | 16.36 / 19.14 | 25.18 | 314 | 5 | 2.45 / 4.21 |
+| the same again | 16.75 / 19.06 | 25.20 | 350 | 5 | 2.67 / 4.27 |
+| Medium (moon 1 ray + occlusion + local lights) | 16.61 / 18.65 | 25.15 | 234 | 3 | 2.28 / 3.53 |
+| the same again | 15.64 / 18.47 | 25.09 | 172 | 1 | 1.82 / 3.50 |
+| Medium, 512 kept casters, no 30 s limit | 17.72 / 20.85 | 25.34 | 1075 | 10 | 2.78 / 4.92 |
+| the same again | 17.88 / 20.87 | 25.35 | 1176 | 3 | 2.83 / 5.00 |
+| Medium, 1024 kept casters, no limit | 21.03 / 27.44 | 33.48 | 3836 | 333 | 4.18 / 9.85 |
+
+- **Repeats differ by up to 1 ms of GPU time and 3x in frames over 20 ms** (122 against 354 for
+  the same build): only differences larger than that count.
+- With the moon's second ray dropped (the accumulation makes one ray as steady as two were),
+  ambient occlusion and the local lights' shadows together cost what the second ray did: the new
+  Medium is no slower than the old one.
+- **A larger kept set is not affordable**: 512 casters without the time limit adds about 1.5 ms
+  and five times the frames over 20 ms; 1024 does not hold 60. The cap stays 256 with the 30 s
+  limit.
+- Ray tracing at this resolution leaves the M4 Max about 1 ms under 16.7 ms on this route at
+  Medium (frame p99 25 ms: one missed flip in a hundred frames), against 17.2 ms at Low and off.
+
+**Quality levels since this session** (`QualityFor`): Low = the moon's shadows alone, half
+resolution; Medium = moon + ambient occlusion + local-light shadows at half resolution; High =
+the same at full resolution. One moon ray at every level. `BB_RT_AO` / `BB_RT_LIGHTS` = 0 or 1
+override the level.
+

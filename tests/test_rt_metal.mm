@@ -974,14 +974,18 @@ void TestAccumulate(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary>
 
 void TestQuality() {
     const auto low = Vulkan::QualityFor(BbSettings::RtLow);
-    CHECK(low.scale == 2 && low.rays == 1 && low.budget_ms == 0.75f, "low %u %u %g", low.scale,
-          low.rays, double(low.budget_ms));
+    CHECK(low.scale == 2 && low.rays == 1 && low.budget_ms == 0.75f && !low.ao && !low.lights,
+          "low %u %u %g ao %d lights %d", low.scale, low.rays, double(low.budget_ms), low.ao,
+          low.lights);
     const auto medium = Vulkan::QualityFor(BbSettings::RtMedium);
-    CHECK(medium.scale == 2 && medium.rays == 2 && medium.budget_ms == 1.0f, "medium %u %u %g",
-          medium.scale, medium.rays, double(medium.budget_ms));
+    CHECK(medium.scale == 2 && medium.rays == 1 && medium.budget_ms == 1.0f && medium.ao &&
+              medium.lights,
+          "medium %u %u %g ao %d lights %d", medium.scale, medium.rays, double(medium.budget_ms),
+          medium.ao, medium.lights);
     const auto high = Vulkan::QualityFor(BbSettings::RtHigh);
-    CHECK(high.scale == 1 && high.rays == 2 && high.budget_ms == 1.5f, "high %u %u %g", high.scale,
-          high.rays, double(high.budget_ms));
+    CHECK(high.scale == 1 && high.rays == 1 && high.budget_ms == 1.5f && high.ao && high.lights,
+          "high %u %u %g ao %d lights %d", high.scale, high.rays, double(high.budget_ms), high.ao,
+          high.lights);
     // Out of range (a hand-edited value never gets here, but the table must not read past it).
     CHECK(Vulkan::QualityFor(7).scale == medium.scale && Vulkan::QualityFor(-3).rays == medium.rays,
           "out-of-range quality is medium");

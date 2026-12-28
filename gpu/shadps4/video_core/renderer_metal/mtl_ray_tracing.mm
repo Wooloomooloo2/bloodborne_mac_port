@@ -289,6 +289,7 @@ struct RayTracing::Impl {
     // Ambient occlusion (BB_RT_AO=0: off; BB_RT_AO_RADIUS, _RAYS, _POWER, _STRENGTH, _HISTORY):
     // traced at the game's occlusion composite draw into its SSAO texture's red channel.
     bool ao = true, ao_done = false, ao_logged = false, ao_warned = false;
+    int env_ao = -1, env_lights = -1; ///< BB_RT_AO / BB_RT_LIGHTS = 0 or 1: over the quality's
     bool ao_replace = false; ///< BB_RT_AO_REPLACE=1: in place of the game's SSAO, not times it
     float ao_radius = 1.5f, ao_power = 1.0f, ao_strength = 0.8f, ao_max_history = 12.0f;
     u32 ao_rays = 1;
@@ -744,11 +745,14 @@ struct RayTracing::Impl {
         scale_shadow = env_scale ? env_scale : q.scale;
         rays = env_rays ? env_rays : q.rays;
         budget_ms = env_budget >= 0.0f ? env_budget : q.budget_ms;
+        ao = env_ao < 0 ? q.ao : env_ao != 0;
+        lights_on = env_lights < 0 ? q.lights : env_lights != 0;
         if (level != quality) {
             quality = level;
-            std::printf("Ray tracing: quality %s (shadow trace 1/%u resolution, %u rays, build "
-                        "budget %.2f ms%s)\n",
-                        QualityNames[level], scale_shadow, rays, budget_ms,
+            std::printf("Ray tracing: quality %s (traces at 1/%u resolution, %u moon ray(s), "
+                        "ambient occlusion %s, local-light shadows %s, build budget %.2f ms%s)\n",
+                        QualityNames[level], scale_shadow, rays, ao ? "on" : "off",
+                        lights_on ? "on" : "off", budget_ms,
                         env_scale || env_rays || env_budget >= 0.0f
                             ? "; BB_RT_SHADOW_SCALE/_RAYS/BB_RT_BUDGET_MS override the table"
                             : "");
@@ -1109,13 +1113,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
     s.accumulate = !EnvOff("BB_RT_ACCUMULATE");
     s.max_history = std::clamp(EnvFloat("BB_RT_HISTORY", 8.0f), 1.0f, 64.0f);
-    s.lights_on = !EnvOff("BB_RT_LIGHTS");
+    s.env_lights = Env("BB_RT_LIGHTS") ? (EnvOff("BB_RT_LIGHTS") ? 0 : 1) : -1;
     s.lights_replace = EnvOn("BB_RT_LIGHTS_REPLACE");
     s.lights_inner = std::clamp(EnvFloat("BB_RT_LIGHTS_INNER", 0.35f), 0.0f, 10.0f);
     s.lights_size = std::clamp(EnvFloat("BB_RT_LIGHTS_SIZE", 0.06f), 0.0f, 2.0f);
     s.lights_strength = std::clamp(EnvFloat("BB_RT_LIGHTS_STRENGTH", 1.0f), 0.0f, 1.0f);
     s.lights_max_history = std::clamp(EnvFloat("BB_RT_LIGHTS_HISTORY", 8.0f), 1.0f, 64.0f);
-    s.ao = !EnvOff("BB_RT_AO");
+    s.env_ao = Env("BB_RT_AO") ? (EnvOff("BB_RT_AO") ? 0 : 1) : -1;
     s.ao_replace = EnvOn("BB_RT_AO_REPLACE");
     s.ao_radius = std::clamp(EnvFloat("BB_RT_AO_RADIUS", 1.5f), 0.05f, 50.0f);
     s.ao_rays = std::clamp(EnvU32("BB_RT_AO_RAYS", 1), 1u, 8u);

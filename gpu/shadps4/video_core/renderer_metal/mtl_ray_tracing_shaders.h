@@ -17,22 +17,27 @@
 
 namespace Vulkan {
 
-/// What a ray_tracing_quality level costs: the moon-shadow trace at 1/scale resolution, rays per
-/// pixel over the moon's disc, and the per-frame GPU time budget for BLAS builds and refits.
+/// What a ray_tracing_quality level is: the traces at 1/scale resolution, rays per pixel over
+/// the moon's disc (one is enough since the trace accumulates over frames), the per-frame GPU
+/// time budget for BLAS builds and refits, and whether ambient occlusion and the local lights'
+/// shadows are traced as well as the moon's.
 struct RtQuality {
     u32 scale;
     u32 rays;
     float budget_ms;
+    bool ao;
+    bool lights;
 };
 /// bbport.ini ray_tracing_quality (BbSettings::RtLow/RtMedium/RtHigh); other values: medium.
+/// Low: the moon's shadows alone. Medium: all three at half resolution. High: at full.
 inline constexpr RtQuality QualityFor(int rt_quality) noexcept {
     switch (rt_quality) {
     case BbSettings::RtLow:
-        return {2, 1, 0.75f};
+        return {2, 1, 0.75f, false, false};
     case BbSettings::RtHigh:
-        return {1, 2, 1.5f};
+        return {1, 1, 1.5f, true, true};
     default:
-        return {2, 2, 1.0f};
+        return {2, 1, 1.0f, true, true};
     }
 }
 
