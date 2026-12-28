@@ -606,18 +606,16 @@ Each item: what was done for now, what the refinement is, and where it lives.
   ("recommended"); whether Medium holds 60 there is unknown. Needs a tester: the 0.8 betas ask
   for M3 Pro (and base M3/M4) reports from the launcher's benchmark with RT off and on. If the
   M3 Pro misses, auto there should start at Low or off.
-- **Ray tracing: ambient occlusion and local-light shadows have no setting of their own
-  (2026-12-28).** They come with quality Medium and High (`BB_RT_AO`, `BB_RT_LIGHTS` = 0 or 1
-  override). Wanted: switches in bbport.ini, the launcher and the overlay, the occlusion's
-  strength as a slider, and the launcher's quality hint saying what each level traces; the scene
-  depth passed from the rasterizer instead of kept from the frame before.
+- **Ray tracing: ambient occlusion and local-light shadows, what is left (2026-12-28).** The
+  switches and the strength are in bbport.ini, the launcher and the overlay now. Left: the scene
+  depth passed from the rasterizer instead of kept from the frame before; the launcher reads
+  `ray_tracing*=1/0` as auto where the game reads on/off (hand-edited inis only).
 - **Ray tracing: reflections and bounce light are experiments (2026-12-28).** `BB_RT_REFLECT`
   and `BB_RT_GI`, off, in no quality level (FINDINGS "the game's own reflections..."). To make
   reflections worth it: albedo and the lamps' light at the hit (a per-instance material in the
   TLAS, the light list from the local-light draws) and casters that were never on screen. For
   bounce light the same hit shading would also fix thin objects taking their front's colour.
-  If neither is taken up, remove both paths (`rt_lit`, `rt_bounce*`, `rt_reflect`, `rt_gi`,
-  the combine and ambient hooks) rather than carry them. Open question found on the way: the
+  Owner, 2026-12-28: keep both as experiments (off, environment variables only), do not remove. Open question found on the way: the
   ambient draw's normal slot holds a 1x1 texture (the game's intent, or a wrong binding?).
 - **Ray tracing: local-light shadows, known limits (2026-12-28).** One visibility for all of a
   pixel's local lights (two overlapping lights with one blocked mix slightly wrong); the 40

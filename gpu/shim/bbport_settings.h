@@ -110,8 +110,14 @@ struct Values {
     /// the quality, the state the renderer obeys this frame (resolved at device creation, flipped
     /// by F10/the overlay) and the chip's support level (RtSupport, set once by the renderer).
     /// rt_live and rt_support are runtime state, never written to the ini.
+    /// rt_ao and rt_lights (ini ray_tracing_ao, ray_tracing_lights = auto|on|off): ambient
+    /// occlusion and the lamps' shadows, auto = what the quality level traces
+    /// (ResolveRtEffect); rt_ao_strength (ini ray_tracing_ao_strength, 0-1). All live.
     std::atomic<int> ray_tracing{RtAuto};
-    std::atomic<int> rt_quality{RtMedium};
+    std::atomic<int> rt_quality{RtDefaultQuality};
+    std::atomic<int> rt_ao{RtAuto};
+    std::atomic<int> rt_lights{RtAuto};
+    std::atomic<float> rt_ao_strength{RtDefaultAoStrength};
     std::atomic<bool> rt_live{false};
     std::atomic<int> rt_support{int(RtSupport::Unsupported)};
     /// Launcher options, read from the same ini and changed by native Mac Settings. The

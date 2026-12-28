@@ -28,16 +28,19 @@ struct RtQuality {
     bool ao;
     bool lights;
 };
-/// bbport.ini ray_tracing_quality (BbSettings::RtLow/RtMedium/RtHigh); other values: medium.
-/// Low: the moon's shadows alone. Medium: all three at half resolution. High: at full.
+/// bbport.ini ray_tracing_quality (BbSettings::RtLow/RtMedium/RtHigh); other values: low, the
+/// default. Low: the moon's shadows alone. Medium: all three at half resolution. High: at full.
+/// ao and lights are the level's own choice (BbSettings::RtLevelHasExtras): the player's
+/// ray_tracing_ao / ray_tracing_lights go over them (BbSettings::ResolveRtEffect).
 inline constexpr RtQuality QualityFor(int rt_quality) noexcept {
+    const bool extras = BbSettings::RtLevelHasExtras(rt_quality);
     switch (rt_quality) {
-    case BbSettings::RtLow:
-        return {2, 1, 0.75f, false, false};
+    case BbSettings::RtMedium:
+        return {2, 1, 1.0f, extras, extras};
     case BbSettings::RtHigh:
-        return {1, 1, 1.5f, true, true};
+        return {1, 1, 1.5f, extras, extras};
     default:
-        return {2, 1, 1.0f, true, true};
+        return {2, 1, 0.75f, extras, extras};
     }
 }
 

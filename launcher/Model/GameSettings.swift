@@ -96,11 +96,21 @@ enum RayTracing: String, CaseIterable, Identifiable {
     }
 }
 
-/// bbport.ini ray_tracing_quality (the overlay saves it too).
+/// bbport.ini ray_tracing_quality (the overlay saves it too). Low, the default, traces the moon's
+/// shadows; Medium and High also ambient occlusion and the lamps' shadows
+/// (gpu/shim/bbport_rt_support.h RtLevelHasExtras).
 enum RayTracingQuality: String, CaseIterable, Identifiable {
     case low, medium, high
     var id: String { rawValue }
     var label: String { rawValue.capitalized }
+    var hasExtras: Bool { self != .low }
+    var hint: String {
+        switch self {
+        case .low: "The moon's shadows, traced at half resolution."
+        case .medium: "Adds ambient occlusion and lamp shadows, at half resolution."
+        case .high: "All three at full resolution: for a Mac with GPU time to spare."
+        }
+    }
 }
 
 struct Effect: Identifiable {
@@ -175,7 +185,31 @@ struct GameSettings: Equatable {
     var liveResolution = LiveResolution.off
     var metalfxWhiteSceneFix = false
     var rayTracing = RayTracing.auto
-    var rayTracingQuality = RayTracingQuality.medium
+    var rayTracingQuality = RayTracingQuality.low
+    /// bbport.ini ray_tracing_ao and ray_tracing_lights: auto follows the quality level, on and
+    /// off are the player's own choice (bbport_rt_support.h ResolveRtEffect);
+    /// ray_tracing_ao_strength 0-1. The in-game menu's Ray tracing card too.
+    var rayTracingAO = RayTracing.auto
+    var rayTracingLights = RayTracing.auto
+    var rayTracingAOStrength = 0.8
+    /// What runs at the chosen level.
+    var ambientOcclusionOn: Bool {
+        get { rayTracingAO == .on || (rayTracingAO == .auto && rayTracingQuality.hasExtras) }
+        set { rayTracingAO = newValue ? .on : .off }
+    }
+    var lampShadowsOn: Bool {
+        get { rayTracingLights == .on || (rayTracingLights == .auto && rayTracingQuality.hasExtras) }
+        set { rayTracingLights = newValue ? .on : .off }
+    }
+    /// A level is a preset: picking one sets the two effects back to what it traces by itself.
+    var rayTracingPreset: RayTracingQuality {
+        get { rayTracingQuality }
+        set {
+            rayTracingQuality = newValue
+            rayTracingAO = .auto
+            rayTracingLights = .auto
+        }
+    }
     /// bbport.ini texture_compression, read by run.sh at start (scripts/launch_settings.sh:
     /// 0 = BB_LAZY_TEXTURE_USAGE=0).
     var textureCompression = true
@@ -231,6 +265,9 @@ struct GameSettings: Equatable {
         metalfxWhiteSceneFix = ini["metalfx_white_scene_fix"] == "1"
         if let v = ini["ray_tracing"], let m = RayTracing(rawValue: v) { rayTracing = m }
         if let v = ini["ray_tracing_quality"], let q = RayTracingQuality(rawValue: v) { rayTracingQuality = q }
+        if let v = ini["ray_tracing_ao"], let m = RayTracing(rawValue: v) { rayTracingAO = m }
+        if let v = ini["ray_tracing_lights"], let m = RayTracing(rawValue: v) { rayTracingLights = m }
+        if let v = number("ray_tracing_ao_strength", 0...1) { rayTracingAOStrength = v }
         if let v = flag("texture_compression") { textureCompression = v }
         cheats = Cheats.parse(ini["cheats"])
     }
@@ -275,6 +312,9 @@ struct GameSettings: Equatable {
         ini["texture_compression"] = textureCompression ? "1" : "0"
         ini["ray_tracing"] = rayTracing.rawValue
         ini["ray_tracing_quality"] = rayTracingQuality.rawValue
+        ini["ray_tracing_ao"] = rayTracingAO.rawValue
+        ini["ray_tracing_lights"] = rayTracingLights.rawValue
+        ini["ray_tracing_ao_strength"] = String(format: "%.2f", rayTracingAOStrength)
         ini["cheats"] = Cheats.format(cheats)
     }
 

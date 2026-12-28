@@ -44,7 +44,7 @@ menu, 0.5.14 fixes the freeze after 1.5 to 2 hours of play, 0.5.15 makes control
 remappable, 0.5.16 adds save backups, the online play beta and MetalFX Spatial, and 0.5.17
 opens Personal Effects from any controller and gives the game window the focus at launch.
 
-### Coming in 0.8: ray-traced moon shadows
+### Coming in 0.8: ray-traced shadows and ambient occlusion
 
 - **Ray-traced moonlight shadows** replace the game's cascaded shadow maps in the native Metal
   renderer: contact shadows under props and characters, soft edges that widen with distance, and
@@ -54,6 +54,10 @@ opens Personal Effects from any controller and gives the game window the focus a
   still reach the view (the 256 casters whose shadows cover the most of the screen), so shadows
   don't pop when the camera turns. Foliage and other alpha-tested objects keep the game's own shadow
   for now (no solid "card" shadows).
+- **Ambient occlusion and lamp shadows** (quality Medium and High, or their own switches):
+  ray-traced occlusion darkens corners and contact points on top of the game's own, and the
+  game's lamps, torches and fires cast shadows, which they never did. All three effects
+  accumulate over frames, so they stay steady in motion.
 - **Which Macs:** it needs hardware ray tracing, so an **M3 or newer**. It starts **on by default
   on M3 Pro/Max/Ultra and newer Pro/Max/Ultra chips** (the launcher's *Auto*), is offered but off
   on the base M3 and M4, and is greyed out on M1 and M2. Only the M4 Max has been measured so far:
@@ -61,9 +65,14 @@ opens Personal Effects from any controller and gives the game window the focus a
   welcome.
 - **Compare it live:** press **F10** in the game (fn+F10 on most Mac keyboards) or use the switch
   in the `⌘,` overlay; a note in the corner says which is on. The live switch is not saved.
-- **Launcher:** **General** page, *Ray tracing* section: Auto / On / Off and *Quality* (Low, Medium, High;
-  saved in `bbport.ini` as `ray_tracing` and `ray_tracing_quality`).
-- **What it costs** (M4 Max, 1440p MetalFX Quality, three alternating runs each): on the
+- **Settings** (launcher **General** page, *Ray tracing* section, and the `⌘,` overlay): Auto /
+  On / Off; *Quality*: **Low** (the default) traces the moon's shadows, **Medium** adds ambient
+  occlusion and lamp shadows, **High** traces all three at full resolution; switches for
+  *Ambient occlusion* and *Lamp shadows* at any level, and the occlusion's strength. Saved in
+  `bbport.ini` as `ray_tracing`, `ray_tracing_quality`, `ray_tracing_ao`, `ray_tracing_lights`
+  and `ray_tracing_ao_strength`.
+- **What it costs** (M4 Max, 1440p MetalFX Quality, three alternating runs each; measured when
+  Medium still traced the moon's shadows alone, to be measured again before the release): on the
   benchmark route at 60 FPS, Medium keeps 60 FPS (frame p99 16.8 ms, as without it) but has about
   10 more hitches over 30 ms per two-minute run than without (17 against 6), where the game's
   draw recording is already near its budget; Low about 7 more. High traces at full resolution

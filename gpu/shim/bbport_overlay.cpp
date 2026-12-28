@@ -647,8 +647,20 @@ enum Tab : int { TabDisplay = 0, TabGraphics, TabAdvanced, TabCount };
 int current_tab = TabDisplay;
 std::atomic<bool> gamepad_in_use{false}; // last menu input came from a pad: show L1/R1 hints
 
-/// Ray-traced moon shadows: the live switch (also F10; not saved, the launcher's ray_tracing
-/// is the start state), the quality (saved) and the GPU cost while on.
+/// Ambient occlusion or lamp shadows: shows what runs (the player's own choice, else the
+/// quality level's) and stores a click as that choice (saved).
+void RtEffectToggle(const char* label, std::atomic<int>& choice, int level) {
+    bool on = BbSettings::ResolveRtEffect(choice.load(), level);
+    if (ToggleRow(label, &on)) {
+        Store(choice, int(on ? BbSettings::RtOn : BbSettings::RtOff), true);
+        if (menu_trace) {
+            std::printf("menu: ray tracing '%s' -> %d\n", label, int(on));
+        }
+    }
+}
+
+/// Ray tracing: the live switch (also F10; not saved, the launcher's ray_tracing is the start
+/// state), the quality, ambient occlusion and lamp shadows (saved) and the GPU cost while on.
 void RayTracingCard() {
     auto& s = BbSettings::Get();
     BeginCard("Ray tracing");
@@ -671,11 +683,31 @@ void RayTracingCard() {
                   "game's shadow map. F10 flips it too. Not saved: the launcher's setting is "
                   "the start state.");
         static const char* qualities[] = {"Low", "Medium", "High"};
+        static const char* quality_tips[] = {
+            "The moon's shadows, traced at half resolution",
+            "Adds ambient occlusion and lamp shadows, at half resolution",
+            "All three at full resolution: for a Mac with GPU time to spare"};
         if (const int picked = Segmented("rtquality", qualities, 3,
-                                         std::clamp(s.rt_quality.load(), 0, 2));
+                                         std::clamp(s.rt_quality.load(), 0, 2), nullptr,
+                                         quality_tips);
             picked >= 0) {
+            // A level is a preset: the two effects go back to what it traces by itself.
             Store(s.rt_quality, picked, true);
+            s.rt_ao = BbSettings::RtAuto;
+            s.rt_lights = BbSettings::RtAuto;
         }
+        const int level = std::clamp(s.rt_quality.load(), 0, 2);
+        ImGui::BeginDisabled(!on);
+        RtEffectToggle("Ambient occlusion", s.rt_ao, level);
+        RtEffectToggle("Lamp shadows", s.rt_lights, level);
+        if (BbSettings::ResolveRtEffect(s.rt_ao.load(), level)) {
+            SliderRow("Occlusion strength", s.rt_ao_strength, 0.0f, 1.0f,
+                      "How dark corners and contact points get. 0 leaves the game's own "
+                      "occlusion alone.");
+        }
+        ImGui::EndDisabled();
+        HintBelow("Low traces the moon's shadows; Medium and High add ambient occlusion and "
+                  "shadows from lamps, torches and fires. Picking a level resets both switches.");
         if (on) {
             char line[48];
             BbSettings::RtCostLine(line, sizeof(line), Vulkan::RayTracing::LastCostMs());

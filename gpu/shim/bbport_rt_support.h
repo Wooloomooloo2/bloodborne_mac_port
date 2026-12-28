@@ -13,8 +13,12 @@ namespace BbSettings {
 
 /// bbport.ini ray_tracing (Values::ray_tracing).
 enum RtMode : int { RtAuto = -1, RtOff = 0, RtOn = 1 };
-/// bbport.ini ray_tracing_quality (Values::rt_quality).
+/// bbport.ini ray_tracing_quality (Values::rt_quality). Low is the default (owner, 2026-12-27)
+/// and what a missing or unknown value means.
 enum RtQuality : int { RtLow = 0, RtMedium = 1, RtHigh = 2 };
+inline constexpr int RtDefaultQuality = RtLow;
+/// The ambient occlusion's default strength (ray_tracing_ao_strength, 0-1).
+inline constexpr float RtDefaultAoStrength = 0.8f;
 
 enum class RtSupport { Unsupported, Offered, Recommended };
 
@@ -49,6 +53,18 @@ inline bool ResolveRtStart(int ray_tracing, RtSupport support) noexcept {
     if (support == RtSupport::Unsupported || ray_tracing == RtOff) return false;
     if (ray_tracing == RtOn) return true;
     return support == RtSupport::Recommended;
+}
+
+/// Whether a quality level traces ambient occlusion and the lamps' shadows by itself: Low is
+/// the moon's shadows alone, Medium and High trace all three.
+inline constexpr bool RtLevelHasExtras(int quality) noexcept {
+    return quality == RtMedium || quality == RtHigh;
+}
+/// bbport.ini ray_tracing_ao and ray_tracing_lights (auto|on|off, an RtMode): auto follows the
+/// quality level, on and off are the player's own choice at any level. Picking a level in the
+/// launcher or the overlay sets both back to auto, so a level is always what its hint says.
+inline constexpr bool ResolveRtEffect(int choice, int quality) noexcept {
+    return choice == RtOn || (choice != RtOff && RtLevelHasExtras(quality));
 }
 
 /// The overlay's "Ray-traced moon shadows" row: whether the switch works, else why not.

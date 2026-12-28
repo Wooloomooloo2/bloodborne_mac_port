@@ -213,10 +213,15 @@ struct LauncherView: View {
                         Text("On").tag(RayTracing.on)
                         Text("Off").tag(RayTracing.off)
                     }
-                    Picker("Quality", selection: $model.settings.rayTracingQuality) {
+                    Picker("Quality", selection: $model.settings.rayTracingPreset) {
                         ForEach(RayTracingQuality.allCases) { Text($0.label).tag($0) }
                     }
-                    Text(rtSupport == .unsupported ? "Needs an M3 or newer Mac." : "Ray-traced moon shadows. Press F10 in the game to compare.")
+                    Toggle("Ambient occlusion", isOn: $model.settings.ambientOcclusionOn)
+                    Toggle("Lamp shadows", isOn: $model.settings.lampShadowsOn)
+                    if model.settings.ambientOcclusionOn {
+                        Slider(value: $model.settings.rayTracingAOStrength, in: 0...1) { Text("Occlusion strength") }
+                    }
+                    Text(rtSupport == .unsupported ? "Needs an M3 or newer Mac." : "\(model.settings.rayTracingQuality.hint) Picking a quality resets the two switches. Press F10 in the game to compare.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

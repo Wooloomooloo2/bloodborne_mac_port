@@ -87,9 +87,16 @@ It is the only ray-traced effect.
   - Defaults: `DefaultKeepRadius` 200, `DefaultKeepMax` 256.
   - Environment overrides: `BB_RT_KEEP_RADIUS`, `BB_RT_KEEP_MAX`, `BB_RT_KEEP_FRAMES`.
 - **Settings:**
-  - bbport.ini `ray_tracing=auto|on|off` and `ray_tracing_quality=low|medium|high`; the environment variable `BB_RT`.
+  - bbport.ini `ray_tracing=auto|on|off` and `ray_tracing_quality=low|medium|high` (default and
+    unknown values: low); the environment variable `BB_RT`.
+  - bbport.ini `ray_tracing_ao` and `ray_tracing_lights` = `auto|on|off` (ambient occlusion, the
+    lamps' shadows): auto follows the level (`BbSettings::ResolveRtEffect`), on/off hold at any
+    level; `ray_tracing_ao_strength` 0-1 (0.80). All live. Picking a level in the launcher or the
+    overlay sets both switches back to auto, so a level is always what its hint says.
+    `BB_RT_AO`, `BB_RT_LIGHTS`, `BB_RT_AO_STRENGTH` go over the settings.
   - Auto turns it on only on Pro/Max/Ultra chips; base M3/M4 are offered it but start off, and M1/M2 have it greyed out.
-  - F10 and the ⌘, overlay toggle it live. The on/off state is not saved; the quality is.
+  - F10 and the ⌘, overlay toggle it live. The on/off state is not saved; the quality, the two
+    switches and the strength are (overlay Ray tracing card, launcher Ray tracing section).
   - The launcher has a Ray tracing section under Effects.
 - **Quality table (scale, rays, budget ms, occlusion, local lights):** low {2,1,0.75,off,off}, medium {2,1,1.0,on,on}, high {1,1,1.5,on,on}.
 - **Code:**
@@ -141,10 +148,11 @@ trade-off curve is in FINDINGS (512 → 108 / 384 omitted but 84 frames over 30 
 
 - **All objects cast shadows** (the full caster set, not only the game's). This is already the case
   for drawn and kept casters. Alpha-tested casters still use the game's shadow until 0.8.1.
-- **Default quality Low.** Not done yet: the code and launcher default is still Medium. Change it
-  after the owner's current play test. That touches the C++ default in `bbport_settings.cpp`
-  and/or `bbport_rt_support.h`, `launcher/Model/GameSettings.swift` and the tests in
-  `launcher/Tests/main.swift`, which expect "medium".
+- **Default quality Low.** Done 2026-12-28 (`BbSettings::RtDefaultQuality`, the launcher's
+  `GameSettings`, the tests). An ini that already says `ray_tracing_quality=medium` keeps it: the
+  launcher wrote the key on every save, so the owner's own ini still says medium.
+- **Reflections and bounce light stay as experiments** (owner, 2026-12-28): off, environment
+  variables only, not removed.
 - **0.8 ships as a full release** once it's good enough. Still ask before tagging, and release with
   `-R Wooloomooloo2/bloodborne_mac_port`.
 - **0.8.1 = ray-traced ambient occlusion + leaf and grass shadows** (alpha test at the hit UV); see
@@ -156,8 +164,8 @@ trade-off curve is in FINDINGS (512 → 108 / 384 omitted but 84 frames over 30 
 1. **Owner play test** of the current build (c6982e3) at the owner's spot and after loading
    screens. If pops remain, the next options are a near-plane clip for ScreenCoverage (better
    ranking among the ties; backlog) or a cap of 512 (costs stutter).
-2. **Default quality Low** (above), then `bash build_macos.sh --test` and
-   `scripts/macos/build_launcher.sh --test`.
+2. ~~Default quality Low~~ and the settings for ambient occlusion and lamp shadows: done
+   2026-12-28.
 3. **Re-run the Task 8 performance sign-off** with the real trace: alternating RT off/on route
    runs at Low and Medium, plus the throughput stand. Update README "Coming in 0.8", FINDINGS and
    the launcher's High hint (minor deferred: High is not for 60 FPS traversal).

@@ -69,6 +69,17 @@ int main() {
     assert(ResolveRtStart(RtOn, RtSupport::Recommended));
     assert(!ResolveRtStart(RtOn, RtSupport::Unsupported));
     assert(!ResolveRtStart(RtOff, RtSupport::Recommended));
+    // The effects: auto follows the level (Low: the moon alone), on and off hold at any level;
+    // a value outside the three reads as auto.
+    static_assert(RtDefaultQuality == RtLow);
+    static_assert(!RtLevelHasExtras(RtLow) && RtLevelHasExtras(RtMedium) &&
+                  RtLevelHasExtras(RtHigh) && !RtLevelHasExtras(7) && !RtLevelHasExtras(-3));
+    for (int level : {RtLow, RtMedium, RtHigh}) {
+        assert(ResolveRtEffect(RtAuto, level) == (level != RtLow));
+        assert(ResolveRtEffect(RtOn, level));
+        assert(!ResolveRtEffect(RtOff, level));
+        assert(ResolveRtEffect(5, level) == (level != RtLow));
+    }
 
     char config[] = "/tmp/bbport-rt-settings-XXXXXX";
     int fd = mkstemp(config);
@@ -81,11 +92,17 @@ int main() {
     auto load = [&](const char* text) {
         Write(config, text);
         v.ray_tracing = RtAuto;
-        v.rt_quality = RtMedium;
+        v.rt_quality = RtDefaultQuality;
+        v.rt_ao = RtAuto;
+        v.rt_lights = RtAuto;
+        v.rt_ao_strength = RtDefaultAoStrength;
         Load();
     };
+    // A fresh Values: Low, both effects following it.
+    assert(v.rt_quality == RtLow && v.rt_ao == RtAuto && v.rt_lights == RtAuto &&
+           v.rt_ao_strength == 0.8f);
     load("");
-    assert(v.ray_tracing == RtAuto && v.rt_quality == RtMedium);
+    assert(v.ray_tracing == RtAuto && v.rt_quality == RtLow);
     load("ray_tracing=on\n");
     assert(v.ray_tracing == RtOn);
     load("ray_tracing=off\n");
@@ -98,8 +115,16 @@ int main() {
     assert(v.rt_quality == RtHigh);
     load("ray_tracing_quality=low\n");
     assert(v.rt_quality == RtLow);
-    load("ray_tracing_quality=ultra\n");
+    load("ray_tracing_quality=medium\n");
     assert(v.rt_quality == RtMedium);
+    load("ray_tracing_quality=ultra\n");
+    assert(v.rt_quality == RtLow);
+    load("ray_tracing_ao=on\nray_tracing_lights=off\nray_tracing_ao_strength=0.35\n");
+    assert(v.rt_ao == RtOn && v.rt_lights == RtOff && v.rt_ao_strength == 0.35f);
+    load("ray_tracing_ao=0\nray_tracing_lights=1\nray_tracing_ao_strength=7\n");
+    assert(v.rt_ao == RtOff && v.rt_lights == RtOn && v.rt_ao_strength == 1.0f);
+    load("ray_tracing_ao=maybe\nray_tracing_lights=auto\nray_tracing_ao_strength=-2\n");
+    assert(v.rt_ao == RtAuto && v.rt_lights == RtAuto && v.rt_ao_strength == 0.0f);
 
     // Round trip.
     load("ray_tracing=on\nray_tracing_quality=low\n");
@@ -108,11 +133,23 @@ int main() {
     assert(Count(out, "ray_tracing=on") == 1 && Count(out, "ray_tracing_quality=low") == 1);
     load(out.c_str());
     assert(v.ray_tracing == RtOn && v.rt_quality == RtLow);
+    load("ray_tracing_quality=high\nray_tracing_ao=off\nray_tracing_lights=on\n"
+         "ray_tracing_ao_strength=0.50\n");
+    Save();
+    out = Read(config);
+    assert(Count(out, "ray_tracing_quality=high") == 1 && Count(out, "ray_tracing_ao=off") == 1 &&
+           Count(out, "ray_tracing_lights=on") == 1 &&
+           Count(out, "ray_tracing_ao_strength=0.50") == 1);
+    load(out.c_str());
+    assert(v.rt_quality == RtHigh && v.rt_ao == RtOff && v.rt_lights == RtOn &&
+           v.rt_ao_strength == 0.5f);
     // A file without the keys gains the defaults.
     load("upscaler=off\n");
     Save();
     out = Read(config);
-    assert(Count(out, "ray_tracing=auto") == 1 && Count(out, "ray_tracing_quality=medium") == 1);
+    assert(Count(out, "ray_tracing=auto") == 1 && Count(out, "ray_tracing_quality=low") == 1 &&
+           Count(out, "ray_tracing_ao=auto") == 1 && Count(out, "ray_tracing_lights=auto") == 1 &&
+           Count(out, "ray_tracing_ao_strength=0.80") == 1);
 
     // Environment.
     setenv("BB_RT", "1", 1);

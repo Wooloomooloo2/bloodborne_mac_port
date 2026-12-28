@@ -1271,18 +1271,39 @@ do {
     }
     check(RtSupport.recommended.autoStartsOn && !RtSupport.offered.autoStartsOn && !RtSupport.unsupported.autoStartsOn, "rt auto starts on only when recommended")
     let d = GameSettings(ini: IniFile(text: ""))
-    check(d.rayTracing == .auto && d.rayTracingQuality == .medium, "rt defaults")
+    check(d.rayTracing == .auto && d.rayTracingQuality == .low, "rt defaults")
+    check(d.rayTracingAO == .auto && d.rayTracingLights == .auto && d.rayTracingAOStrength == 0.8, "rt effect defaults")
+    check(!d.ambientOcclusionOn && !d.lampShadowsOn, "low traces the moon alone")
     let r = GameSettings(ini: IniFile(text: "ray_tracing=on\nray_tracing_quality=high\n"))
     check(r.rayTracing == .on && r.rayTracingQuality == .high, "rt read")
     check(GameSettings(ini: IniFile(text: "ray_tracing=off\nray_tracing_quality=low\n")).rayTracing == .off, "rt read off")
     let b = GameSettings(ini: IniFile(text: "ray_tracing=maybe\nray_tracing_quality=ultra\n"))
-    check(b.rayTracing == .auto && b.rayTracingQuality == .medium, "rt unknown -> auto/medium")
+    check(b.rayTracing == .auto && b.rayTracingQuality == .low, "rt unknown -> auto/low")
+    // The two effects: auto follows the level, a switch is the player's own choice, picking a
+    // level resets both (the same rule as bbport_rt_support.h ResolveRtEffect and the overlay).
+    var e = GameSettings(ini: IniFile(text: "ray_tracing_quality=medium\n"))
+    check(e.ambientOcclusionOn && e.lampShadowsOn, "medium traces all three")
+    e.ambientOcclusionOn = false
+    check(e.rayTracingAO == .off && !e.ambientOcclusionOn && e.lampShadowsOn && e.rayTracingLights == .auto, "a switch off is kept")
+    e.rayTracingPreset = .high
+    check(e.rayTracingQuality == .high && e.rayTracingAO == .auto && e.ambientOcclusionOn, "picking a level resets the switches")
+    e.rayTracingPreset = .low
+    e.lampShadowsOn = true
+    check(e.rayTracingLights == .on && e.lampShadowsOn && !e.ambientOcclusionOn, "a switch on at low")
+    e.rayTracingAOStrength = 0.35
+    var ef = IniFile(text: "")
+    e.apply(to: &ef)
+    check(ef["ray_tracing_ao"] == "auto" && ef["ray_tracing_lights"] == "on" && ef["ray_tracing_ao_strength"] == "0.35", "rt effects written")
+    let er = GameSettings(ini: ef)
+    check(er == e, "rt effects round trip")
+    let eb = GameSettings(ini: IniFile(text: "ray_tracing_ao=yes\nray_tracing_lights=2\nray_tracing_ao_strength=3\n"))
+    check(eb.rayTracingAO == .auto && eb.rayTracingLights == .auto && eb.rayTracingAOStrength == 0.8, "rt effects unknown -> defaults")
     var before = IniFile(text: "# h\nupscaler=fsr3\n")
     let plain = GameSettings(ini: before)
     plain.apply(to: &before)
     var again = before
     plain.apply(to: &again)
-    check(before["ray_tracing"] == "auto" && before["ray_tracing_quality"] == "medium" && again.text == before.text, "rt keys written")
+    check(before["ray_tracing"] == "auto" && before["ray_tracing_quality"] == "low" && before["ray_tracing_ao"] == "auto" && before["ray_tracing_lights"] == "auto" && before["ray_tracing_ao_strength"] == "0.80" && again.text == before.text, "rt keys written")
     var w = r
     var f = IniFile(text: "")
     w.rayTracing = .off

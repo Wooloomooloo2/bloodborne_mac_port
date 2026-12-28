@@ -1450,8 +1450,14 @@ void TestQuality() {
           "high %u %u %g ao %d lights %d", high.scale, high.rays, double(high.budget_ms), high.ao,
           high.lights);
     // Out of range (a hand-edited value never gets here, but the table must not read past it).
-    CHECK(Vulkan::QualityFor(7).scale == medium.scale && Vulkan::QualityFor(-3).rays == medium.rays,
-          "out-of-range quality is medium");
+    // Low is the default.
+    for (int level : {7, -3}) {
+        const auto q = Vulkan::QualityFor(level);
+        CHECK(q.scale == low.scale && q.rays == low.rays && q.budget_ms == low.budget_ms &&
+                  !q.ao && !q.lights,
+              "out-of-range quality %d is low", level);
+    }
+    CHECK(BbSettings::RtDefaultQuality == BbSettings::RtLow, "the default level is low");
 }
 
 /// The persistent scene (mtl_rt_cache_policy.h): which undrawn entries stay in the TLAS, which
@@ -2445,6 +2451,32 @@ void TestRenderer() {
         frame(true);
         CHECK(rt.GetCounters().traces == after, "occlusion draw, off: traced");
         RayTracing::SetShadows(true);
+        // The player's switch (ray_tracing_ao) over the level: off at Medium leaves the moon's
+        // trace alone, Low by itself too, on at Low traces the occlusion as well. A frame to
+        // settle after each change, then two counted.
+        const auto traces_in_two = [&] {
+            frame(true);
+            const u64 from = rt.GetCounters().traces;
+            frame(true);
+            frame(true);
+            return rt.GetCounters().traces - from;
+        };
+        settings.rt_ao = BbSettings::RtOff;
+        u64 n = traces_in_two();
+        CHECK(n == 2, "medium, occlusion switched off: %llu traces in 2 frames, want 2",
+              (unsigned long long)n);
+        settings.rt_ao = BbSettings::RtAuto;
+        settings.rt_quality = BbSettings::RtLow;
+        n = traces_in_two();
+        CHECK(n == 2, "low: %llu traces in 2 frames, want 2", (unsigned long long)n);
+        settings.rt_ao = BbSettings::RtOn;
+        n = traces_in_two();
+        CHECK(n == 4, "low, occlusion switched on: %llu traces in 2 frames, want 4",
+              (unsigned long long)n);
+        settings.rt_ao = BbSettings::RtAuto;
+        settings.rt_quality = BbSettings::RtMedium;
+        n = traces_in_two();
+        CHECK(n == 4, "medium again: %llu traces in 2 frames, want 4", (unsigned long long)n);
         with_occlusion = false;
         reset_mask();
     }
@@ -2476,6 +2508,29 @@ void TestRenderer() {
               centre[0], corner[0]);
         CHECK(occlusion_changed().second == 0, "local light: %u pixels with other channels changed",
               occlusion_changed().second);
+        // The player's switch (ray_tracing_lights): off at Medium, only the moon is traced; on
+        // at Low, the lamps' shadows too.
+        const auto traces_in_two = [&] {
+            frame(true);
+            const u64 from = rt.GetCounters().traces;
+            frame(true);
+            frame(true);
+            return rt.GetCounters().traces - from;
+        };
+        settings.rt_lights = BbSettings::RtOff;
+        u64 n = traces_in_two();
+        CHECK(n == 2, "medium, lamp shadows switched off: %llu traces in 2 frames, want 2",
+              (unsigned long long)n);
+        settings.rt_lights = BbSettings::RtOn;
+        settings.rt_quality = BbSettings::RtLow;
+        n = traces_in_two();
+        CHECK(n == 4, "low, lamp shadows switched on: %llu traces in 2 frames, want 4",
+              (unsigned long long)n);
+        settings.rt_lights = BbSettings::RtAuto;
+        n = traces_in_two();
+        CHECK(n == 2, "low: %llu traces in 2 frames, want 2", (unsigned long long)n);
+        settings.rt_quality = BbSettings::RtMedium;
+        frame(true);
         with_local = false;
         reset_mask();
     }
@@ -2590,14 +2645,14 @@ void TestRenderer() {
     }
 
     // Off again (F10): the mask stays the game's.
+    const u64 traced_on = rt.GetCounters().traces; // (each case above counts its own)
     RayTracing::ToggleShadows();
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    // (4 moon traces so far, 4 traces of the occlusion case's two frames, 5 of the local light
-    // case's three, 25 of the bounce light case's thirteen.)
-    CHECK(c.traces == 38 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
-          (unsigned long long)c.traces, mask_changed());
+    CHECK(c.traces == traced_on && mask_changed() == 0,
+          "off again: %llu traces in the frame, %u mask pixels",
+          (unsigned long long)(c.traces - traced_on), mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
     for (int i = 0; i < 3; ++i) {

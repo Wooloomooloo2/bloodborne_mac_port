@@ -43,7 +43,8 @@ bool OwnedKey(const std::string& key) {
         "live_resolution", "metalfx_white_scene_fix", "shader_compile", "renderer", "fps_cap",
         "game_timing", "fullscreen", "metal_hud", "texture_compression",
         "mouse_look", "mouse_sensitivity", "mouse_vertical", "mouse_invert_y", "pad_menu_combo",
-        "ray_tracing", "ray_tracing_quality"};
+        "ray_tracing", "ray_tracing_quality", "ray_tracing_ao", "ray_tracing_lights",
+        "ray_tracing_ao_strength"};
     for (const char* k : owned) {
         if (key == k) {
             return true;
@@ -125,7 +126,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
                         : (value == "off" || value == "0") ? RtOff
                                                            : RtAuto;
     } else if (key == "ray_tracing_quality") {
-        v.rt_quality = value == "high" ? RtHigh : value == "low" ? RtLow : RtMedium;
+        v.rt_quality = value == "high" ? RtHigh : value == "medium" ? RtMedium : RtLow;
+    } else if (key == "ray_tracing_ao" || key == "ray_tracing_lights") {
+        (key == "ray_tracing_ao" ? v.rt_ao : v.rt_lights) =
+            (value == "on" || value == "1") ? RtOn : (value == "off" || value == "0") ? RtOff : RtAuto;
+    } else if (key == "ray_tracing_ao_strength") {
+        v.rt_ao_strength = Clamp(f, 0.0f, 1.0f);
     } else if (key == "shader_compile") {
         v.shader_compile = value == "skip"       ? BbSettings::ShaderSkip
                            : value == "balanced" ? BbSettings::ShaderBalanced
@@ -372,9 +378,12 @@ void Save() {
     std::fprintf(file, "shader_compile=%s\n",
                  compile_modes[std::clamp(v.shader_compile.load(), 0, 2)]);
     static constexpr const char* rt_qualities[] = {"low", "medium", "high"};
-    std::fprintf(file, "ray_tracing=%s\nray_tracing_quality=%s\n",
-                 v.ray_tracing == RtOn ? "on" : v.ray_tracing == RtOff ? "off" : "auto",
-                 rt_qualities[std::clamp(v.rt_quality.load(), 0, 2)]);
+    const auto mode = [](int m) { return m == RtOn ? "on" : m == RtOff ? "off" : "auto"; };
+    std::fprintf(file,
+                 "ray_tracing=%s\nray_tracing_quality=%s\nray_tracing_ao=%s\n"
+                 "ray_tracing_lights=%s\nray_tracing_ao_strength=%.2f\n",
+                 mode(v.ray_tracing), rt_qualities[std::clamp(v.rt_quality.load(), 0, 2)],
+                 mode(v.rt_ao), mode(v.rt_lights), v.rt_ao_strength.load());
     std::fprintf(file, "fps_cap=%d\ngame_timing=%s\nfullscreen=%d\nmetal_hud=%d\n"
                        "texture_compression=%d\n",
                  v.fps_cap.load(), v.game_timing ? "variable" : "fixed",

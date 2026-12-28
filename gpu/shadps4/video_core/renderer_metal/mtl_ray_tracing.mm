@@ -298,6 +298,7 @@ struct RayTracing::Impl {
     int env_ao = -1, env_lights = -1; ///< BB_RT_AO / BB_RT_LIGHTS = 0 or 1: over the quality's
     bool ao_replace = false; ///< BB_RT_AO_REPLACE=1: in place of the game's SSAO, not times it
     float ao_radius = 1.5f, ao_power = 1.0f, ao_strength = 0.8f, ao_max_history = 12.0f;
+    float env_ao_strength = -1.0f; ///< BB_RT_AO_STRENGTH, below 0: the setting
     u32 ao_rays = 1;
     Target ao_result;
     /// The scene depth the light draws sample (the shadowed light draw's, kept from the frame
@@ -553,6 +554,7 @@ struct RayTracing::Impl {
     u32 env_scale = 0, env_rays = 0;
     float env_budget = -1.0f;
     int quality = -1; ///< the level last applied (log on change)
+    bool quality_ao = false, quality_lights = false; ///< the effects last logged with it
     s32 mask_override = -1;
     float cone = 0.0f, depth_tol = 0.02f, strength = 1.0f;
     std::unordered_set<u64> logged_light;
@@ -873,8 +875,20 @@ struct RayTracing::Impl {
         scale_shadow = env_scale ? env_scale : q.scale;
         rays = env_rays ? env_rays : q.rays;
         budget_ms = env_budget >= 0.0f ? env_budget : q.budget_ms;
-        ao = env_ao < 0 ? q.ao : env_ao != 0;
-        lights_on = env_lights < 0 ? q.lights : env_lights != 0;
+        // The player's switches (auto: the level's own choice), then the debug overrides.
+        const auto& settings = BbSettings::Get();
+        ao = env_ao >= 0 ? env_ao != 0
+                         : BbSettings::ResolveRtEffect(
+                               settings.rt_ao.load(std::memory_order_relaxed), level);
+        lights_on = env_lights >= 0 ? env_lights != 0
+                                    : BbSettings::ResolveRtEffect(
+                                          settings.rt_lights.load(std::memory_order_relaxed),
+                                          level);
+        if (env_ao_strength < 0.0f) {
+            ao_strength =
+                std::clamp(settings.rt_ao_strength.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        }
+        const bool want_ao = ao, want_lights = lights_on; // before the A/B below, for the log
         reflect_on = env_reflect > 0; // an experiment too
         gi_on = env_gi > 0; // an experiment: in no quality level (FINDINGS 2026-12-28)
         // BB_RT_AB=<ao|lights|reflect>:<frames>: that effect off and on in turns (a like for
@@ -892,13 +906,15 @@ struct RayTracing::Impl {
                  : ab_name == "gi" ? gi_on : reflect_on) = false;
             }
         }
-        if (level != quality) {
+        if (level != quality || want_ao != quality_ao || want_lights != quality_lights) {
             quality = level;
+            quality_ao = want_ao;
+            quality_lights = want_lights;
             std::printf("Ray tracing: quality %s (traces at 1/%u resolution, %u moon ray(s), "
                         "ambient occlusion %s, local-light shadows %s, bounce light %s, build "
                         "budget %.2f ms%s)\n",
-                        QualityNames[level], scale_shadow, rays, ao ? "on" : "off",
-                        lights_on ? "on" : "off", gi_on ? "on" : "off", budget_ms,
+                        QualityNames[level], scale_shadow, rays, want_ao ? "on" : "off",
+                        want_lights ? "on" : "off", gi_on ? "on" : "off", budget_ms,
                         env_scale || env_rays || env_budget >= 0.0f
                             ? "; BB_RT_SHADOW_SCALE/_RAYS/BB_RT_BUDGET_MS override the table"
                             : "");
@@ -1320,7 +1336,13 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.ao_radius = std::clamp(EnvFloat("BB_RT_AO_RADIUS", 1.5f), 0.05f, 50.0f);
     s.ao_rays = std::clamp(EnvU32("BB_RT_AO_RAYS", 1), 1u, 8u);
     s.ao_power = std::clamp(EnvFloat("BB_RT_AO_POWER", 1.0f), 0.1f, 8.0f);
-    s.ao_strength = std::clamp(EnvFloat("BB_RT_AO_STRENGTH", 0.8f), 0.0f, 1.0f);
+    // BB_RT_AO_STRENGTH goes over the setting (ray_tracing_ao_strength, read each frame).
+    s.env_ao_strength = Env("BB_RT_AO_STRENGTH")
+                            ? std::clamp(EnvFloat("BB_RT_AO_STRENGTH", 0.8f), 0.0f, 1.0f)
+                            : -1.0f;
+    if (s.env_ao_strength >= 0.0f) {
+        s.ao_strength = s.env_ao_strength;
+    }
     s.ao_max_history = std::clamp(EnvFloat("BB_RT_AO_HISTORY", 12.0f), 1.0f, 64.0f);
     s.mask_override = Env("BB_RT_SHADOW_MASK") ? s32(EnvU32("BB_RT_SHADOW_MASK", 0)) : -1;
     s.log_light = EnvOn("BB_RT_LOG_LIGHT");
