@@ -610,6 +610,223 @@ void TestAmbientOcclusion(id<MTLDevice> dev, id<MTLCommandQueue> queue,
           under[0], 255.0f * want, open[0], under[2]);
 }
 
+/// The game's local lights: reading a light draw's buffer (ReadLocalLights, LightToView) and
+/// rt_lights, the visibility of the lights weighted by what each gives a pixel.
+void TestLocalLights(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    using Vulkan::RtShaders::LightToView;
+    using Vulkan::RtShaders::LocalLight;
+    using Vulkan::RtShaders::LocalLightKind;
+    using Vulkan::RtShaders::ReadLocalLights;
+    using Vulkan::RtShaders::RtLight;
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1e-4f; };
+    // The camera at world (5, 0, -2), looking down +z: view = world - camera.
+    auto view = Identity3x4(), inv_view = Identity3x4();
+    view[3] = -5.0f, view[11] = 2.0f;
+    inv_view[3] = 5.0f, inv_view[11] = -2.0f;
+    {
+        // Three point lights in 432 bytes, read at 64 bytes each; the second has no colour.
+        std::vector<float> b(108, 0.0f);
+        const float l0[8] = {1.0f, 2.0f, 3.0f, 0.25f, 1.0f, 1.0f, 1.0f, 0.0f};
+        const float l1[8] = {4.0f, 4.0f, 4.0f, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const float l2[8] = {-1.0f, 0.0f, 6.0f, 0.01f, 2.0f, 0.0f, 0.0f, 0.0f};
+        std::memcpy(&b[0], l0, sizeof(l0));
+        std::memcpy(&b[16], l1, sizeof(l1));
+        std::memcpy(&b[32], l2, sizeof(l2));
+        std::vector<LocalLight> lights;
+        ReadLocalLights(LocalLightKind(0x7cc2c044u), b.data(), 432, view, inv_view, lights);
+        CHECK(lights.size() == 2, "three point lights, one black: %zu read (want 2)", lights.size());
+        if (lights.size() == 2) {
+            CHECK(near(lights[0].world[0], 6.0f) && near(lights[0].world[1], 2.0f) &&
+                      near(lights[0].world[2], 1.0f) && near(lights[0].Radius(), 2.0f) &&
+                      near(lights[0].luminance, 1.0f) && lights[0].kind == LocalLight::Point,
+                  "light 0: world %g %g %g radius %g luminance %g", lights[0].world[0],
+                  lights[0].world[1], lights[0].world[2], lights[0].Radius(),
+                  lights[0].luminance);
+            CHECK(near(lights[1].world[0], 4.0f) && near(lights[1].Radius(), 10.0f) &&
+                      near(lights[1].luminance, 0.4252f),
+                  "light 2: world x %g radius %g luminance %g", lights[1].world[0],
+                  lights[1].Radius(), lights[1].luminance);
+            // Back in the view of another frame (the camera 1 further along x).
+            auto view2 = view, inv2 = inv_view;
+            view2[3] = -6.0f, inv2[3] = 6.0f;
+            const RtLight g = LightToView(lights[0], view2, inv2);
+            CHECK(near(g.pos[0], 0.0f) && near(g.pos[1], 2.0f) && near(g.pos[2], 3.0f) &&
+                      near(g.pos[3], 0.25f) && near(g.misc[0], 1.0f) && g.misc[1] == 0.0f,
+                  "light 0 in the next view: %g %g %g term %g", g.pos[0], g.pos[1], g.pos[2],
+                  g.pos[3]);
+        }
+        // Wrong sizes read nothing.
+        lights.clear();
+        ReadLocalLights(0, b.data(), 208, view, inv_view, lights);
+        ReadLocalLights(0, nullptr, 144, view, inv_view, lights);
+        CHECK(lights.empty(), "a 208-byte buffer or none: %zu lights", lights.size());
+        CHECK(LocalLightKind(0xbae5454eu) == LocalLight::Spot &&
+                  LocalLightKind(0x896e7242u) == LocalLight::Spot &&
+                  LocalLightKind(0x370174f7u) == LocalLight::PointInverseSquare,
+              "kinds by shader");
+    }
+    {
+        // Two spots in 288 bytes, read at 128 bytes each: the radius, the flag (float 15), the
+        // matrix (floats 16-31) taken to world and back.
+        std::vector<float> b(72, 0.0f);
+        for (int i = 0; i < 2; ++i) {
+            float* f = &b[size_t(i) * 32];
+            f[0] = float(i), f[1] = 1.0f, f[2] = 5.0f, f[3] = 8.0f, f[4] = f[5] = f[6] = 1.0f;
+            f[15] = i ? 1.0f : 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                f[16 + k] = float(k + 1) * (i ? 0.5f : 1.0f);
+            }
+        }
+        std::vector<LocalLight> lights;
+        ReadLocalLights(LocalLight::Spot, b.data(), 288, view, inv_view, lights);
+        CHECK(lights.size() == 2 && lights[1].flag == 1.0f && near(lights[1].Radius(), 8.0f) &&
+                  near(lights[1].world[0], 6.0f),
+              "two spots: %zu read", lights.size());
+        if (lights.size() == 2) {
+            const RtLight g = LightToView(lights[0], view, inv_view);
+            bool same = true;
+            for (int k = 0; k < 16; ++k) {
+                same = same && std::abs(g.m[k] - float(k + 1)) < 1e-3f;
+            }
+            CHECK(same && g.misc[1] == 2.0f, "spot matrix to world and back: m[3] %g m[15] %g",
+                  g.m[3], g.m[15]);
+        }
+    }
+
+    // rt_lights. A surface facing the camera at z = 10; light A 3 in front of its centre
+    // (0, 0, 7), reach 10; a 1 x 1 sheet halfway (z = 8.5): its shadow covers x, y in -1..1 on
+    // the surface.
+    id<MTLComputePipelineState> pso =
+        [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_lights"] error:nil];
+    CHECK(pso != nil, "rt_lights pipeline");
+    if (!pso) {
+        return;
+    }
+    constexpr u32 S = 64;
+    const float z = 10.0f;
+    const float v[6][3] = {{-0.5f, -0.5f, 8.5f}, {0.5f, -0.5f, 8.5f}, {-0.5f, 0.5f, 8.5f},
+                           {-0.5f, 0.5f, 8.5f},  {0.5f, -0.5f, 8.5f}, {0.5f, 0.5f, 8.5f}};
+    id<MTLBuffer> vb = [dev newBufferWithBytes:v length:sizeof(v)
+                                       options:MTLResourceStorageModeShared];
+    MTLAccelerationStructureTriangleGeometryDescriptor* g =
+        [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    g.vertexBuffer = vb;
+    g.vertexStride = 12;
+    g.vertexFormat = MTLAttributeFormatFloat3;
+    g.triangleCount = 2;
+    g.opaque = YES;
+    MTLPrimitiveAccelerationStructureDescriptor* desc =
+        [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    desc.geometryDescriptors = @[ g ];
+    const MTLAccelerationStructureSizes sizes = [dev accelerationStructureSizesWithDescriptor:desc];
+    id<MTLAccelerationStructure> blas =
+        [dev newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    id<MTLBuffer> scratch = [dev newBufferWithLength:std::max<u64>(sizes.buildScratchBufferSize, 16)
+                                             options:MTLResourceStorageModePrivate];
+    Tlas tlas = MakeTlas(dev, blas, InstanceTransform(Identity3x4(), Identity3x4()));
+    const auto tex = [&](MTLPixelFormat f, MTLTextureUsage u) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                    width:S
+                                                                                   height:S
+                                                                                mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = u;
+        return [dev newTextureWithDescriptor:d];
+    };
+    id<MTLTexture> depth = tex(MTLPixelFormatR32Float, MTLTextureUsageShaderRead);
+    id<MTLTexture> result =
+        tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    std::vector<float> dd(S * S, zs + zo / z);
+    [depth replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:dd.data()
+             bytesPerRow:S * 4];
+    bool built = false;
+    const auto run = [&](const std::vector<RtLight>& lights, float inner, u32 frame) {
+        TraceParams tp{};
+        tp.proj = {xs, ys, zs, zo};
+        tp.light = {0.0f, 0.0f, 0.0f, inner};
+        tp.size = {float(S), float(S)};
+        tp.trace_size = {S, S};
+        tp.mode = 8;
+        tp.scale = 1;
+        tp.bias = 0.02f;
+        tp.frame = frame;
+        tp.rays = u32(lights.size());
+        tp.range = 0.0f; // a point: a hard shadow
+        const RtLight none{};
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        if (!built) {
+            built = true;
+            id<MTLAccelerationStructureCommandEncoder> a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:blas descriptor:desc scratchBuffer:scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+            a = [c accelerationStructureCommandEncoder];
+            [a buildAccelerationStructure:tlas.as descriptor:tlas.desc scratchBuffer:tlas.scratch
+                      scratchBufferOffset:0];
+            [a endEncoding];
+        }
+        id<MTLComputeCommandEncoder> t = [c computeCommandEncoder];
+        [t useResource:blas usage:MTLResourceUsageRead];
+        [t setComputePipelineState:pso];
+        [t setBytes:&tp length:sizeof(tp) atIndex:0];
+        [t setAccelerationStructure:tlas.as atBufferIndex:1];
+        [t setBytes:lights.empty() ? &none : lights.data()
+              length:std::max<size_t>(lights.size(), 1) * sizeof(RtLight)
+             atIndex:2];
+        [t setTexture:depth atIndex:0];
+        [t setTexture:result atIndex:1];
+        [t dispatchThreads:MTLSizeMake(S, S, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [t endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    };
+    const RtLight a{.pos = {0.0f, 0.0f, 7.0f, 0.01f}, .misc = {1.0f, 0.0f, 0.0f, 0.0f}, .m = {}};
+    run({a}, 0.35f, 1);
+    CHECK(ResultAt(result, 32, 32) == 0.0f && ResultAt(result, 30, 34) == 0.0f,
+          "one light: behind the sheet %g %g (want 0)", ResultAt(result, 32, 32),
+          ResultAt(result, 30, 34));
+    CHECK(ResultAt(result, 46, 32) == 1.0f && ResultAt(result, 32, 12) == 1.0f,
+          "one light: beside the shadow %g %g (want 1)", ResultAt(result, 46, 32),
+          ResultAt(result, 32, 12));
+    // Occluders nearer the light than `inner` do not count (its own lamp).
+    run({a}, 2.0f, 1);
+    CHECK(ResultAt(result, 32, 32) == 1.0f, "inner 2 (the sheet is 1.5 from the light): %g",
+          ResultAt(result, 32, 32));
+    // No light, and a light out of reach: 1.
+    run({}, 0.35f, 1);
+    CHECK(ResultAt(result, 32, 32) == 1.0f, "no lights: %g (want 1)", ResultAt(result, 32, 32));
+    const RtLight far{.pos = {0.0f, 0.0f, 7.0f, 1.0f}, .misc = {1.0f, 0.0f, 0.0f, 0.0f}, .m = {}};
+    run({far}, 0.35f, 1);
+    CHECK(ResultAt(result, 32, 32) == 1.0f, "a light with reach 1, 3 away: %g (want 1)",
+          ResultAt(result, 32, 32));
+    // A second light B at (4, 0, 7) sees the centre past the sheet. At the centre A gives
+    // (1 - 3/10)^2 = 0.49, B (1 - 5/10)^2 x 3/5 = 0.15: the visibility is 0.15 / 0.64 over
+    // frames.
+    const RtLight b{.pos = {4.0f, 0.0f, 7.0f, 0.01f}, .misc = {1.0f, 0.0f, 0.0f, 0.0f}, .m = {}};
+    double sum = 0.0;
+    for (u32 f = 0; f < 64; ++f) {
+        run({a, b}, 0.35f, f);
+        sum += ResultAt(result, 31, 31) + ResultAt(result, 32, 31) + ResultAt(result, 31, 32) +
+               ResultAt(result, 32, 32);
+    }
+    CHECK(std::abs(sum / 256.0 - 0.15 / 0.64) < 0.08,
+          "two lights, one blocked: %g over 64 frames (want %g)", sum / 256.0, 0.15 / 0.64);
+    // A spot at A's place shining along +z: flag 0, attenuation sat(1 - wc / R)^2 x c^2 with
+    // c = sat(1 - (u^2 + v^2) / wc^2). u = x, v = y, wc = z - 7: at the surface wc = 3, and a
+    // point 4 off the axis is outside the cone (weight 0: it reads 1), the centre is shadowed.
+    RtLight spot{.pos = {0.0f, 0.0f, 7.0f, 10.0f}, .misc = {1.0f, 2.0f, 0.0f, 0.0f}, .m = {}};
+    spot.m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -7, 0, 0, 1, -7};
+    run({spot}, 0.35f, 1);
+    CHECK(ResultAt(result, 32, 32) == 0.0f, "spot: the centre behind the sheet %g (want 0)",
+          ResultAt(result, 32, 32));
+    // Light the sheet's shadow would not reach anyway: with the spot turned away (zc < 0) the
+    // centre reads 1.
+    spot.m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 7, 0, 0, -1, 7};
+    run({spot}, 0.35f, 1);
+    CHECK(ResultAt(result, 32, 32) == 1.0f, "spot facing away: %g (want 1)",
+          ResultAt(result, 32, 32));
+}
+
 /// rt_accumulate: the trace over frames. History is reprojected with the cameras, rejected
 /// where its depth is another surface's, clamped to what this frame's neighbourhood allows
 /// (a uniform region answers at once: no trailing shadow), and blended by 1 / count.
@@ -1473,6 +1690,17 @@ void TestRenderer() {
     reset_occlusion();
     void* occlusion_textures[1] = {(__bridge void*)occlusion};
     bool with_occlusion = false;
+    // One of the game's local-light draws (7cc2c044: one point light) comes after the shadowed
+    // draw: 208 bytes of camera constants, 144 bytes of light (view space: 2 in front of the
+    // camera, on its axis, reach 14.1), the depth and the occlusion texture.
+    std::vector<float> local_cb(52, 0.0f);
+    std::vector<float> local_light(36, 0.0f);
+    local_light[2] = 2.0f, local_light[3] = 0.005f;
+    local_light[4] = local_light[5] = local_light[6] = 1.0f;
+    const std::array<std::pair<u32, const void*>, 2> local_buffers{
+        {{208, local_cb.data()}, {144, local_light.data()}}};
+    void* local_textures[2] = {(__bridge void*)depth, (__bridge void*)occlusion};
+    bool with_local = false;
     const auto frame = [&](bool with_b, float cam_z = 0.0f, bool with_c = false,
                            bool draws = true, bool with_d = false, bool ambient = false) {
         std::array<float, 12> view = identity, inv_view = identity;
@@ -1532,6 +1760,21 @@ void TestRenderer() {
             .inv_view = inv_view,
             .jitter = {0.0f, 0.0f},
         });
+        if (with_local) {
+            rt.OnLightDraw({
+                .ps_hash = 0x7cc2c044u,
+                .buffers = local_buffers.data(),
+                .num_buffers = u32(local_buffers.size()),
+                .textures = local_textures,
+                .num_textures = 2,
+                .width = W,
+                .height = H,
+                .proj = {xs, ys, zs, zo},
+                .view = view,
+                .inv_view = inv_view,
+                .jitter = {0.0f, 0.0f},
+            });
+        }
         scheduler.Finish();
     };
 
@@ -1626,6 +1869,37 @@ void TestRenderer() {
         with_occlusion = false;
         reset_mask();
     }
+    // With a local-light draw: its light is used from the next frame on (the shadows are written
+    // before the frame's first local-light draw). The blocker (x, y in -1..1 at z = 5) is
+    // between the light at z = 2 and the plane's centre: the occlusion texture's red falls
+    // there, stays at a corner (outside the shadow, -2.7..2.7 on the plane), other channels
+    // stay.
+    {
+        with_local = true;
+        reset_occlusion();
+        const u64 before = rt.GetCounters().traces;
+        frame(true);
+        const u64 first = rt.GetCounters().traces;
+        frame(true);
+        frame(true);
+        const u64 after = rt.GetCounters().traces;
+        CHECK(first - before == 1 && after - first == 4,
+              "local light: %llu traces in its first frame (want 1: the moon), %llu in the next "
+              "two (want 4)",
+              (unsigned long long)(first - before), (unsigned long long)(after - first));
+        std::vector<u8> px((W / 2) * (H / 2) * 4);
+        [occlusion getBytes:px.data() bytesPerRow:(W / 2) * 4
+                 fromRegion:MTLRegionMake2D(0, 0, W / 2, H / 2) mipmapLevel:0];
+        const u8* centre = &px[((H / 4) * (W / 2) + W / 4) * 4];
+        const u8* corner = &px[(2 * (W / 2) + 2) * 4];
+        CHECK(centre[0] < 150 && corner[0] == 200,
+              "local light: red behind the blocker %u (want < 150), at a corner %u (want 200)",
+              centre[0], corner[0]);
+        CHECK(occlusion_changed().second == 0, "local light: %u pixels with other channels changed",
+              occlusion_changed().second);
+        with_local = false;
+        reset_mask();
+    }
 
     // A frame with a hand-made light-draw list (review I1-I3).
     const auto light_frame = [&](std::initializer_list<RayTracing::LightDraw> lights) {
@@ -1695,8 +1969,9 @@ void TestRenderer() {
     reset_mask();
     frame(true);
     c = rt.GetCounters();
-    // (4 moon traces so far, and 4 traces of the occlusion case's two frames.)
-    CHECK(c.traces == 8 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
+    // (4 moon traces so far, 4 traces of the occlusion case's two frames, 5 of the local light
+    // case's three.)
+    CHECK(c.traces == 13 && mask_changed() == 0, "off again: traces %llu, %u mask pixels",
           (unsigned long long)c.traces, mask_changed());
 
     // GPU cost for the overlay (build + trace, smoothed): measured once a timed frame resolved.
@@ -2105,6 +2380,7 @@ int main(int argc, char** argv) {
         TestInstanceTransform();
         TestAccumulate(dev, [dev newCommandQueue], lib);
         TestAmbientOcclusion(dev, [dev newCommandQueue], trace, lib);
+        TestLocalLights(dev, [dev newCommandQueue], lib);
         TestShadowLength(dev, [dev newCommandQueue], trace);
         // The composite of view 2 (multiply), as the renderer's pipeline for an RGBA8 target.
         MTLRenderPipelineDescriptor* rpd = [MTLRenderPipelineDescriptor new];

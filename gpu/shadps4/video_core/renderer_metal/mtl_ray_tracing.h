@@ -49,6 +49,7 @@ class Scheduler;
 namespace RtShaders {
 struct TraceParams;
 struct AccumParams;
+struct RtLight;
 }
 
 class RayTracing {
@@ -225,7 +226,11 @@ private:
         const RtShaders::AccumParams* accum = nullptr;
         void* history_in = nullptr;
         void* history_out = nullptr;
-        u32 stage = 2;           ///< timing stage (2 the moon or debug trace, 3 ambient occlusion)
+        u32 stage = 2;           ///< timing stage (2 the moon or debug trace, 3 ambient occlusion,
+                                 ///< 4 local lights)
+        /// rt_lights instead of rt_trace: the lights (this frame's view space).
+        const RtShaders::RtLight* lights = nullptr;
+        u32 num_lights = 0;
         float strength = -1.0f;  ///< the target pass's weight; negative: the moon mask's
         void* copy_to = nullptr; ///< copy the target here after its pass (a debug view)
         const char* label = nullptr;
@@ -235,6 +240,10 @@ private:
     /// The game's occlusion composite draw (GXRend_CompositeShadowMask): ray-traced ambient
     /// occlusion into the red channel of the occlusion texture it and the local lights sample.
     void OnOcclusionDraw(const LightDraw& draw);
+    /// One of the game's local-light draws: its lights are kept for the next frame; before the
+    /// first of a frame the lights' visibility (rt_lights) is multiplied into the red channel of
+    /// the occlusion texture the local-light shaders multiply their sum by.
+    void OnLocalLightDraw(const LightDraw& draw, const float* lights, u32 bytes);
 
     struct Impl;
     Metal::Device& device;

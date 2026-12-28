@@ -114,6 +114,19 @@ constexpr u32 ShadowedLightPs = 0xd92266b9u;
 /// the directional sets take their occlusion from mask.x, the local lights from the SSAO texture
 /// itself (FINDINGS 2026-12-28 "Where the game's lights take occlusion from").
 constexpr u32 OcclusionCompositePs = 0xa291c498u;
+/// The game's local-light shaders (points and spots, 1-8 lights a draw; 02cd8f9b: three lights,
+/// not in the dumps, taken as points). They bind 208 bytes of camera constants and 144 bytes a
+/// light, and multiply their sum by the occlusion (SSAO) texture's red channel.
+constexpr bool IsLocalLightPs(u64 ps_hash) noexcept {
+    switch (u32(ps_hash)) {
+    case 0xf2531727u: case 0xd75fe2ffu: case 0xd22cbfd1u: case 0xc6edb19au: case 0xbae5454eu:
+    case 0x896e7242u: case 0x7cc2c044u: case 0x370174f7u: case 0x3105494cu: case 0x186d69d5u:
+    case 0x07d07cf3u: case 0x02cd8f9bu:
+        return true;
+    default:
+        return false;
+    }
+}
 /// The light toward which shadows are traced before the game's moon was seen (view space: above,
 /// a little right and ahead).
 constexpr std::array<float, 3> FallbackLight{0.25f, 0.9f, 0.35f};
@@ -200,14 +213,14 @@ struct RayTracing::Impl {
     static constexpr u32 MaxDraws = 32768;     ///< gathered (built/refit) draws per frame
     static constexpr u32 MaxInstances = 8192;  ///< TLAS instances per frame
     static constexpr u32 TimingSlots = 40;
-    static constexpr u32 Stages = 4;           ///< BLAS, TLAS, moon (or debug) trace, ambient
-                                               ///< occlusion: start and end each
+    static constexpr u32 Stages = 5;           ///< BLAS, TLAS, moon (or debug) trace, ambient
+                                               ///< occlusion, local lights: start and end each
     static constexpr u32 SamplesPerFrame = Stages * 2;
     static constexpr u64 RetireFrames = DrawSlots + 2;
 
     id<MTLDevice> dev;
     id<MTLLibrary> library;
-    id<MTLComputePipelineState> gather_pso, trace_pso, accum_pso;
+    id<MTLComputePipelineState> gather_pso, trace_pso, accum_pso, lights_pso;
     struct Composite {
         id<MTLRenderPipelineState> over, mask_replace, mask_min, ao, ao_replace;
         bool ok = false; ///< every pipeline was created
@@ -284,6 +297,16 @@ struct RayTracing::Impl {
     /// before: the composite draw does not bind it) and the scene's size in it.
     id<MTLTexture> scene_depth = nil;
     u32 scene_w = 0, scene_h = 0;
+    // Shadows of the game's local lights (BB_RT_LIGHTS=0: off; BB_RT_LIGHTS_INNER, _SIZE,
+    // _STRENGTH, _HISTORY): rt_lights before the first local-light draw of a frame.
+    bool lights_on = true, lights_done = false, lights_logged = false;
+    bool lights_replace = false; ///< BB_RT_LIGHTS_REPLACE=1 (a debug view with BB_RT_DEBUG=6):
+                                 ///< the visibility alone in the occlusion texture
+    float lights_inner = 0.35f, lights_size = 0.06f, lights_strength = 1.0f;
+    float lights_max_history = 8.0f;
+    std::vector<LocalLight> lights, lights_next;
+    Target lights_result;
+    History lights_history;
     id<MTLTexture> last_ao = nil; ///< debug view 6: a copy of the occlusion texture as the lights read it
     Target ao_copy;
     std::array<float, 2> last_ao_size{};
@@ -334,7 +357,7 @@ struct RayTracing::Impl {
         double unix_ms = 0;
         FrameCounters c;
         u32 events[3]{};
-        float gpu[Stages]{-1.0f, -1.0f, -1.0f, -1.0f};
+        float gpu[Stages]{-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
         bool waiting = false;
     };
     std::deque<Row> rows;
@@ -355,7 +378,7 @@ struct RayTracing::Impl {
                 std::fprintf(csv,
                              "%llu,%.1f,%.3f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,"
                              "%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%u,%u,%u,%.0f,%.0f,%.3f,%.0f,%.0f,"
-                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f,%.0f,%.3f\n",
+                             "%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.1f,%.0f,%.0f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.4f,%.0f,%.3f,%.3f\n",
                              (unsigned long long)r.frame, r.unix_ms, r.gpu[0], r.gpu[1], r.gpu[2],
                              c.built_tris, c.refit_tris, c.char_refit_tris, c.builds, c.refits,
                              c.misses, c.deferred, c.nopos, c.staggered, c.stale, c.over_budget,
@@ -366,7 +389,7 @@ struct RayTracing::Impl {
                              c.pool_mib, c.area_change, c.kept_overlap, c.keep_us, c.build_us,
                              c.skipped_late, c.omitted, c.omitted_tris, c.watch_tris, c.unbounded,
                              c.kept_tris, c.kept_box_dup, c.kept_box_dup_tris, c.cam[0], c.cam[1], c.cam[2], c.omitted_cover, c.kept_churn,
-                             r.gpu[3]);
+                             r.gpu[3], r.gpu[4]);
             }
             rows.pop_front();
         }
@@ -1022,7 +1045,7 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
                          "warm_compiles,fallbacks,budget_units,units,k_ns_per_unit,oversize,"
                          "miss_new,miss_waiting,miss_evicted,miss_moved,too_large,missing_tris,"
                          "blend,live,kept_offscreen,pool_mib,area_change,kept_overlap,keep_us,build_us,skipped_late,"
-                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover,kept_churn,ao_ms\n");
+                         "omitted,omitted_tris,watch_tris,unbounded,kept_tris,kept_box_dup,kept_box_dup_tris,cam_x,cam_y,cam_z,omitted_cover,kept_churn,ao_ms,lights_ms\n");
             std::printf("Ray tracing: per-frame CSV %s\n", path);
         } else {
             std::printf("Ray tracing: cannot write %s\n", path);
@@ -1086,6 +1109,12 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
     s.shadow_min = EnvOn("BB_RT_SHADOW_MIN");
     s.accumulate = !EnvOff("BB_RT_ACCUMULATE");
     s.max_history = std::clamp(EnvFloat("BB_RT_HISTORY", 8.0f), 1.0f, 64.0f);
+    s.lights_on = !EnvOff("BB_RT_LIGHTS");
+    s.lights_replace = EnvOn("BB_RT_LIGHTS_REPLACE");
+    s.lights_inner = std::clamp(EnvFloat("BB_RT_LIGHTS_INNER", 0.35f), 0.0f, 10.0f);
+    s.lights_size = std::clamp(EnvFloat("BB_RT_LIGHTS_SIZE", 0.06f), 0.0f, 2.0f);
+    s.lights_strength = std::clamp(EnvFloat("BB_RT_LIGHTS_STRENGTH", 1.0f), 0.0f, 1.0f);
+    s.lights_max_history = std::clamp(EnvFloat("BB_RT_LIGHTS_HISTORY", 8.0f), 1.0f, 64.0f);
     s.ao = !EnvOff("BB_RT_AO");
     s.ao_replace = EnvOn("BB_RT_AO_REPLACE");
     s.ao_radius = std::clamp(EnvFloat("BB_RT_AO_RADIUS", 1.5f), 0.05f, 50.0f);
@@ -1123,7 +1152,8 @@ RayTracing::RayTracing(Metal::Device& device_, Scheduler& scheduler_)
         s.gather_pso = pso("rt_gather");
         s.trace_pso = pso("rt_trace");
         s.accum_pso = pso("rt_accumulate");
-        if (!s.gather_pso || !s.trace_pso || !s.accum_pso) {
+        s.lights_pso = pso("rt_lights");
+        if (!s.gather_pso || !s.trace_pso || !s.accum_pso || !s.lights_pso) {
             fail("pipeline creation failed");
             return;
         }
@@ -1281,6 +1311,10 @@ void RayTracing::Disable(const char* reason) {
         s.shadow_result = {};
         s.moon_history = {};
         s.ao_history = {};
+        s.lights_history = {};
+        s.lights_result = {};
+        s.lights.clear();
+        s.lights_next.clear();
         s.ao_result = {};
         s.ao_copy = {};
         s.last_ao = nil;
@@ -1438,7 +1472,7 @@ void RayTracing::OnFrameStart() {
             ms[k] = float(ticks * s.ns_per_tick / 1e6);
         }
         ++s.acc_timed;
-        s.AddCost(ms[0] + ms[1] + ms[2] + ms[3]);
+        s.AddCost(ms[0] + ms[1] + ms[2] + ms[3] + ms[4]);
         // Learn the cost per budget unit from frames with enough work to measure.
         if (t.stage[0] && t.units > 20000 && ms[0] > 0.0f) {
             const double sample = double(ms[0]) / t.units;
@@ -1640,7 +1674,11 @@ void RayTracing::OnFrameStart() {
     s.gbuffer_targets.clear();
     s.skipped_topology = 0;
     s.new_keys = 0;
-    s.built = s.light_done = s.traced_debug = s.ao_done = false;
+    s.built = s.light_done = s.traced_debug = s.ao_done = s.lights_done = false;
+    // The local lights the game drew last frame are this frame's (their draws come after the
+    // point where their shadows are written).
+    s.lights.swap(s.lights_next);
+    s.lights_next.clear();
     s.frame_timing = nullptr;
 }
 
@@ -2406,7 +2444,7 @@ bool RayTracing::Build(const std::array<float, 12>& view, const std::array<float
         t.pending = true;
         t.stage[0] = !slot.jobs.empty();
         t.stage[1] = count > 0;
-        t.stage[2] = t.stage[3] = false;
+        t.stage[2] = t.stage[3] = t.stage[4] = false;
         t.frame = s.frame;
         t.units = used_units;
         s.frame_timing = &t;
@@ -2581,6 +2619,7 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         void* history_out;
         u32 stage;
         const char* label;
+        std::shared_ptr<std::vector<RtLight>> lights; ///< rt_lights' (else rt_trace runs)
     };
     TraceCmd f{
         .s = &s,
@@ -2606,6 +2645,10 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
         .history_out = pass.history_out,
         .stage = stage,
         .label = pass.label,
+        .lights = pass.lights && pass.num_lights
+                      ? std::make_shared<std::vector<RtLight>>(pass.lights,
+                                                               pass.lights + pass.num_lights)
+                      : nullptr,
     };
     // The mask pass replaces by strength x the share of rays not deferred (rt_mask's alpha).
     f.params.strength = f.strength;
@@ -2632,9 +2675,12 @@ void RayTracing::RecordTrace(const TraceParams& params, void* depth, void* resul
             for (id<MTLAccelerationStructure> blas in slot.instanced) {
                 [t useResource:blas usage:MTLResourceUsageRead];
             }
-            [t setComputePipelineState:s.trace_pso];
+            [t setComputePipelineState:f.lights ? s.lights_pso : s.trace_pso];
             [t setBytes:&f.params length:sizeof(f.params) atIndex:0];
             [t setAccelerationStructure:s.tlas atBufferIndex:1];
+            if (f.lights) {
+                [t setBytes:f.lights->data() length:f.lights->size() * sizeof(RtLight) atIndex:2];
+            }
             [t setTexture:(__bridge id<MTLTexture>)f.depth atIndex:0];
             [t setTexture:(__bridge id<MTLTexture>)f.result atIndex:1];
             [t dispatchThreads:MTLSizeMake(f.params.trace_size[0], f.params.trace_size[1], 1)
@@ -2759,6 +2805,17 @@ void RayTracing::OnLightDraw(const LightDraw& in) {
     }
     if (u32(in.ps_hash) == OcclusionCompositePs) {
         OnOcclusionDraw(in);
+        return;
+    }
+    if (IsLocalLightPs(in.ps_hash)) {
+        // Its light buffer: 144 bytes a light, beside the 208 bytes of camera constants.
+        for (u32 i = 0; i < in.num_buffers; ++i) {
+            const u32 size = in.buffers[i].first;
+            if (size >= 144 && size % 144 == 0 && in.buffers[i].second) {
+                OnLocalLightDraw(in, static_cast<const float*>(in.buffers[i].second), size);
+                break;
+            }
+        }
         return;
     }
     // The moon: floats 80-82 of the scene constants, a world direction (MoonFromSceneParams).
@@ -3123,6 +3180,151 @@ void RayTracing::OnOcclusionDraw(const LightDraw& in) {
     }
     RecordTrace(params, (__bridge void*)depth, (__bridge void*)result, (__bridge void*)target,
                 (__bridge void*)ao_pipeline, true, nullptr, pass);
+}
+
+void RayTracing::OnLocalLightDraw(const LightDraw& in, const float* data, u32 bytes) {
+    Impl& s = *impl;
+    if (s.lights_next.size() < 1024) {
+        ReadLocalLights(LocalLightKind(in.ps_hash), data, bytes, in.view, in.inv_view,
+                        s.lights_next);
+    }
+    if (s.lights_done) {
+        return;
+    }
+    s.lights_done = true;
+    if (!s.lights_on || s.lights.empty() || !s.built || !enabled || !ShadowsOn() ||
+        s.slots[s.slot].instance_count == 0) {
+        return;
+    }
+    // The depth and the occlusion texture among the draw's textures.
+    id<MTLTexture> depth = nil, target = nil;
+    for (u32 i = 0; i < in.num_textures; ++i) {
+        id<MTLTexture> t = (__bridge id<MTLTexture>)in.textures[i];
+        if (!t || t.textureType != MTLTextureType2D) {
+            continue;
+        }
+        if (IsDepthFormat(t.pixelFormat) || t.pixelFormat == MTLPixelFormatR32Float) {
+            if (!depth || IsDepthFormat(t.pixelFormat)) {
+                depth = t;
+            }
+        } else if (!target && HasBlue(t.pixelFormat) && (t.usage & MTLTextureUsageRenderTarget) &&
+                   std::find(s.gbuffer_targets.begin(), s.gbuffer_targets.end(),
+                             in.textures[i]) == s.gbuffer_targets.end()) {
+            target = t;
+        }
+    }
+    if (!depth || !target || in.proj[0] == 0.0f || in.proj[1] == 0.0f) {
+        return;
+    }
+    const u32 w = in.width ? std::min<u32>(in.width, u32(depth.width)) : u32(depth.width);
+    const u32 h = in.height ? std::min<u32>(in.height, u32(depth.height)) : u32(depth.height);
+    if (!w || !h) {
+        return;
+    }
+    // The lights nearest the camera (by the distance to their reach), in this frame's view.
+    const std::array<float, 3> cam{in.inv_view[3], in.inv_view[7], in.inv_view[11]};
+    std::vector<std::pair<float, const LocalLight*>> order;
+    order.reserve(s.lights.size());
+    for (const LocalLight& l : s.lights) {
+        const float dx = l.world[0] - cam[0], dy = l.world[1] - cam[1], dz = l.world[2] - cam[2];
+        order.emplace_back(std::sqrt(dx * dx + dy * dy + dz * dz) - l.Radius(), &l);
+    }
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    // A light drawn more than once (the same place and reach) counts once.
+    std::array<RtLight, MaxRtLights> lights;
+    std::array<const LocalLight*, MaxRtLights> chosen{};
+    size_t count = 0, distinct = 0;
+    for (const auto& [distance, l] : order) {
+        bool seen = false;
+        for (size_t k = 0; k < count && !seen; ++k) {
+            const LocalLight& o = *chosen[k];
+            seen = o.kind == l->kind && o.term == l->term &&
+                   std::abs(o.world[0] - l->world[0]) + std::abs(o.world[1] - l->world[1]) +
+                           std::abs(o.world[2] - l->world[2]) < 0.01f;
+        }
+        if (seen) {
+            continue;
+        }
+        ++distinct;
+        if (count < MaxRtLights) {
+            chosen[count] = l;
+            lights[count++] = LightToView(*l, in.view, in.inv_view);
+        }
+    }
+    if (s.log_light && s.frame % 300 == 0) {
+        for (size_t k = 0; k < count; ++k) {
+            const LocalLight& l = *chosen[k];
+            const float dx = l.world[0] - cam[0], dy = l.world[1] - cam[1], dz = l.world[2] - cam[2];
+            std::printf("Ray tracing: local light %zu: kind %u world %.2f %.2f %.2f reach %.2f "
+                        "luminance %.3f flag %g, %.2f from the camera\n",
+                        k, l.kind, l.world[0], l.world[1], l.world[2], l.Radius(), l.luminance,
+                        l.flag, std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
+    }
+    if (!s.lights_logged || (s.log_light && s.frame % 300 == 0)) {
+        const LocalLight& l = *order[0].second;
+        std::printf("Ray tracing: local lights: %zu drawn last frame, %zu distinct among the "
+                    "nearest (%zu traced), nearest at world %.2f "
+                    "%.2f %.2f reach %.2f kind %u; occlusion texture %ux%u%s\n",
+                    s.lights.size(), distinct, count, l.world[0], l.world[1], l.world[2], l.Radius(),
+                    l.kind, u32(target.width), u32(target.height),
+                    s.lights_logged ? "" : " (logged once; BB_RT_LOG_LIGHT=1: every 300 frames)");
+        s.lights_logged = true;
+    }
+    const float ratio = float(target.width) / float(depth.width);
+    const u32 mw = std::max(1u, std::min<u32>(u32(w * ratio + 0.5f), u32(target.width)));
+    const u32 mh = std::max(1u, std::min<u32>(u32(h * ratio + 0.5f), u32(target.height)));
+    const u32 tw = (w + s.scale_shadow - 1) / s.scale_shadow;
+    const u32 th = (h + s.scale_shadow - 1) / s.scale_shadow;
+    id<MTLTexture> result = s.EnsureTarget(s.lights_result, tw, th, "RtLocalLights", scheduler);
+    const auto& pipelines = s.CompositePipelines(target.pixelFormat);
+    if (!result || !pipelines.ao) {
+        Disable("local light target or pipeline creation failed");
+        return;
+    }
+    const TraceParams params{
+        .proj = in.proj,
+        .light = {0.0f, 0.0f, 0.0f, s.lights_inner},
+        .size = {float(w), float(h)},
+        .jitter = in.jitter,
+        .trace_size = {tw, th},
+        .mode = 8,
+        .scale = s.scale_shadow,
+        .range = s.lights_size,
+        .bias = s.bias,
+        .frame = u32(s.frame),
+        .rays = u32(count),
+        .cone = 1.0f, // rt_ao's power
+        .depth_tol = s.depth_tol,
+        .mask_size = {float(mw), float(mh)},
+        .to_world = in.inv_view,
+    };
+    TracePass pass{.stage = 4,
+                   .lights = lights.data(),
+                   .num_lights = u32(count),
+                   .strength = float(s.lights_strength * s.blend),
+                   .copy_to = s.mode == 6 && s.last_ao && s.ao_copy.width == target.width &&
+                                      s.ao_copy.height == target.height
+                                  ? (__bridge void*)s.last_ao
+                                  : nullptr,
+                   .label = "RT local lights"};
+    AccumParams accum;
+    id<MTLTexture> history_in = nil, history_out = nil;
+    if (s.accumulate) {
+        if (!s.BeginHistory(s.lights_history, tw, th, w, h, s.scale_shadow,
+                            s.lights_max_history, in, "RtLightsHistory", scheduler, result, accum,
+                            history_in, history_out)) {
+            Disable("local light history allocation failed");
+            return;
+        }
+        pass.accum = &accum;
+        pass.history_in = (__bridge void*)history_in;
+        pass.history_out = (__bridge void*)history_out;
+    }
+    RecordTrace(params, (__bridge void*)depth, (__bridge void*)result, (__bridge void*)target,
+                (__bridge void*)(s.lights_replace ? pipelines.ao_replace : pipelines.ao), true,
+                nullptr, pass);
 }
 
 void RayTracing::Trace(void* color_ptr, void* depth_ptr, u32 width, u32 height,

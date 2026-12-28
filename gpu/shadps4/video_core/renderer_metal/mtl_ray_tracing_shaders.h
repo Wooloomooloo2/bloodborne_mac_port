@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <vector>
 #include "bbport_rt_support.h"
 #include "common/types.h"
 
@@ -116,6 +117,8 @@ struct alignas(16) TraceParams {
     std::array<u32, 2> trace_size;
     u32 mode, scale;  ///< mode 1 distance, 2 hard shadow, 3 soft shadow (the moon mask),
                       ///< 6 ambient occlusion (light.w: its radius; rays per pixel);
+                      ///< rt_lights (8): rays = the light count, range = a light's size,
+                      ///< light.w = the distance from a light inside which nothing occludes;
                       ///< debug views (BB_RT_DEBUG) 4 mask, 5 occluder distance, 7 TLAS vs depth
     float range, bias;
     u32 frame, rays;  ///< soft shadow: noise frame, rays per pixel
@@ -151,6 +154,104 @@ struct alignas(16) AccumParams {
     std::array<float, 12> cur_to_prev{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 };
 static_assert(sizeof(AccumParams) == 128);
+
+/// rt_lights: one of the game's local lights in this frame's view space.
+struct alignas(16) RtLight {
+    std::array<float, 4> pos;  ///< xyz; w: 1 / radius^2 (points), the radius (spots)
+    std::array<float, 4> misc; ///< luminance, kind (LocalLight), the spot's mode flag, 0
+    std::array<float, 16> m;   ///< spots: this frame's view -> (u, v, zc, wc), rows
+};
+static_assert(sizeof(RtLight) == 96);
+inline constexpr u32 MaxRtLights = 40; ///< 3840 bytes: inside setBytes' 4 KiB
+
+/// One of the game's local lights as its light-accumulation draw gave it, moved to world space
+/// (the draws give view space) so the next frame can use it. The layout is from the shaders
+/// (FINDINGS 2026-12-28 "The game's local lights"): the light buffer holds 144 bytes a light,
+/// but the shaders read light i at 64 bytes x i (points) or 128 x i (spots): floats 0-2 the
+/// position, 3 1 / radius^2 (spots: the radius), 4-6 the diffuse colour; spots: 15 a mode flag,
+/// 16-31 a 4x4 (rows) from (position, 1) to (u, v, zc, wc) of the cone.
+struct LocalLight {
+    enum Kind : u32 { Point = 0, PointInverseSquare = 1, Spot = 2 };
+    std::array<float, 3> world{};
+    float term = 0.0f; ///< 1 / radius^2 (points), the radius (spots)
+    float luminance = 0.0f;
+    u32 kind = Point;
+    float flag = 0.0f;
+    std::array<float, 16> m_world{}; ///< spots: world -> (u, v, zc, wc)
+
+    /// The light's reach (0: none).
+    [[nodiscard]] float Radius() const noexcept {
+        return kind == Spot ? term : term > 0.0f ? 1.0f / std::sqrt(term) : 0.0f;
+    }
+};
+/// The local-light shader's kind by its hash (the two spot shaders, the inverse-square point
+/// shader; the other light-accumulation shaders that bind 208 + 144 x n bytes are points).
+inline constexpr u32 LocalLightKind(u64 ps_hash) noexcept {
+    const u32 h = u32(ps_hash);
+    return h == 0xbae5454eu || h == 0x896e7242u ? u32(LocalLight::Spot)
+           : h == 0x370174f7u                   ? u32(LocalLight::PointInverseSquare)
+                                                : u32(LocalLight::Point);
+}
+/// rows (4x4) x a 3x4 transform (as 4x4 with the row 0 0 0 1).
+inline std::array<float, 16> Multiply4x4By3x4(const float* m, const std::array<float, 12>& a) {
+    std::array<float, 16> out{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float v = c == 3 ? m[r * 4 + 3] : 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                v += m[r * 4 + k] * a[k * 4 + c];
+            }
+            out[r * 4 + c] = v;
+        }
+    }
+    return out;
+}
+/// The lights of a local-light draw's buffer (`bytes` = 144 x n), appended to `out`. `view` /
+/// `inv_view`: the frame's world -> view and view -> world (3x4 rows). Lights without a
+/// finite position, a reach or a colour are left out.
+inline void ReadLocalLights(u32 kind, const float* data, u32 bytes,
+                            const std::array<float, 12>& view,
+                            const std::array<float, 12>& inv_view, std::vector<LocalLight>& out) {
+    if (!data || bytes < 144 || bytes % 144 != 0) {
+        return;
+    }
+    const u32 count = bytes / 144, stride = kind == LocalLight::Spot ? 32 : 16;
+    for (u32 i = 0; i < count; ++i) {
+        const float* f = data + size_t(i) * stride;
+        LocalLight l{};
+        l.kind = kind;
+        l.term = f[3];
+        l.luminance = 0.2126f * f[4] + 0.7152f * f[5] + 0.0722f * f[6];
+        if (!std::isfinite(f[0] + f[1] + f[2] + f[3] + l.luminance) || !(l.term > 0.0f) ||
+            !(l.luminance > 0.0f)) {
+            continue;
+        }
+        for (int r = 0; r < 3; ++r) {
+            l.world[r] = inv_view[r * 4] * f[0] + inv_view[r * 4 + 1] * f[1] +
+                         inv_view[r * 4 + 2] * f[2] + inv_view[r * 4 + 3];
+        }
+        if (kind == LocalLight::Spot) {
+            l.flag = f[15];
+            l.m_world = Multiply4x4By3x4(f + 16, view);
+        }
+        out.push_back(l);
+    }
+}
+/// A light for rt_lights in the view space of a frame (`view`, `inv_view`: that frame's).
+inline RtLight LightToView(const LocalLight& l, const std::array<float, 12>& view,
+                           const std::array<float, 12>& inv_view) {
+    RtLight g{};
+    for (int r = 0; r < 3; ++r) {
+        g.pos[r] = view[r * 4] * l.world[0] + view[r * 4 + 1] * l.world[1] +
+                   view[r * 4 + 2] * l.world[2] + view[r * 4 + 3];
+    }
+    g.pos[3] = l.term;
+    g.misc = {l.luminance, float(l.kind), l.flag, 0.0f};
+    if (l.kind == LocalLight::Spot) {
+        g.m = Multiply4x4By3x4(l.m_world.data(), inv_view);
+    }
+    return g;
+}
 
 /// TLAS instance masks: opaque draws, and draws whose pixel shader discards (alpha-tested
 /// foliage, cards, dithered fades). Shadow rays stop at opaque geometry; where only alpha-tested
@@ -303,6 +404,27 @@ static float3 ViewAt(texture2d<float, access::read> depth, int2 px, constant Tra
     return float3(ndc.x * z / p.proj.x, ndc.y * z / p.proj.y, z);
 }
 
+// The surface normal at a pixel from the depth (view space, facing the camera).
+static float3 NormalAt(texture2d<float, access::read> depth, int2 px, constant TraceParams& p,
+                       float3 pos) {
+    float dl, dr, du, dd;
+    const float3 l = ViewAt(depth, px - int2(1, 0), p, dl);
+    const float3 rt = ViewAt(depth, px + int2(1, 0), p, dr);
+    const float3 u = ViewAt(depth, px - int2(0, 1), p, du);
+    const float3 dn = ViewAt(depth, px + int2(0, 1), p, dd);
+    // The neighbour on the same surface: the smaller depth step.
+    const float3 dx = abs(rt.z - pos.z) < abs(pos.z - l.z) ? rt - pos : pos - l;
+    const float3 dy = abs(dn.z - pos.z) < abs(pos.z - u.z) ? dn - pos : pos - u;
+    float3 n = normalize(cross(dx, dy));
+    if (!all(isfinite(n))) {
+        n = -normalize(pos);
+    }
+    if (dot(n, pos) > 0.0) {
+        n = -n; // face the camera (at the origin)
+    }
+    return n;
+}
+
 struct AccumParams {
     float4 proj;
     float4 prev_proj;
@@ -432,25 +554,12 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
                                                         : -1.0;
     } else {
         // Shadow ray from the depth's surface toward the light: 1 lit, 0 shadowed.
-        float d, dl, dr, du, dd;
+        float d;
         const float3 pos = ViewAt(depth, px, p, d);
         if (d >= 1.0) {
             value = 1.0; // sky
         } else {
-            const float3 l = ViewAt(depth, px - int2(1, 0), p, dl);
-            const float3 rt = ViewAt(depth, px + int2(1, 0), p, dr);
-            const float3 u = ViewAt(depth, px - int2(0, 1), p, du);
-            const float3 dn = ViewAt(depth, px + int2(0, 1), p, dd);
-            // The neighbour on the same surface: the smaller depth step.
-            const float3 dx = abs(rt.z - pos.z) < abs(pos.z - l.z) ? rt - pos : pos - l;
-            const float3 dy = abs(dn.z - pos.z) < abs(pos.z - u.z) ? dn - pos : pos - u;
-            float3 n = normalize(cross(dx, dy));
-            if (!all(isfinite(n))) {
-                n = -normalize(pos);
-            }
-            if (dot(n, pos) > 0.0) {
-                n = -n; // face the camera (at the origin)
-            }
+            const float3 n = NormalAt(depth, px, p, pos);
             const float3 L = p.light.xyz;
             if (p.mode == 6u) {
                 // Ambient occlusion: rays over the hemisphere around the surface normal (cosine
@@ -533,6 +642,112 @@ kernel void rt_trace(constant TraceParams& p [[buffer(0)]],
         }
     }
     result.write(float4(value, defer, 0.0, 0.0), gid);
+}
+
+// The game's local lights (lanterns, torches; RtLight, this frame's view space): how much of
+// their light reaches a pixel. One shadow ray a pixel toward one light, chosen by its share of
+// the pixel's unshadowed diffuse light (the game's attenuation for its kind x N.L x the colour's
+// luminance): over frames (rt_accumulate) the result is the visibility of the lights weighted by
+// what each gives, which the game's local-light shaders multiply their sum by (the occlusion
+// texture's red channel). `rays`: the light count; `range`: the light's size (a soft shadow);
+// light.w: occluders nearer than this to the light are ignored (its own lamp, the hand that
+// holds it). Opaque geometry only.
+struct RtLight {
+    float4 pos;  // xyz; w: 1 / radius^2 (points), the radius (spots)
+    float4 misc; // x: luminance, y: kind (0 point (1 - d/r)^2, 1 point inverse square, 2 spot),
+                 // z: the spot's mode flag
+    float4 m[4]; // spots: (pos, 1) -> u, v, zc, wc
+};
+static float LightWeight(constant RtLight& l, float3 pos, float3 n, thread float3& to_light) {
+    to_light = l.pos.xyz - pos;
+    const float d2 = max(dot(to_light, to_light), 1e-8);
+    const float ndl = saturate(dot(n, to_light) * rsqrt(d2));
+    if (ndl <= 0.0) {
+        return 0.0;
+    }
+    const uint kind = uint(l.misc.y);
+    float att;
+    if (kind == 0u) {
+        const float k = 1.0 - sqrt(saturate(d2 * l.pos.w));
+        att = k * k;
+    } else if (kind == 1u) {
+        att = max(0.0, 1.0 / d2 - l.pos.w);
+    } else {
+        const float4 q = float4(pos, 1.0);
+        const float u = dot(l.m[0], q), v = dot(l.m[1], q), zc = dot(l.m[2], q), wc = dot(l.m[3], q);
+        if (zc <= 0.0) {
+            return 0.0;
+        }
+        const float c = saturate(1.0 - (u * u + v * v) / max(wc * wc, 1e-12));
+        const float radius = max(l.pos.w, 1e-6);
+        if (l.misc.z > 0.0) {
+            att = max(0.0, 1.0 / d2 - 1.0 / (radius * radius)) * c;
+        } else {
+            const float k = saturate(1.0 - wc / radius);
+            att = k * k * c * c;
+        }
+    }
+    return l.misc.x * att * ndl;
+}
+kernel void rt_lights(constant TraceParams& p [[buffer(0)]],
+                      instance_acceleration_structure accel [[buffer(1)]],
+                      constant RtLight* lights [[buffer(2)]],
+                      texture2d<float, access::read> depth [[texture(0)]],
+                      texture2d<float, access::write> result [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= p.trace_size)) {
+        return;
+    }
+    const int2 px = int2(gid * p.scale);
+    float d;
+    const float3 pos = ViewAt(depth, px, p, d);
+    float value = 1.0;
+    if (d < 1.0 && p.rays > 0u) {
+        const float3 n = NormalAt(depth, px, p, pos);
+        float total = 0.0;
+        float3 to_light = float3(0.0);
+        for (uint i = 0u; i < p.rays; ++i) {
+            total += LightWeight(lights[i], pos, n, to_light);
+        }
+        if (total > 1e-7) {
+            const float2 q = float2(px) + float(p.frame % 64u) * float2(5.588238, 5.588238);
+            const float2 k = float2(0.06711056, 0.00583715);
+            const float n0 = fract(52.9829189 * fract(dot(q, k)));
+            const float n1 = fract(52.9829189 * fract(dot(q.yx + 31.7, k)));
+            const float n2 = fract(52.9829189 * fract(dot(q + float2(71.3, 13.9), k)));
+            float pick = n0 * total;
+            for (uint i = 0u; i < p.rays; ++i) {
+                float3 t;
+                const float w = LightWeight(lights[i], pos, n, t);
+                if (w <= 0.0) {
+                    continue;
+                }
+                to_light = t; // the last light with a weight, if rounding runs past the end
+                pick -= w;
+                if (pick <= 0.0) {
+                    break;
+                }
+            }
+            // A point in the light's ball (its size).
+            const float cz = 1.0 - 2.0 * n1, sz = sqrt(max(0.0, 1.0 - cz * cz));
+            const float angle = n2 * 6.2831853;
+            const float3 target = to_light + p.range * pow(fract(n1 * 7.0 + n2), 1.0 / 3.0) *
+                                                 float3(sz * cos(angle), sz * sin(angle), cz);
+            const float dist = length(target);
+            const float len = dist - p.light.w;
+            if (len > 0.0) {
+                intersector<instancing> isect;
+                isect.assume_geometry_type(geometry_type::triangle);
+                isect.force_opacity(forced_opacity::opaque);
+                isect.accept_any_intersection(true);
+                ray r(ToWorld(p.to_world, pos + n * (p.bias * (1.0 + 0.01 * pos.z))),
+                      DirToWorld(p.to_world, target / dist), 0.0, len);
+                value = isect.intersect(r, accel, RT_MASK_OPAQUE).type ==
+                        intersection_type::triangle ? 0.0 : 1.0;
+            }
+        }
+    }
+    result.write(float4(value, 0.0, 0.0, 0.0), gid);
 }
 
 // Fullscreen composite into the scene colour (a render target: render pass with blending).
