@@ -44,6 +44,13 @@ menu, 0.5.14 fixes the freeze after 1.5 to 2 hours of play, 0.5.15 makes control
 remappable, 0.5.16 adds save backups, the online play beta and MetalFX Spatial, and 0.5.17
 opens Personal Effects from any controller and gives the game window the focus at launch.
 
+### Not yet released: character editor
+
+- **Edit a character's stats from the launcher.** **Saves & Folders → Edit Character…** opens a
+  window that moves a character's stat points between stats (a respec, at the same level) or
+  changes them, and keeps level, health and stamina in step. Details under
+  [Character editor](#character-editor).
+
 ### New in 0.7.0: online play
 
 - **Online play in the regular app.** Messages, bloodstains, ghosts, co-op with the Beckoning and
@@ -761,6 +768,24 @@ button shows what's on ("No mods or cheats", "2 mods · 1 cheat on").
 - **Save backups:** before the first launch with a set of mods or cheats it hasn't seen,
   **Play** copies your save folder to `save-backups/<date and time>/`, keeping the newest five.
   Other folders in `save-backups` are never touched.
+
+### Character editor
+
+**Saves & Folders → Edit Character…** changes the six stats of a character in your save folder.
+The game must not be running: it keeps the character in memory and would write it over the change.
+
+- **Respec** (the default, *Keep the level* on): points only move between stats, and **Save** is
+  available once every point is given out again. The level does not change.
+- **Change stats** (*Keep the level* off): any value up to 99; the level follows, as the game
+  counts it (the six stats added up, minus 50). Online, the game matches players by level, so a
+  changed level also changes who the character meets.
+- **What gets written:** the stats, the level, and the health and stamina that go with Vitality
+  and Endurance, so the game shows the character as if it had been levelled that way. Nothing
+  else in the save is touched. A stat cannot go below what the game's lowest origin starts with.
+- **Backups:** the save folder is backed up before the first change (listed on **Saves &
+  Folders** as "Before a character edit"; **Restore…** there brings it back).
+- Characters made with changed stat tables (a mod) are read, with a note: the editor writes the
+  game's standard health and stamina.
 
 ### Benchmark
 

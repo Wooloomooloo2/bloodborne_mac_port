@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
 
-/// The Saves & Folders page: where the game, saves and backups are, and the save backups
-/// (launcher/Model/SaveBackup.swift): made automatically before beta launches, new versions and
-/// new mods or cheats, or with Back Up Now; restore, show, delete.
+/// The Saves & Folders page: where the game, saves and backups are, the character editor's button
+/// (launcher/App/CharacterWindow.swift), and the save backups (launcher/Model/SaveBackup.swift):
+/// made automatically before beta launches, new versions, new mods or cheats and character edits,
+/// or with Back Up Now; restore, show, delete.
 struct SavesView: View {
     @ObservedObject var model: LauncherModel
     @State private var selection: SaveBackupEntry.ID?
@@ -20,6 +21,14 @@ struct SavesView: View {
                               choose: model.chooseSaveFolder, reset: model.resetSaveFolder)
                     FolderRow(title: "Backup folder", path: model.backupDir.path, problem: model.backupProblem,
                               choose: model.chooseBackupFolder, reset: model.resetBackupFolder)
+                }
+                Section("Character") {
+                    HStack {
+                        Button("Edit Character…") { CharacterWindow.show(launcher: model) }
+                        Spacer()
+                    }
+                    Text("Move a character's stat points to other stats, or change them. The saves are backed up before a change.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 if model.isBetaApp {
                     Section("Beta saves") {
@@ -65,7 +74,7 @@ struct SavesView: View {
                         Button("Restore…") { if let entry = selected { model.restoreBackup(entry) } }
                             .disabled(selected == nil)
                     }
-                    Text("Made automatically before every beta launch, the first launch of a new version and the first with new mods or cheats (the newest \(SaveBackup.keep) of those stay), or with Back Up Now (kept until you delete them).")
+                    Text("Made automatically before every beta launch, the first launch of a new version, the first with new mods or cheats and a character edit (the newest \(SaveBackup.keep) of those stay), or with Back Up Now (kept until you delete them).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

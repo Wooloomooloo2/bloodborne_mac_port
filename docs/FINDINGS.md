@@ -2741,3 +2741,75 @@ eboot "could not be read as a decrypted PS4 executable". `parse_self` now also r
 (`parse_elf`). The 1.09 SELF converted to a plain ELF is 93,667,640 bytes (the reporter's size
 exactly), has the same loaded-image hash, passes the game check, and ran the throughput benchmark
 (123.9 FPS) from a folder holding it.
+
+## 2026-12-30: the save's stat block (character editor)
+
+For the launcher's character editor (`launcher/Model/CharacterSave.swift`). Everything below was
+read from saves the game wrote here (30 distinct slot files: test saves and the owner's backups,
+copies only) and checked by loading edited copies in the game.
+
+**Files.** `<save folder>/<user>/<title>/SPRJ0005/userdata0000` to `0009` are the ten character
+slots (1,310,720 bytes each, all zero when unused), `userdata0010` the load menu's list (262,144
+bytes), `backup0000`/`backup0010` the game's own copies. Nothing is encrypted and nothing is
+checksummed: the game loads a slot with changed bytes without complaint.
+
+**Slot header** (32-bit little-endian words): `0x00` 0x41, `0x08` play time in ms, `0x0c` 0x54 =
+where the slot's own data starts, `0x10` its length (about 0x19000 to 0x1ab6d). The file is longer
+than that, and the rest is whatever the game's buffer held: three of the saves carry a second,
+identical stat block far past the data (at 0x8dc78, 0x12d59c). Only the block inside
+`[0x54, 0x54 + length)` is the character.
+
+**The block** is not at a fixed place (Vitality's word at 0x83f8 to 0xc438 in these saves). Offsets
+from Vitality's word:
+
+| Offset | Content |
+|---|---|
+| -0x2c, -0x28, -0x24 | health: current, maximum (with runes), base |
+| -0x20, -0x1c, -0x18 | a bar the game does not show (same three) |
+| -0x10, -0x0c, -0x08 | stamina: current, maximum, base |
+| 0x00, 0x08, 0x18, 0x20, 0x28, 0x30 | Vitality, Endurance, Strength, Skill, Bloodtinge, Arcane (0x10 unused) |
+| 0x44 | Insight |
+| 0x50 | level |
+| 0x54, 0x58 | Blood Echoes, echoes earned in all |
+| 0x68 | name, UTF-16, 16 characters and an end mark |
+
+The words at -0x14, -0x04 and between and after the stats (to 0x34) are zero. Level = the six
+stats added up, minus 50, in every save and for all nine origins in `CharaInitParam` (rows 3000
+to 3008: stats as bytes at offset 194 of a row, in the order Vitality, Endurance, unused, Strength,
+Skill, Bloodtinge, Arcane; the lowest starts are 7, 8, 9, 9, 5, 6).
+
+**The load menu's list** (`userdata0010`): a character's name (34 bytes) is followed at once by its
+level, then the play time in seconds (slot 0: name at 0x1096, level at 0x10b8). Only one-character
+saves were at hand, so the editor finds the entry by name and old level instead of by position.
+
+**What the game works out again on load, and what it does not** (edited copies of the owner's
+save, loaded through the benchmark harness, status screen and HUD captured):
+
+| Changed in the file | In the game |
+|---|---|
+| Vitality 99 → 40 and the level, nothing else | health bar unchanged: the base is not recomputed |
+| base health 1900 → 866, maximum left at 2194 | bar at 1000: maximum = base x the runes (+5 %, +10 %), current clamped |
+| base stamina 170 → 100, maximum left at 187 | bar at 110 (the +10 % rune) |
+| Vitality 50, Endurance 40 through the editor | Level 436, HP 1732 / 1732, Stamina 176, as written |
+| (same save) | Physical DEF 299 → 287, Slow/Rapid Poison RES 270/266 → 227/223: worked out from level and Endurance, though the five resistances are also stored after the name |
+
+So an edit must write the stats, the level and the bases; maximum and current follow.
+
+**The curves.** `CalcCorrectGraph` (gameparam) row 100 is base health by Vitality: stages 1, 15,
+30, 50, 99 → 400, 682, 1100, 1500, 1900, exponents 1.1, 1.2, -1.2, -1.1 (value = low + (high -
+low) x ratio^e, or 1 - (1 - ratio)^-e for a negative e; fractions dropped). It gives the saves'
+552 at 9, 1500 at 50, 1900 at 99. Row 101 (1, 15, 40, 60, 99 → 0, 106, 280, 360, 450, same
+exponents) by Endurance gives the unseen bar's 97 at 14, 325 at 50, 450 at 99. Single and double
+precision give the same whole numbers for every level.
+
+Stamina is in no row, and no table of it is in the eboot or the parameter archive (searched as
+8, 16 and 32-bit integers and floats). The editor uses the per-level gains players have published
+for 11 to 40 (Fextralife's Endurance page) and the values on the Bloodborne wikidot stats page (8:
+88, 15: 100, 20: 110, 25: 121, 30: 133, 35: 146, 40: 160), which agree with each other and with
+the saves (14: 98); past 40 it is 160 + 10 x (E - 40) / 59 rounded down (saves: 50: 161, 99: 170;
+"a point every six levels"). **9 and 10 (90 and 91) are not from a source:** they are the one
+straight line through 8, 11, 12, 13, 14 and 15. No power curve of the game's form fits 11 to 40
+exactly.
+
+**Checks.** The editor's reader over 84 slot and backup files here: all read, all bases equal to
+the curves. Launcher model tests cover the rest with made-up slots. In the game: see the table.

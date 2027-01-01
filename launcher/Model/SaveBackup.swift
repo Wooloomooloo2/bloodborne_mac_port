@@ -14,6 +14,8 @@ enum SaveBackupReason: String, Codable, Equatable {
     case beta
     /// The saves a restore replaced.
     case restore
+    /// The character editor's first change to a save (launcher/Model/CharacterSave.swift).
+    case edit
 
     /// Automatic backups rotate; the player's own stay until deleted.
     var rotates: Bool { self != .manual }
@@ -25,6 +27,7 @@ enum SaveBackupReason: String, Codable, Equatable {
         case .version: "Before a new version"
         case .beta: "Before a beta launch"
         case .restore: "Replaced by a restore"
+        case .edit: "Before a character edit"
         }
     }
 }

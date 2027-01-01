@@ -1258,8 +1258,171 @@ do {
     try? fm.removeItem(at: dir)
 }
 
+// Character editor: the curves against values read from saves the game wrote, a made-up slot
+// (header, stat block, an old copy of the block past the slot's own data), changes and the files.
+do {
+    check(CharacterCurves.health(vitality: 9) == 552 && CharacterCurves.health(vitality: 50) == 1500
+          && CharacterCurves.health(vitality: 99) == 1900, "health as in the saves")
+    check(CharacterCurves.health(vitality: 11) == 594 && CharacterCurves.health(vitality: 15) == 682
+          && CharacterCurves.health(vitality: 30) == 1100, "health at the stages: \(CharacterCurves.health(vitality: 11))")
+    check(CharacterCurves.stamina(endurance: 14) == 98 && CharacterCurves.stamina(endurance: 50) == 161
+          && CharacterCurves.stamina(endurance: 99) == 170, "stamina as in the saves")
+    check(CharacterCurves.stamina(endurance: 8) == 88 && CharacterCurves.stamina(endurance: 40) == 160
+          && CharacterCurves.stamina(endurance: 45) == 160 && CharacterCurves.stamina(endurance: 46) == 161
+          && CharacterCurves.stamina(endurance: 94) == 169 && CharacterCurves.stamina(endurance: 98) == 169, "stamina: a point every six levels past 40")
+    check((2 ... 99).allSatisfy { CharacterCurves.stamina(endurance: $0) >= CharacterCurves.stamina(endurance: $0 - 1)
+              && CharacterCurves.health(vitality: $0) > CharacterCurves.health(vitality: $0 - 1) }, "the curves never fall")
+    check(CharacterCurves.reserve(endurance: 14) == 97 && CharacterCurves.reserve(endurance: 50) == 325
+          && CharacterCurves.reserve(endurance: 99) == 450, "the unseen bar as in the saves")
+    check(CharacterStats([11, 10, 12, 10, 9, 8]).level == 10 && CharacterStats([10, 9, 10, 9, 7, 9]).level == 4
+          && CharacterStats(Array(repeating: 99, count: 6)).level == CharacterSave.maxLevel, "level from the stats (origins: 10 and 4)")
+    check(CharacterStat.allCases.map(\.minimum) == [7, 8, 9, 9, 5, 6], "the origins' lowest stats")
+
+    /// A slot file as the game lays it out: `block` is where Vitality's word goes.
+    func slot(name: String, stats: [Int], level: Int? = nil, health: [Int], stamina: [Int], reserve: [Int] = [97, 97, 97],
+              block: Int = 0x9e20, section: Int = 0x1ab6d, size: Int = 0x140000) -> Data {
+        var data = Data(count: size)
+        func put(_ offset: Int, _ value: Int) { CharacterSave.setWord(&data, offset, value) }
+        put(0x00, 0x41); put(0x04, 0x1801_0000); put(0x08, 78_370_855); put(0x0c, 0x54); put(0x10, section)
+        // (What surrounds the block in a real save: pairs of 0 and -1.)
+        for o in stride(from: block - 0x100, to: block - 0x30, by: 8) { put(o + 4, 0xffff_ffff) }
+        for (i, value) in (health + reserve).enumerated() { put(block - 0x2c + 4 * i, value) }
+        for (i, value) in stamina.enumerated() { put(block - 0x10 + 4 * i, value) }
+        for (stat, value) in zip(CharacterStat.allCases, stats) { put(block + stat.offset, value) }
+        put(block + 0x44, 33); put(block + 0x50, level ?? stats.reduce(0, +) - 50); put(block + 0x54, 456_836)
+        for (i, unit) in name.utf16.enumerated() {
+            data[block + 0x68 + 2 * i] = UInt8(unit & 0xff)
+            data[block + 0x69 + 2 * i] = UInt8(unit >> 8)
+        }
+        return data
+    }
+    let all99 = Array(repeating: 99, count: 6)
+    let hunter = slot(name: "Élise", stats: all99, health: [1818, 2194, 1900], stamina: [187, 187, 170], reserve: [450, 450, 450], block: 0xa858)
+    let read = try? CharacterSave.read(hunter)
+    check(read?.name == "Élise" && read?.stats == CharacterStats(all99) && read?.level == 544 && read?.insight == 33
+          && read?.echoes == 456_836 && read?.health == CharacterBar(current: 1818, maximum: 2194, base: 1900)
+          && read?.stamina == CharacterBar(current: 187, maximum: 187, base: 170) && read?.matchesCurves == true,
+          "reads the block: \(String(describing: read))")
+    check((try? CharacterSave.locate(hunter)) == 0xa858, "found where it is")
+    check((try? CharacterSave.locate(slot(name: "A", stats: [9, 14, 9, 13, 6, 9], health: [552, 552, 552], stamina: [98, 98, 98], block: 0x83f8))) == 0x83f8,
+          "found at another place")
+
+    func failure(_ data: Data) -> CharacterSaveError? {
+        do { _ = try CharacterSave.read(data); return nil } catch { return error as? CharacterSaveError }
+    }
+    check(failure(Data(count: 0x140000)) == .empty && failure(Data()) == .empty, "an empty slot")
+    var none = hunter
+    CharacterSave.setWord(&none, 0xa858 + 4, 1) // (a word that is always zero)
+    check(failure(none) == .notFound(0), "no block: \(String(describing: failure(none)))")
+    // An older copy of the block past the slot's own data (seen in real saves) does not count...
+    var stale = hunter
+    stale.replaceSubrange(0x8dc78 - 0x100 ..< 0x8dc78 + 0x100, with: hunter.subdata(in: 0xa858 - 0x100 ..< 0xa858 + 0x100))
+    check((try? CharacterSave.locate(stale)) == 0xa858, "a copy outside the slot's data is not the character")
+    // ...but two inside it are refused.
+    var twice = hunter
+    twice.replaceSubrange(0x4000 - 0x100 ..< 0x4000 + 0x100, with: hunter.subdata(in: 0xa858 - 0x100 ..< 0xa858 + 0x100))
+    check(failure(twice) == .notFound(2), "two blocks: \(String(describing: failure(twice)))")
+    var noSection = stale
+    CharacterSave.setWord(&noSection, 0x0c, 0)
+    check(failure(noSection) == .notFound(2), "an unknown header: the whole file is searched")
+    check(failure(slot(name: "", stats: all99, health: [1900, 1900, 1900], stamina: [170, 170, 170])) == .notFound(0), "a name is part of the block")
+
+    // A respec: 49 points from Vitality to nowhere else changes the level; moved, it stays.
+    let respec = CharacterStats([50, 99, 99, 99, 99, 99])
+    let changed = try? CharacterSave.apply(respec, to: hunter)
+    let after = changed.flatMap { try? CharacterSave.read($0) }
+    check(after?.stats == respec && after?.level == 495, "stats and level written: \(String(describing: after?.level))")
+    // 1500 with the runes' share (2194 of 1900), the part-used bar keeps what fits.
+    check(after?.health == CharacterBar(current: 1732, maximum: 1732, base: 1500), "health follows Vitality: \(String(describing: after?.health))")
+    check(after?.stamina == read?.stamina && after?.reserve == read?.reserve, "Endurance unchanged: its bars too")
+    if let changed {
+        let differing = zip(hunter, changed).enumerated().filter { $0.element.0 != $0.element.1 }.map(\.offset)
+        check(!differing.isEmpty && differing.allSatisfy { (0xa858 - 0x2c ..< 0xa858 + 0x54).contains($0) }
+              && changed.count == hunter.count, "nothing outside the block moves: \(differing.count) bytes")
+    }
+    let tired = try? CharacterSave.read(CharacterSave.apply(CharacterStats([99, 40, 99, 99, 99, 99]), to: hunter))
+    check(tired?.stamina == CharacterBar(current: 176, maximum: 176, base: 160) && tired?.reserve == CharacterBar(current: 280, maximum: 280, base: 280)
+          && tired?.health == read?.health, "stamina follows Endurance (a full bar stays full): \(String(describing: tired?.stamina))")
+    check(CharacterBar(current: 300, maximum: 1000, base: 1000).rebased(1900) == CharacterBar(current: 300, maximum: 1900, base: 1900)
+          && CharacterBar(current: 900, maximum: 1000, base: 1000).rebased(552) == CharacterBar(current: 552, maximum: 552, base: 552), "a part-used bar")
+    var bad: CharacterSaveError?
+    do { _ = try CharacterSave.apply(CharacterStats([100, 99, 99, 99, 99, 99]), to: hunter) } catch { bad = error as? CharacterSaveError }
+    check(bad == .outOfRange("Vitality"), "a stat over 99 is refused")
+    // Another editor's save: level not the stats' sum. Read as stored; a change sets it right.
+    let odd = slot(name: "Odd", stats: [9, 14, 9, 13, 6, 9], level: 120, health: [552, 552, 552], stamina: [98, 98, 98])
+    check((try? CharacterSave.read(odd))?.level == 120
+          && (try? CharacterSave.read(CharacterSave.apply(CharacterStats([10, 14, 9, 13, 6, 9]), to: odd)))?.level == 11, "a wrong stored level")
+    check((try? CharacterSave.read(slot(name: "Mod", stats: all99, health: [3000, 3000, 3000], stamina: [170, 170, 170])))?.matchesCurves == false,
+          "another game's tables are noticed")
+
+    // The load menu's list: name, then level.
+    func list(_ entries: [(String, Int)]) -> Data {
+        var data = Data(count: 0x2000)
+        for (i, entry) in entries.enumerated() {
+            let at = 0x1096 + 0x200 * i
+            for (j, unit) in entry.0.utf16.enumerated() {
+                data[at + 2 * j] = UInt8(unit & 0xff)
+                data[at + 2 * j + 1] = UInt8(unit >> 8)
+            }
+            CharacterSave.setWord(&data, at + 0x22, entry.1)
+        }
+        return data
+    }
+    let menu = list([("Élise", 544), ("Eli", 544)])
+    let relisted = CharacterSave.summary(menu, name: "Élise", level: 544, newLevel: 495)
+    check(relisted.map { CharacterSave.word($0, 0x10b8) } == 495 && relisted.map { CharacterSave.word($0, 0x12b8) } == 544, "the list's level, only that entry")
+    check(CharacterSave.summary(menu, name: "Élise", level: 10, newLevel: 495) == nil
+          && CharacterSave.summary(list([("Eli", 5), ("Eli", 5)]), name: "Eli", level: 5, newLevel: 6) == nil
+          && CharacterSave.summary(menu, name: "", level: 0, newLevel: 1) == nil, "not there once: left alone")
+
+    // The editor's rules.
+    var edit = CharacterEdit(CharacterStats([50, 40, 30, 25, 5, 6]))
+    check(!edit.changed && !edit.canSave && edit.problem == nil && edit.pointsLeft == 0, "nothing changed yet")
+    edit.set(.vitality, 45)
+    check(edit.pointsLeft == 5 && !edit.canSave && edit.problem == "5 points left to give out.", "a respec must give every point out")
+    edit.set(.skill, 31)
+    check(edit.pointsLeft == -1 && !edit.canSave && edit.problem == "1 point too many: lower a stat.", "and not more")
+    edit.set(.skill, 30)
+    check(edit.pointsLeft == 0 && edit.canSave && edit.stats.level == edit.original.level, "moved: same level")
+    edit.set(.arcane, 200); edit.set(.bloodtinge, 1)
+    check(edit.stats[.arcane] == 99 && edit.stats[.bloodtinge] == 5 && edit.range(.endurance) == 8 ... 99, "values stay in range")
+    edit.keepLevel = false
+    check(edit.canSave && edit.problem == nil, "with the level free, any change can be saved")
+    check(CharacterEdit(CharacterStats([3, 40, 30, 25, 5, 6])).range(.vitality) == 3 ... 99, "a stat already below the origins' may stay")
+
+    // Files: the folder's characters, a write (with the list), a file that changed meanwhile.
+    let fm = FileManager.default
+    let saves = fm.temporaryDirectory.appendingPathComponent("launcher-character-\(getpid())")
+    let folder = saves.appendingPathComponent("1/CUSA00207/SPRJ0005")
+    try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: folder.deletingLastPathComponent().appendingPathComponent("SPRJ0005.sce_sys"), withIntermediateDirectories: true)
+    for index in 0 ..< CharacterSave.slotCount { try? Data(count: 0x140000).write(to: folder.appendingPathComponent(CharacterSave.slotName(index))) }
+    try? hunter.write(to: folder.appendingPathComponent("userdata0000"))
+    try? slot(name: "Second", stats: [9, 14, 9, 13, 6, 9], health: [552, 552, 552], stamina: [98, 98, 98]).write(to: folder.appendingPathComponent("userdata0003"))
+    try? hunter.write(to: folder.appendingPathComponent("backup0000"))
+    try? list([("Élise", 544), ("Second", 10)]).write(to: folder.appendingPathComponent(CharacterSave.summaryName))
+    let found = CharacterFiles.slots(saveFolder: saves)
+    check(found.map(\.index) == [0, 3] && found.map(\.character.name) == ["Élise", "Second"], "the folder's characters: \(found.map(\.index))")
+    check(CharacterFiles.slots(saveFolder: saves.appendingPathComponent("missing")).isEmpty, "no folder: no characters")
+    if let first = found.first {
+        let written = try? CharacterFiles.write(respec, to: first)
+        let onDisk = (try? Data(contentsOf: first.file)).flatMap { try? CharacterSave.read($0) }
+        check(written?.character.stats == respec && onDisk == written?.character && onDisk?.level == 495, "written and read back")
+        check((try? Data(contentsOf: folder.appendingPathComponent(CharacterSave.summaryName))).map { CharacterSave.word($0, 0x10b8) } == 495,
+              "the load menu's list follows")
+        check((try? Data(contentsOf: folder.appendingPathComponent("backup0000"))) == hunter, "the game's own backup file is not touched")
+        // The slot as first read is stale now: writing from it is refused and changes nothing.
+        var stale: CharacterSaveError?
+        do { _ = try CharacterFiles.write(CharacterStats(all99), to: first) } catch { stale = error as? CharacterSaveError }
+        check(stale == .changedOnDisk && (try? Data(contentsOf: first.file)) == written?.data, "a file that changed since it was read is not written over")
+        if let written { check((try? CharacterFiles.write(CharacterStats(all99), to: written))?.character.level == 544, "from the fresh slot it is") }
+    }
+    check(SaveBackupReason.edit.rotates && SaveBackupReason.edit.label == "Before a character edit", "an edit's backup rotates")
+    try? fm.removeItem(at: saves)
+}
+
 if failures > 0 {
     print("FAIL: launcher model, \(failures) failed")
     exit(1)
 }
-print("PASS: launcher model (ini, resolutions, settings, launch.conf, saves, launch plan, crash report, updates, session logs, native crashes, benchmark, mods and cheats, controls, online, sign-in)")
+print("PASS: launcher model (ini, resolutions, settings, launch.conf, saves, launch plan, crash report, updates, session logs, native crashes, benchmark, mods and cheats, controls, online, sign-in, character editor)")

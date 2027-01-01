@@ -905,6 +905,25 @@ Each item: what was done for now, what the refinement is, and where it lives.
 
 ## 3. Mac GUI
 
+- **Character editor: what was not measured (2026-12-30).** (`launcher/Model/CharacterSave.swift`,
+  FINDINGS "the save's stat block".) Shortcuts taken:
+  - *Stamina at Endurance 9 and 10* (90, 91) is a line through the neighbours, not a value from the
+    game or a source; only Noble Scion, Waste of Skin, Milquetoast and Military Veteran characters
+    can be there. Proper fix: find the game's stamina formula in the eboot (it is not in
+    `CalcCorrectGraph`), or read the two values from new characters of those origins.
+  - *The lowest value per stat* is the lowest any origin starts with, not the character's own
+    origin (the origin's place in the save is not known): the editor lets a stat go below what the
+    game itself would allow for that character.
+  - *More than one character:* every save at hand had one. Slots are read by file
+    (`userdata000N`), and the load menu's list is matched by name and level, so nothing depends on
+    the list's layout, but a second character has not been loaded in the game after an edit.
+  - *The stored resistances and the unseen bar:* the game works the resistances out again (seen on
+    the status screen); the editor writes the unseen bar from `CalcCorrectGraph` row 101 by
+    Endurance on three data points.
+  - *Only stats:* Blood Echoes, Insight and the name sit in the same block and are not offered.
+  - *A game started outside the launcher* is caught by process name at save time only; the window
+    does not grey out while such a game runs.
+
 - **Fixed in 0.5.10: the old launcher stayed open after an update (#96, 2026-10-27).** AppKit
   refuses to quit while a sheet is attached: `NSApp.terminate` returns without asking the
   delegate, so 0.5.9-test1 stayed on "Installing…" (⌘Q dead too) beside the new copy. Reproduced
