@@ -110,6 +110,8 @@ final class LauncherModel: ObservableObject {
         return info["CFBundleVersion"] as? String ?? info["CFBundleShortVersionString"] as? String ?? "development build"
     }
     var saveDir: URL { config.saveDir ?? SaveFolder.defaultURL(dataDir: dataDir) }
+    /// What the character editor's backup needs (launcher/App/CharacterWindow.swift).
+    var editBackup: (saves: URL, backups: URL, version: String) { (saveDir, backupDir, appVersion) }
     var modFiles: ModFiles { ModFiles(dataDir: dataDir, env: env) }
     /// "2 mods · 1 cheat on" next to the Mods & Cheats… button.
     var modsSummary: String { Cheats.summary(mods: enabledMods.count, cheats: settings.cheats.count, online: online.online) }

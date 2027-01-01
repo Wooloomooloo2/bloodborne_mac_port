@@ -44,7 +44,7 @@ menu, 0.5.14 fixes the freeze after 1.5 to 2 hours of play, 0.5.15 makes control
 remappable, 0.5.16 adds save backups, the online play beta and MetalFX Spatial, and 0.5.17
 opens Personal Effects from any controller and gives the game window the focus at launch.
 
-### Coming in 0.8: ray-traced shadows and ambient occlusion
+### Coming in 0.8: ray-traced shadows, ambient occlusion and a character editor
 
 - **Ray-traced moonlight shadows** in the native Metal renderer, on top of the game's own:
   every object casts one (trees, fences, props and scenery that have none in the game), with
@@ -60,6 +60,8 @@ opens Personal Effects from any controller and gives the game window the focus a
   hunter and enemies cast shadows from the game's lamps, torches and fires, which nothing in
   the game ever did (scenery does not: the game's lamps sit inside it). All three effects
   accumulate over frames, so they stay steady in motion.
+- **It needs an upscaler:** with **Upscaler** set to *Off* ray tracing does not run (the launcher
+  says so). Any other choice works.
 - **Which Macs:** it needs hardware ray tracing, so an **M3 or newer**. It starts **on by default
   on M3 Pro/Max/Ultra and newer Pro/Max/Ultra chips** (the launcher's *Auto*), is offered but off
   on the base M3 and M4, and is greyed out on M1 and M2. Only the M4 Max has been measured so far:
@@ -82,6 +84,10 @@ opens Personal Effects from any controller and gives the game window the focus a
   Uncapped, Medium costs 9% of the frame rate in Central Yharnam (103 → 93 FPS) and 23% in the
   Hunter's Dream (116 → 90 FPS). Moving the remaining work off the recording thread is next.
   Details: [docs/FINDINGS.md](docs/FINDINGS.md), "2026-12-27: Ray tracing 0.8".
+- **Character editor.** **Saves & Folders → Edit Character…** in the launcher opens a window that
+  moves a character's stat points between stats (a respec, at the same level) or changes them,
+  and keeps level, health and stamina in step. The saves are backed up first. Details under
+  [Character editor](#character-editor).
 
 ### New in 0.7.0: online play
 
@@ -800,6 +806,24 @@ button shows what's on ("No mods or cheats", "2 mods · 1 cheat on").
 - **Save backups:** before the first launch with a set of mods or cheats it hasn't seen,
   **Play** copies your save folder to `save-backups/<date and time>/`, keeping the newest five.
   Other folders in `save-backups` are never touched.
+
+### Character editor
+
+**Saves & Folders → Edit Character…** changes the six stats of a character in your save folder.
+The game must not be running: it keeps the character in memory and would write it over the change.
+
+- **Respec** (the default, *Keep the level* on): points only move between stats, and **Save** is
+  available once every point is given out again. The level does not change.
+- **Change stats** (*Keep the level* off): any value up to 99; the level follows, as the game
+  counts it (the six stats added up, minus 50). Online, the game matches players by level, so a
+  changed level also changes who the character meets.
+- **What gets written:** the stats, the level, and the health and stamina that go with Vitality
+  and Endurance, so the game shows the character as if it had been levelled that way. Nothing
+  else in the save is touched. A stat cannot go below what the game's lowest origin starts with.
+- **Backups:** the save folder is backed up before the first change (listed on **Saves &
+  Folders** as "Before a character edit"; **Restore…** there brings it back).
+- Characters made with changed stat tables (a mod) are read, with a note: the editor writes the
+  game's standard health and stamina.
 
 ### Benchmark
 

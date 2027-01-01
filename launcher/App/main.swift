@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         model = LauncherModel(layout: layout)
         model.onStarted = { [weak self] in
             ModsWindow.hide()
+            CharacterWindow.hide()
             guard let self else { return }
             self.gameFocus.start()
             if self.direct {
