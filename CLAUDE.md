@@ -328,6 +328,21 @@ the live path (the startup patch breaks geometry there). Check screenshots when 
 - Open before tagging: the owner's 10-minute F10 play test (Dream, Central Yharnam: popping,
   swimming, missing shadows), whether the bridge's extra far shadow is right, full vs pre-release.
 
+## State as of 2027-01-01 (release-0.8 pushed, mac-v0.8.0-test1)
+
+- **0.8 is on GitHub as a pre-release** (owner, 2027-01-01): branch `release-0.8` pushed, tag
+  `mac-v0.8.0-test1` (a `-test` tag: the regular app, offered to updaters with "Include test
+  builds"; never a `-beta` tag, which packages the retired Bloodborne Beta app). The full 0.8
+  release is still the owner's call.
+- Since 2026-12-27 on the branch: accumulation over frames, ray-traced ambient occlusion and
+  lamp shadows (actors only), the quality ladder (Low = moon only, the default), the traced moon
+  shadow combined with the game's (min), casters behind the camera kept. `docs/RT_HANDOVER.md`.
+- **Character editor** (branch `character-editor`, merged into `release-0.8`): launcher **Saves &
+  Folders → Edit Character…**, `launcher/Model/CharacterSave.swift`, `launcher/App/CharacterWindow.swift`.
+  Save format and what the game recomputes on load: FINDINGS "the save's stat block"; open
+  shortcuts (stamina at Endurance 9 and 10, origin minimums, one-character saves only): backlog
+  Mac GUI.
+
 ## Next steps (in order)
 
 1. **Native arm64 GPU process** (docs/DESIGN_NATIVE_GPU_PROCESS.md): M0 spike passed (1.75× on

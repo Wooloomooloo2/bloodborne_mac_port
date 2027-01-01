@@ -992,6 +992,14 @@ Each item: what was done for now, what the refinement is, and where it lives.
 
 ## 3. Mac GUI
 
+- **Ray tracing does not run with Upscaler Off (2027-01-01).** The ray tracer takes the
+  G-buffer positions object motion stores, and object motion is off without an upscaler
+  (`vk_object_motion.cpp`), so `vk_rasterizer.cpp` disables ray tracing for the session ("object
+  motion is off: select an upscaler"). For 0.8.0-test1 the launcher only says so under *Ray
+  tracing*; the in-game overlay and F10 do not. Proper fix: store the positions for the ray tracer
+  without the upscaler's motion path (or say why in the overlay), and decide what Auto should do
+  for a player at native resolution.
+
 - **Character editor: what was not measured (2026-12-30).** (`launcher/Model/CharacterSave.swift`,
   FINDINGS "the save's stat block".) Shortcuts taken:
   - *Stamina at Endurance 9 and 10* (90, 91) is a line through the neighbours, not a value from the

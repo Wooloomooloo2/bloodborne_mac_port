@@ -224,6 +224,13 @@ struct LauncherView: View {
                     Text(rtSupport == .unsupported ? "Needs an M3 or newer Mac." : "\(model.settings.rayTracingQuality.hint) Picking a quality resets the two switches. Press F10 in the game to compare.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    // (The ray tracer reads the positions object motion stores, and object
+                    // motion runs only with an upscaler: vk_rasterizer.cpp, backlog Mac GUI.)
+                    if rtSupport != .unsupported, model.settings.rayTracing != .off, model.settings.upscaler == .off {
+                        Text("Ray tracing needs an upscaler: with Upscaler set to Off it does not run. Choose one under Upscaler.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
                 .disabled(rtSupport == .unsupported)
             }
